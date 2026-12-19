@@ -1,0 +1,86 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 18
+VisualStudioVersion = 18.13.12503.80
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Solution Items", "Solution Items", "{EE4AA09C-B339-4DC7-8FDD-6B983857F38B}"
+	ProjectSection(SolutionItems) = preProject
+		.gitignore = .gitignore
+		README.md = README.md
+	EndProjectSection
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Software", "Software", "{87C55CD9-A738-4F97-B2ED-27C5677C1FEB}"
+	ProjectSection(SolutionItems) = preProject
+		Software\LogicAnalyzer\publish.ps1 = Software\LogicAnalyzer\publish.ps1
+	EndProjectSection
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "SharedDriver", "Software\LogicAnalyzer\SharedDriver\SharedDriver.csproj", "{544DB7FA-C828-48A1-922D-F63E2BD479F9}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "SignalDescriptionLanguage", "Software\LogicAnalyzer\SignalDescriptionLanguage\SignalDescriptionLanguage.csproj", "{BD4731B1-B7CE-49C9-9982-77FA9B95C19F}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "LogicAnalyzer", "Software\LogicAnalyzer\LogicAnalyzer\LogicAnalyzer.csproj", "{EA087A8F-181D-4600-ACC3-A48270D018EE}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "TerminalCapture", "Software\LogicAnalyzer\TerminalCapture\TerminalCapture.csproj", "{2E6FE057-2895-40B9-8921-334433F74A51}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "CLCapture", "Software\LogicAnalyzer\CLCapture\CLCapture.csproj", "{73FD174F-5079-4A84-B107-9DD8807D1B55}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Firmware", "Firmware", "{967E0558-FE62-4283-AAA5-08F7F1C5F414}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "LogicAnalyzer_V2_Firmware", "Firmware\LogicAnalyzer_V2\LogicAnalyzer_V2_Firmware.vcxproj", "{9B00A71C-903E-4235-900B-517912A53BB9}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "LogicAnalyzer_Firmware", "Firmware\LogicAnalyzer\LogicAnalyzer_Firmware.vcxproj", "{7AC97D24-E3A6-4968-8876-5950EF0CD997}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "doc", "doc", "{D8D1C80F-D0F1-4834-972C-09ED44BBBFB7}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "planning", "planning", "{48B84AC0-EEE4-4C19-81C9-11EAA8D2D906}"
+	ProjectSection(SolutionItems) = preProject
+		doc\planning\Engine Review and Improvement Plan.md = doc\planning\Engine Review and Improvement Plan.md
+	EndProjectSection
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{544DB7FA-C828-48A1-922D-F63E2BD479F9}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{544DB7FA-C828-48A1-922D-F63E2BD479F9}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{544DB7FA-C828-48A1-922D-F63E2BD479F9}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{544DB7FA-C828-48A1-922D-F63E2BD479F9}.Release|Any CPU.Build.0 = Release|Any CPU
+		{BD4731B1-B7CE-49C9-9982-77FA9B95C19F}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{BD4731B1-B7CE-49C9-9982-77FA9B95C19F}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{BD4731B1-B7CE-49C9-9982-77FA9B95C19F}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{BD4731B1-B7CE-49C9-9982-77FA9B95C19F}.Release|Any CPU.Build.0 = Release|Any CPU
+		{EA087A8F-181D-4600-ACC3-A48270D018EE}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{EA087A8F-181D-4600-ACC3-A48270D018EE}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{EA087A8F-181D-4600-ACC3-A48270D018EE}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{EA087A8F-181D-4600-ACC3-A48270D018EE}.Release|Any CPU.Build.0 = Release|Any CPU
+		{2E6FE057-2895-40B9-8921-334433F74A51}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{2E6FE057-2895-40B9-8921-334433F74A51}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{2E6FE057-2895-40B9-8921-334433F74A51}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{2E6FE057-2895-40B9-8921-334433F74A51}.Release|Any CPU.Build.0 = Release|Any CPU
+		{73FD174F-5079-4A84-B107-9DD8807D1B55}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{73FD174F-5079-4A84-B107-9DD8807D1B55}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{73FD174F-5079-4A84-B107-9DD8807D1B55}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{73FD174F-5079-4A84-B107-9DD8807D1B55}.Release|Any CPU.Build.0 = Release|Any CPU
+		{9B00A71C-903E-4235-900B-517912A53BB9}.Debug|Any CPU.ActiveCfg = Debug|x64
+		{9B00A71C-903E-4235-900B-517912A53BB9}.Release|Any CPU.ActiveCfg = Release|x64
+		{7AC97D24-E3A6-4968-8876-5950EF0CD997}.Debug|Any CPU.ActiveCfg = Debug|x64
+		{7AC97D24-E3A6-4968-8876-5950EF0CD997}.Release|Any CPU.ActiveCfg = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{544DB7FA-C828-48A1-922D-F63E2BD479F9} = {87C55CD9-A738-4F97-B2ED-27C5677C1FEB}
+		{BD4731B1-B7CE-49C9-9982-77FA9B95C19F} = {87C55CD9-A738-4F97-B2ED-27C5677C1FEB}
+		{EA087A8F-181D-4600-ACC3-A48270D018EE} = {87C55CD9-A738-4F97-B2ED-27C5677C1FEB}
+		{2E6FE057-2895-40B9-8921-334433F74A51} = {87C55CD9-A738-4F97-B2ED-27C5677C1FEB}
+		{73FD174F-5079-4A84-B107-9DD8807D1B55} = {87C55CD9-A738-4F97-B2ED-27C5677C1FEB}
+		{9B00A71C-903E-4235-900B-517912A53BB9} = {967E0558-FE62-4283-AAA5-08F7F1C5F414}
+		{7AC97D24-E3A6-4968-8876-5950EF0CD997} = {967E0558-FE62-4283-AAA5-08F7F1C5F414}
+		{48B84AC0-EEE4-4C19-81C9-11EAA8D2D906} = {D8D1C80F-D0F1-4834-972C-09ED44BBBFB7}
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {04E8342A-04E1-40C1-80C8-604FFAEA020C}
+	EndGlobalSection
+EndGlobal

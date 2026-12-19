@@ -748,6 +748,12 @@ To build the firmware you will need a build environment for the Pico-SDK version
 
 To build the application you will need [Visual Studio 2022](https://visualstudio.microsoft.com/) with the C# language installed.
 
+### Visual Studio solution
+
+Open `LogicAnalyzer.All.sln`, at the root of the repository. It contains all five .NET projects in `Software/LogicAnalyzer` (LogicAnalyzer, TerminalCapture, CLCapture, SharedDriver and SignalDescriptionLanguage), which "Build Solution" builds, and both firmware folders as Makefile projects that run their CMake builds. The firmware projects are not part of "Build Solution", because they need a Pico SDK installed; build them from their context menu. The comment at the top of each firmware project (`Firmware/LogicAnalyzer_V2/LogicAnalyzer_V2_Firmware.vcxproj` and `Firmware/LogicAnalyzer/LogicAnalyzer_Firmware.vcxproj`) says what it needs and what it builds. The firmware projects need Visual Studio 2026 with C++ support.
+
+`Software/LogicAnalyzer/LogicAnalyzer.sln` is the legacy solution. It is kept as it was, but it is no longer maintained, and it does not include CLCapture or the firmware.
+
 ## Using the device
 
 The device once connected to your PC will be detected as a serial port, no drivers are needed. Once you open the software you will have a list of serial ports and you must choose the correct one, once selected if you "Open" the device it will show the firmware version in the top section and will enable the capture buttons.
