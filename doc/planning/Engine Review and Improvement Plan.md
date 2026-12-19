@@ -693,6 +693,49 @@ matter for blast captures. For the other modes, measure them with the test sourc
      - the thousands of captures that Phase 1's "Done when" asks for: 200 is a first run;
      - real patterns: the inputs were idle, so each capture could only be checked for
        all-zero data. Pattern checks need the test signal (Decision 4).
+6. **I3, 2026-12-19: lost samples are detected** (F18), in `LogicAnalyzer_Capture.c` and `.h`.
+   - **Detect:** each completion handler reads the capture state machine's RXSTALL bit and keeps
+     it as none, detected or unknown (`GetCaptureOverrun`). Nothing sends it to the host yet;
+     that is I10's status block.
+   - **Prevent:** blast joins its FIFOs (8 entries), and every mode now gives the DMA bus
+     priority, as blast already did.
+   - **Blast's ending.** The blast program samples until it is stopped, so its FIFO used to fill,
+     and the flag would be set, as soon as the capture channel finished. A second DMA channel,
+     chained to the first, now drains the FIFO until the completion handler has stopped the
+     state machine. Blast therefore claims both channels, and `StopCapture` no longer needs
+     F14's exception for it.
+   - **Unknown near one sample per clock.** At 400 MS/s the flag was set on every blast. Cycle
+     counting (SysTick, from starting the state machine to the completion interrupt) showed
+     the capture itself never stalled: the count was exactly the samples plus a fixed 11-28
+     cycles, from 1,000 to 300,000 samples. So the stall comes after the last sample: a hand-over
+     between DMA channels at one transfer per clock takes about as long as 8 FIFO entries last.
+     A one-transfer channel that clears the state machine's enable bit, tried instead of the
+     drain, did no better (set at 380 MS/s, where the drain was clean).
+     - **Measured with the drain**, blast at 8 and 24 channels, idle inputs: set on every
+       capture at a divider of 1, sporadically at 1 + 1/256 and 1 + 2/256 (3 of 44 captures),
+       never at 1 + 3/256 or 1 + 4/256 (36 captures), 390, 380 or 360 MS/s, nor at 200 MS/s and
+       below.
+     - So a blast whose divider is below 1 + 16/256 (about 376 MS/s at 400 MHz) reports
+       *unknown*. That includes 400 MS/s, the only blast rate the hosts use.
+     - **For I16:** its pre-trigger ring at the blast rate needs exactly such hand-overs. At one
+       transfer per clock this is evidence that they will stall; I17's packing, which cuts the
+       DMA's rate to a half or a quarter in 16- and 8-channel modes, would give them room.
+   - **Checked**, with a scratch build outside the repository that adds a command reporting the
+     flag (and the cycle count):
+     - blast at 400 MS/s reports unknown, at 360 and 200 MS/s none;
+     - cancelling an armed edge, complex or fast capture at 200 MS/s stops its DMA while the
+       state machine samples on, and each reports detected (6 of 6), so the read works in
+       every handler;
+     - core 1 hammering SRAM and the PIO's registers, even with the bus priority taken from the
+       DMA, caused no overrun in edge, complex or fast captures (2 each).
+   - **Not checked:**
+     - an overrun during a real capture: nothing tried could cause one;
+     - a second DMA channel competing for the DMA's bandwidth. Starting one (an endless
+       memory-to-memory copy) made board 1 stop answering over USB until it was unplugged and
+       plugged back in, for a reason not found.
+   - **Regression, production build:** the cancel matrix (each type cancelled, then all five run
+     and checked by the protocol) 25 of 25; `fuzz`, `abandon`, a 21-capture soak and the 31 unit
+     tests pass.
 
 ### Phase 2: automation (I9-I13)
 
@@ -986,6 +1029,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: bus contention during a blast leaves gaps in a captured
   reference clock.
+
+  *Fixed in the firmware, 2026-12-19* (Phase 1, "Progress", step 6): the FIFOs are joined and the
+  stall is detected, except for blasts near one sample per clock, which report it as unknown.
+  The host is not told until I10.
 
 - **F19** (bug; cross-checked)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:1121`

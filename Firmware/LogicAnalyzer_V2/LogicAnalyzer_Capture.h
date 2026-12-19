@@ -14,6 +14,15 @@ typedef enum
 
 } CHANNEL_MODE;
 
+//Whether the last capture lost samples because its state machine stalled on a full FIFO (I3)
+typedef enum
+{
+    OVERRUN_NONE,       //No stall: every sample was taken on time
+    OVERRUN_DETECTED,   //The state machine stalled: samples are missing and the later ones are late
+    OVERRUN_UNKNOWN     //Not measurable: a blast near one sample per clock always stalls at its end
+
+} OVERRUN_STATE;
+
 bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, uint8_t loopCount, uint8_t measureBursts, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPin, bool invertTrigger, CHANNEL_MODE captureMode);
 bool StartCaptureBlast(uint32_t freq, uint32_t length, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPin, bool invertTrigger, CHANNEL_MODE captureMode);
 #ifdef SUPPORTS_COMPLEX_TRIGGER
@@ -22,6 +31,7 @@ bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, co
 #endif
 void StopCapture();
 bool IsCapturing();
+OVERRUN_STATE GetCaptureOverrun();
 uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* captureMode);
 volatile uint32_t* GetTimestamps(uint8_t* length);
 void check_fast_interrupt();

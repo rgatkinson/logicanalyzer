@@ -44,6 +44,18 @@ static uint8_t lastTriggerPinBase;
 static uint32_t lastTriggerPinCount;
 static uint32_t lastTail;
 static CHANNEL_MODE lastCaptureMode = MODE_8_CHANNEL;
+static OVERRUN_STATE lastCaptureOverrun;    //Whether the capture state machine stalled on a full RX FIFO, so samples were missed (I3)
+
+//Where a blast's second DMA channel discards the samples taken after the last one (I3)
+static uint32_t blastDrainSink;
+
+//A blast's overrun flag is not trusted when its state machine's clock divider, in 256ths, is below
+//this (I3). Near one sample per clock the FIFO's 8 entries barely cover the hand-over to the drain
+//channel, so the state machine can stall after the last sample. Measured on a Pico 2 at 400 MHz: the
+//flag was set on every capture at a divider of 1, where cycle counting showed the capture itself never
+//stalled, and sporadically at 1 + 1/256 and 1 + 2/256. It never was at 380 MS/s (1 + 13/256) or
+//below. 1 + 16/256 (about 376 MS/s at 400 MHz) leaves a margin over the steps where it was.
+#define BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256 (256 + 16)
 
 //Static information of the current capture
 static bool captureFinished;
@@ -229,6 +241,31 @@ void disable_gpios()
     gpio_set_inover(lastTriggerPin, 0);
 }
 
+//Record whether the capture state machine has stalled on a full RX FIFO since pio_sm_init cleared the
+//flag (I3, F18). With autopush the IN instruction then waits, so the samples due while it waited were
+//never taken and every later one is late.
+//A finished ring-mode program has stopped sampling (it waits in LOCK), so the flag covers exactly the
+//capture. Blast's program samples until it is stopped, which is done before this is called; until
+//then the drain channel empties its FIFO, which it can be too slow to do near one sample per clock
+//(see BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256). A cancel stops the DMA first, so it can set the flag itself;
+//a cancelled capture's data is not sent.
+static void readCaptureOverrun()
+{
+    if(lastCaptureType == CAPTURE_TYPE_BLAST)
+    {
+        uint32_t clkdiv = capturePIO->sm[sm_Capture].clkdiv;
+        uint32_t div256 = ((clkdiv & PIO_SM0_CLKDIV_INT_BITS) >> PIO_SM0_CLKDIV_INT_LSB) * 256 +
+                          ((clkdiv & PIO_SM0_CLKDIV_FRAC_BITS) >> PIO_SM0_CLKDIV_FRAC_LSB);
+
+        if(div256 < BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256)
+        {
+            lastCaptureOverrun = OVERRUN_UNKNOWN;
+            return;
+        }
+    }
+
+    lastCaptureOverrun = (capturePIO->fdebug & (1u << (PIO_FDEBUG_RXSTALL_LSB + sm_Capture))) ? OVERRUN_DETECTED : OVERRUN_NONE;
+}
 
 //DMA channel handler, not in memory to speed it up
 void __not_in_flash_func(dma_handler)()
@@ -271,13 +308,18 @@ void abort_DMAs()
     //Unclaim the channels
     dma_channel_unclaim(dmaPingPong0);
     dma_channel_unclaim(dmaPingPong1);
+
+    //Restore DMA priority to normal (configureCaptureDMAs raised it)
+    bus_ctrl_hw->priority = 0;
 }
 
 #ifdef SUPPORTS_COMPLEX_TRIGGER
 
 //Triggered when a fast capture ends
-void fast_capture_completed() 
+void fast_capture_completed()
 {
+    readCaptureOverrun();
+
     //Disable the GPIO's
     disable_gpios();
 
@@ -314,8 +356,10 @@ void check_fast_interrupt()
 }
 
 //Triggered when a complex capture ends
-void complex_capture_completed() 
+void complex_capture_completed()
 {
+    readCaptureOverrun();
+
     //Disable the GPIO's
     disable_gpios();
 
@@ -352,15 +396,25 @@ void complex_capture_completed()
 //Triggered when a blast capture ends
 void blast_capture_completed()
 {
+    //Stop sampling before anything else: the program samples for as long as it runs, and only the
+    //drain channel, aborted below, keeps its FIFO from filling. Then the overrun flag covers exactly
+    //the capture (I3)
+    pio_sm_set_enabled(capturePIO, sm_Capture, false);
+    readCaptureOverrun();
+
     //Clear the irq
     dma_channel_acknowledge_irq0(dmaPingPong0);
 
-    //Not needed, left for sanity
+    //Clear both enables before the aborts: the RP2350 needs the enable bits of a channel and of the
+    //channels chained to it cleared before an abort, or they can be re-triggered (erratum E5, per the
+    //SDK's dma_channel_abort)
     hw_clear_bits(&dma_hw->ch[dmaPingPong0].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    hw_clear_bits(&dma_hw->ch[dmaPingPong1].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
 
     //Abort any pending transfer: a cancelled blast leaves the channel paused mid-transfer, and the
-    //next capture to claim it would resume the stale count (F1)
+    //next capture to claim it would resume the stale count (F1). The drain channel runs until aborted
     dma_channel_abort(dmaPingPong0);
+    dma_channel_abort(dmaPingPong1);
 
     //Disable IRQ0
     dma_channel_set_irq0_enabled(dmaPingPong0, false);
@@ -369,14 +423,14 @@ void blast_capture_completed()
 
     //Unclaim the channels
     dma_channel_unclaim(dmaPingPong0);
+    dma_channel_unclaim(dmaPingPong1);
 
     //Restore DMA priority to normal
     bus_ctrl_hw->priority = 0;
 
     lastTail = lastPostSize; //TODO: CHECK
 
-    //Stop PIO program and clear
-    pio_sm_set_enabled(capturePIO, sm_Capture, false);
+    //Release the PIO program (stopped above) and clear
     pio_sm_unclaim(capturePIO, sm_Capture);
     
     pio_remove_program(capturePIO, &BLAST_CAPTURE_program, captureOffset);
@@ -387,8 +441,10 @@ void blast_capture_completed()
 
 
 //Triggered when a simple capture ends
-void simple_capture_completed() 
+void simple_capture_completed()
 {
+    readCaptureOverrun();
+
     //Disable the GPIO's
     disable_gpios();
 
@@ -452,16 +508,31 @@ void configureBlastDMA(CHANNEL_MODE channelMode, uint32_t length)
     }
 
     dmaPingPong0 = dma_claim_unused_channel(true);
+    dmaPingPong1 = dma_claim_unused_channel(true);
 
     //Configure first capture DMA
     dmaConfig = dma_channel_get_default_config(dmaPingPong0);
     channel_config_set_read_increment(&dmaConfig, false); //Do not increment read address
     channel_config_set_write_increment(&dmaConfig, true); //Increment write address
     channel_config_set_transfer_data_size(&dmaConfig, transferSize); //Transfer size is based on capture mode
+    channel_config_set_chain_to(&dmaConfig, dmaPingPong1); //Hand over to the drain channel after the last sample
     channel_config_set_dreq(&dmaConfig, pio_get_dreq(capturePIO, sm_Capture, false)); //Set DREQ as RX FIFO
     channel_config_set_enable(&dmaConfig, true); //Enable the channel
 
     dma_channel_set_irq0_enabled(dmaPingPong0, true); //Enable IRQ 0
+
+    //Configure the drain channel (I3). The blast program samples until it is stopped, so without this
+    //its FIFO would fill as soon as the capture channel finished, and the stall would set the overrun
+    //flag on every capture. This keeps emptying the FIFO into blastDrainSink until the completion
+    //handler has stopped the program; its count, about 0.67 s at 400 MS/s, only has to outlast the
+    //handler's latency. It also makes the overrun flag cover the hand-over between two channels at the
+    //blast rate.
+    dma_channel_config drainConfig = dma_channel_get_default_config(dmaPingPong1);
+    channel_config_set_read_increment(&drainConfig, false);
+    channel_config_set_write_increment(&drainConfig, false);
+    channel_config_set_transfer_data_size(&drainConfig, DMA_SIZE_32);
+    channel_config_set_dreq(&drainConfig, pio_get_dreq(capturePIO, sm_Capture, false));
+    channel_config_set_enable(&drainConfig, true);
 
     //Set interrupt handler and enable it
     irq_set_exclusive_handler(DMA_IRQ_0, blast_capture_completed);
@@ -471,8 +542,9 @@ void configureBlastDMA(CHANNEL_MODE channelMode, uint32_t length)
     //Full priority to the DMA
     bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
 
+    dma_channel_configure(dmaPingPong1, &drainConfig, &blastDrainSink, &capturePIO->rxf[sm_Capture], 0x0FFFFFFF, false); //Configure the drain channel but don't trigger it
     dma_channel_configure(dmaPingPong0, &dmaConfig, captureBuffer, &capturePIO->rxf[sm_Capture], length, true); //Configure the channel and trigger it
-   
+
 }
 
 //Configure the two DMA channels
@@ -529,6 +601,10 @@ void configureCaptureDMAs(CHANNEL_MODE channelMode)
     irq_set_enabled(DMA_IRQ_0, true);
     irq_set_priority(DMA_IRQ_0, 0);
 
+    //Full priority to the DMA, as for blast: a stall longer than the FIFO's depth loses samples (I3).
+    //abort_DMAs restores it
+    bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
+
     dma_channel_configure(dmaPingPong1, &dmaPingPong1Config, captureBuffer, &capturePIO->rxf[sm_Capture], transferCount, false); //Configure the channel but don't trigger it
     dma_channel_configure(dmaPingPong0, &dmaPingPong0Config, captureBuffer, &capturePIO->rxf[sm_Capture], transferCount, true); //Configure the and trigger it
 
@@ -543,11 +619,10 @@ void StopCapture()
     if(!captureFinished)
     {
         //Ensure the DMA channels are stopped, else they will overrun the buffer when the interrupts are disabled.
-        //A blast capture uses only dmaPingPong0; dmaPingPong1 may then be a channel someone else owns (F14)
+        //Every capture type claims both channels (a blast's second is its drain channel, I3), so neither
+        //can be a channel someone else owns (F14)
         hw_clear_bits(&dma_hw->ch[dmaPingPong0].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
-
-        if(lastCaptureType != CAPTURE_TYPE_BLAST)
-            hw_clear_bits(&dma_hw->ch[dmaPingPong1].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+        hw_clear_bits(&dma_hw->ch[dmaPingPong1].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
 
         #ifdef SUPPORTS_COMPLEX_TRIGGER
 
@@ -1057,6 +1132,10 @@ bool StartCaptureBlast(uint32_t freq, uint32_t length, const uint8_t* capturePin
     //Autopush per dword
     sm_config_set_in_shift(&smConfig, true, true, 0);
 
+    //The program never pulls, so join the TX FIFO to the RX FIFO: 8 entries instead of 4 to ride out
+    //a DMA stall, at one sample per clock (I3)
+    sm_config_set_fifo_join(&smConfig, PIO_FIFO_JOIN_RX);
+
     //Configure trigger pin as JMP pin.
     sm_config_set_jmp_pin(&smConfig, triggerPin);
 
@@ -1258,6 +1337,12 @@ bool IsCapturing()
 {
     //If you need an explanation of this, you're a fool. :P
     return !captureFinished;
+}
+
+//Whether the last capture's state machine stalled on a full FIFO, so samples are missing (I3)
+OVERRUN_STATE GetCaptureOverrun()
+{
+    return lastCaptureOverrun;
 }
 
 uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* captureMode)
