@@ -9,7 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Initialise pico_sdk from installed location
 # (note this can come from environment, CMake cache etc)
 
-# == DO NEVER EDIT THE NEXT LINES for Raspberry Pi Pico VS Code Extension to work ==
+# == DO NOT EDIT THE FOLLOWING LINES for the Raspberry Pi Pico VS Code Extension to work ==
 if(WIN32)
     set(USERHOME $ENV{USERPROFILE})
 else()
@@ -18,18 +18,28 @@ endif()
 set(sdkVersion 2.0.0)
 set(toolchainVersion 13_2_Rel1)
 set(picotoolVersion 2.0.0)
-include(LogicAnalyzer_Build_Settings.cmake)
-include(${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
-
-
+set(picoVscode ${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
+if (EXISTS ${picoVscode})
+    include(${picoVscode})
+endif()
 # ====================================================================================
+
+# Without the VS Code extension, give the tool locations on the command line instead:
+# PICO_SDK_PATH, PICO_TOOLCHAIN_PATH, pioasm_DIR and picotool_DIR (as
+# LogicAnalyzer_V2_Firmware.vcxproj does).
+
+include(LogicAnalyzer_Build_Settings.cmake)
+
 if(NOT BOARD_TYPE)
     message(FATAL_ERROR "Board not set, configure the build on LogicAnalyzer_Build_Settings.cmake")
 endif()
 
+# PICO_BOARD is set with FORCE so that a change of BOARD_TYPE reaches a build folder that was
+# configured before. A change between chips (pico/pico_w to pico2) still needs a new build folder;
+# the SDK stops with an error saying so.
 if((BOARD_TYPE STREQUAL "BOARD_PICO_W") OR (BOARD_TYPE STREQUAL "BOARD_PICO_W_WIFI"))
     message(STATUS "Setting PICO_BOARD to pico_w")
-    set(PICO_BOARD pico_w CACHE STRING "Board type")
+    set(PICO_BOARD pico_w CACHE STRING "Board type" FORCE)
     message(STATUS "Forcing Debug for W build")
     set(CMAKE_BUILD_TYPE Debug)
     if(TURBO_MODE)
@@ -37,13 +47,20 @@ if((BOARD_TYPE STREQUAL "BOARD_PICO_W") OR (BOARD_TYPE STREQUAL "BOARD_PICO_W_WI
     endif()
 elseif(BOARD_TYPE STREQUAL "BOARD_PICO_2")
     message(STATUS "Setting PICO_BOARD to pico2")
-    set(PICO_BOARD pico2 CACHE STRING "Board type")
+    set(PICO_BOARD pico2 CACHE STRING "Board type" FORCE)
 else()
     message(STATUS "Setting PICO_BOARD to pico")
-    set(PICO_BOARD pico CACHE STRING "Board type")
+    set(PICO_BOARD pico CACHE STRING "Board type" FORCE)
 endif()
 
 if(TURBO_MODE)
+    # A DEBUG_BUILD runs from flash rather than RAM. Turbo mode raises the system clock to 400 MHz
+    # without changing the divider of the flash interface's clock, so the flash clock rises with
+    # it, probably beyond the flash's rating (not measured). Refuse the combination until the
+    # divider is handled.
+    if(DEBUG_BUILD)
+        message(FATAL_ERROR "DEBUG_BUILD cannot be combined with TURBO_MODE: set TURBO_MODE to 0 in LogicAnalyzer_Build_Settings.cmake for a debug build")
+    endif()
     message(WARNING "WARNING!! Turbo mode enabled! Device will be extremely overclocked and overvoltaged!")
     add_compile_definitions(TURBO_MODE)
 endif()
@@ -85,6 +102,11 @@ pico_generate_pio_header(${PROJECT_NAME}
 pico_set_program_name(LogicAnalyzer "LogicAnalyzer")
 pico_set_program_version(LogicAnalyzer "6.0")
 add_compile_definitions(FIRMWARE_VERSION="V6_0")
+# This firmware's own name, in the ID reply between the board name and the version:
+# LOGIC_ANALYZER_PICO_2_BREADBOX_V6_0. The stock software reads only the version at the end (which
+# stays V6_0 while the protocol is 6.0's) and looks for "WIFI" anywhere, so the name must never
+# contain "WIFI". See doc/planning/Engine Review and Improvement Plan.md, Decision 6.
+add_compile_definitions(FIRMWARE_NAME="BREADBOX")
 
 pico_enable_stdio_uart(LogicAnalyzer 0)
 pico_enable_stdio_usb(LogicAnalyzer 1)
@@ -99,7 +121,6 @@ if(BOARD_TYPE STREQUAL "BOARD_PICO_2")
 endif()
 if(BOARD_TYPE STREQUAL "BOARD_PICO_W")
     message(STATUS "Configuring for Pico W without WiFi support")
-    set(PICO_BOARD pico_w)
     add_compile_definitions(BUILD_PICO_W)
     set (CYW_LIB pico_cyw43_arch_none)
 endif()

@@ -2,9 +2,8 @@
 
 # Engine Review and Improvement Plan
 
-**Status, 2026-12-19:** a plan, awaiting Bob's go-ahead. Nothing in this repository has been
-changed for it except this document. (The one other uncommitted change, the CLCapture fixes of
-2026-12-18, came before it.)
+**Status, 2026-12-19:** under way. Bob has answered Decisions 1-4 (see "Decisions for Bob"),
+and work starts with Phase 0. Decisions 5 and 6 are open.
 
 **Why:** Breadbox, Bob's Z80 emulator project, is to use five of these analysers (V6.0 boards
 with a Raspberry Pi Pico 2) to measure the timing of a Teensy 4.1's pins to within a few
@@ -443,12 +442,77 @@ matter for blast captures. For the other modes, measure them with the test sourc
      SDK is to find out.
    - **The CMake files** require the VS Code Pico extension's `pico-vscode.cmake` (F78). Make
      it optional, and fix F79 and F80 while there.
-   - **Downloads** need Bob's go-ahead (Decision 3).
+     - **Done, 2026-12-19,** in `Firmware/LogicAnalyzer_V2/CMakeLists.txt`. F78: the include is
+       now conditional, in the form v6_5 and the extension's newer template use. F79:
+       `PICO_BOARD` is set with FORCE, and the ineffective set after `pico_sdk_init` is gone.
+       F80: `DEBUG_BUILD` with `TURBO_MODE` now stops at configure. The flash divider itself was
+       not measured. In SDK 2.0.0 an RP2350 flash build leaves the flash clock to the boot ROM
+       (`PICO_EMBED_XIP_SETUP` is 0), so the review's ~200 MHz is unconfirmed.
+     - **Checked:** with `DEBUG_BUILD=1` the configure fails with the new message; configuring a
+       built folder with `-DPICO_BOARD=pico` comes back as `pico2`.
+     - `LogicAnalyzer_V2_Firmware.vcxproj` now takes the tools from `D:\RaspberryPi`, Breadbox's
+       Arm GCC and Visual Studio's CMake (4.3.1) and Ninja (1.13.2), instead of the extension's
+       `%USERPROFILE%\.pico-sdk`. Its Debug configuration needs `TURBO_MODE` 0 (F80).
+       `publish.ps1` and `.vscode` still use the extension's folder.
+   - **Downloaded, 2026-12-19,** into `D:\RaspberryPi\` (Decision 3), the versions the 6.0
+     source pins. The zips are kept in `D:\RaspberryPi\Downloads` (SHA-256s below).
+     - `pico-sdk-2.0.0\`: GitHub's source zip of tag 2.0.0. It has no submodules, so
+       `lib\tinyusb` holds TinyUSB at the commit 2.0.0 pins, unpacked from TinyUSB's archive
+       of that commit. The other submodules (cyw43-driver, lwip, btstack, mbedtls) serve only
+       the Pico W builds and are absent.
+     - `pico-sdk-tools-2.0.0\pioasm\`: from pico-sdk-tools release v2.0.0-5.
+     - `picotool-2.0.0\picotool\`: from the same release. It reports `picotool v2.0.0`.
+     - The Arm GCC is Breadbox's 15.3.rel2, used where it is; 13.2.Rel1 only if that fails.
+
+     ```
+     a20b5734308cc25ae3e3d04c10344f2ed71486ae29624b7bb87e93876d5b9238  pico-sdk-2.0.0.zip
+     e9ede21dfe5d678c2b72aeef479822be486f56864f73591241180c22300f8778  tinyusb-4232642899362fa5e9cf0dc59bad6f1f6d32c563.zip
+     d9b003742329ab9d0501796c51ca7c83bbacaefee8c7039f095786f6603fdac5  pico-sdk-tools-2.0.0-x64-win.zip
+     653f785167b9892e887ddbf0803f9a804338035e7c0f22ee53bcd419bdd782dd  picotool-2.0.0-x64-win.zip
+     ```
    - **First,** build the current source, and compare its behaviour with the release image on
      board 1.
+     - **Done, 2026-12-19.** The unchanged 6.0 source, Turbo, Pico 2, builds with GCC 15.3.1
+       with no warnings, from the shell and from the project file (Rebuild, Release), and the two
+       images are byte-identical. picotool shows the same program, version, SDK, board and
+       build type as the release image, which is 524 bytes shorter (GCC 13.2).
+     - **On board 1,** each image was flashed in turn (command 4, then a copy to the BOOTSEL
+       drive), and given the same tests by two scratch PowerShell scripts outside the
+       repository: the ID request; Edge captures of 8 and 24 channels, 10 MHz, pre 512, post
+       1024, on a falling edge of channel 0; and a rising-edge capture cancelled after 3 s
+       with one 0xFF byte, then the ID request again. Both images gave the same ID reply,
+       1,536 samples, no stamps and no trailing bytes, with byte-identical sample data, and
+       both answered after the cancel. Board 1 was left on the release image.
+     - **Limit:** nothing drove the inputs, so every sample was 0 on every channel. This shows
+       the capture, transfer and cancel paths work. It says nothing about sampling accuracy,
+       which needs the known signal (step 3).
+     - **Seen on the way,** the first hardware evidence for two findings. The falling-edge
+       capture fired with channel 0 low throughout and no edge at all (F11). The data began
+       2.1 s after `CAPTURE_STARTED` in all four captures (I9's sleeps).
+     - **The release image** that board 1 runs is at
+       `%TEMP%\la-fw\v6.0.0\…_BOARD_PICO_2_Turbo\…_BOARD_PICO_2_Turbo.uf2`, a Temp folder.
 2. **Flash without touching the board.** Command 4 restarts a board into its bootloader, and
    the UF2 is then copied to its drive, as done by hand on 2026-12-18. Script that, choosing
    the board by its USB serial number.
+   - **Done, 2026-12-19:** `tools/la_flash.py`, with unit tests in `tools/test_la_flash.py`.
+     Its header says how to use it.
+   - **Finding the drive:** the RP2350's bootloader reports the same USB serial number as the
+     firmware (board 1: A3ACBADF123717BE in both), and Windows' `Get-Disk` gives that serial
+     number for the boot drive. So the drive is found by serial number, which stays exact with
+     several boards attached.
+   - **Before sending anything,** it checks that the file is a UF2 image for the board's chip
+     (RP2350 or RP2040, from its blocks' family IDs), and it opens only the analyser's ports.
+   - **Checked:**
+     - `python -m unittest discover -s tools -p "test_*.py"`: 29 tests pass, 8 of them for this
+       script.
+     - **On board 1:** it refused a non-UF2 file, an image relabelled for the RP2040 and a port
+       that is not an analyser, each before sending anything. It flashed our build, then the
+       release image, in about 6 s each. It also flashed a board already in its bootloader.
+       Board 1 was left on the release image.
+   - **Limit:** our build and the release image give the same ID reply, so `--expect-id`
+     cannot yet tell which is running. Here, what shows each flash worked is the bootloader
+     round trip, the completed copy and the board's return. The firmware's own name (Decision
+     6) will let `--expect-id` show it.
 3. **A known signal.** The analyser boards cannot drive their own inputs (the TXU0104s drive
    the Pico's pins), so the test source must be separate.
    - **Candidates:** the second Teensy, with a Breadbox probe build that drives a set of pins
@@ -459,6 +523,35 @@ matter for blast captures. For the other modes, measure them with the test sourc
 4. **A host test harness:** a Python script that runs CLCapture, reads its output, and checks
    the captured pattern against what the source drove. It becomes the regression test for
    every later phase.
+   - **Written, 2026-12-19,** ahead of step 2 at Bob's request: `tools/la_harness.py`, with
+     its unit tests in `tools/test_la_harness.py`. Its header says how to use it. It follows
+     Breadbox's `tools/` scripts: the system Python with pyserial, and the board chosen by its
+     USB serial number (`--serial`, or `LA_SERIAL`).
+   - **What it checks:** inputs held constant; a clock of a given frequency (every period and
+     high time, and the mean frequency in ppm); a binary counter on adjacent channels (each
+     step +1, evenly spaced, and how far apart the bits change); and the trigger's position,
+     edge included. It always checks that CLCapture succeeds and writes the samples asked for.
+   - **Never leaves a board armed:** a capture that does not trigger is stopped with Ctrl+Break,
+     which CLCapture answers by cancelling on the device. The harness then sends a cancel byte
+     and asks for the ID, in that order (the other order would cause F26).
+   - **Never touches another device:** it opens only ports with the analyser's USB IDs, and
+     refuses any other `--port`.
+   - **Checked:**
+     - `python -m unittest discover -s tools -p "test_*.py"`: 21 tests pass. Each check is
+       tested on correct synthetic captures and on the defects it exists for: dropped samples,
+       a missing edge, a wrong duty cycle, swapped or stuck counter bits, skew, a level trigger
+       and a late edge.
+     - **On board 1 (release image), inputs idle:** `list` shows its ID reply. A 24-channel
+       capture passes `count` and `constant:0`, and fails `trigger` with F11, as expected. A
+       16-channel capture of 102,000 samples at 100 MS/s passes. A capture that never
+       triggers is stopped after the timeout, and the board answers afterwards.
+     - **Not yet checked:** `clock`, `counter` and the edge half of `trigger` on real signals.
+       They need step 3's source.
+   - **For step 3,** the harness's `counter` check suggests a pattern for the Teensy probe: a
+     binary counter written to adjacent GPIO6 pins, one store per step, at a known interval.
+     One capture then shows lost or repeated samples, wrong channel order, stuck channels and
+     channel-to-channel skew. The 4 MHz CLK that Breadbox's ordinary firmware already drives
+     suits the `clock` check without any probe build.
 
 ### Phase 1: correctness (I1-I8)
 
@@ -466,6 +559,23 @@ matter for blast captures. For the other modes, measure them with the test sourc
   Bob commits.
 - With them, the driver and CLCapture fixes they need (I11's reads, and I13's fixes).
 - **Done when** a few thousand mixed captures all pass their pattern checks, with no hang.
+
+**Progress:**
+
+1. **I6, part 1, 2026-12-19: the parser restarts on a 0x55** (F26), in `processData`,
+   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c`. The host escapes every 0x55 inside a frame, so
+   a raw 0x55 that does not follow the closing 0xAA now always starts a new frame.
+   - **Test:** `la_harness.py abandon` (added for this). It arms a capture that cannot trigger,
+     closes the port without cancelling, then sends the stock ID request up to five times.
+   - **Before (BREADBOX build without the fix):** no answer in five attempts; F26 reproduced.
+     A single byte other than 0x55 recovers the board, as the harness's cleanup showed, so
+     F26's "until power-cycled" holds only for hosts that send nothing but whole frames, like
+     the stock driver.
+   - **After:** answered on attempt 2. The first request is still lost, its 0x55 taken as the
+     cancel; parts 2 and 3 of I6 deal with that.
+   - **Regression:** an idle 24-channel capture passes; a capture that never triggers is
+     stopped and the board answers; a capture whose request carries five 0x55 bytes, all
+     escaped (rate 5,592,405, pre 597, post 1109), passes.
 
 ### Phase 2: automation (I9-I13)
 
@@ -493,19 +603,32 @@ legacy firmware. Fix them here, or offer them upstream (Decision 5).
    - The beta brings 32-channel generalisation and a widened burst field. It fixes F10 and
      caps F5, and nothing else here.
    - My recommendation: `master`, taking from v6_5 only what is needed.
+   - **Decided, 2026-12-19:** work from the 6.0 base (`master`), and bring in from v6_5
+     whatever proves useful and appropriate.
 2. **Protocol compatibility:** keep upstream's 6.0 software working with our firmware, with
    new behaviour only when the host asks for it; or change the protocol freely and use only
    our own host tools?
    - The stock driver accepts any version from V6_0 up, so it cannot detect an incompatible
      change.
    - My recommendation: negotiate, as in I10.
+   - **Decided, 2026-12-19:** negotiate, as recommended.
 3. **Downloads for the firmware build:** the Pico SDK and picotool, and possibly another Arm
    GCC. Keep them in a git-ignored `toolcache` here, as Breadbox does?
+   - **Decided, 2026-12-19:** yes, but on the D: drive rather than in this repository: in
+     `D:\RaspberryPi\`, following that drive's vendor/product-version layout (`D:\Nxp\…`).
 4. **The test signal:** the second Teensy, with a Breadbox probe build, or a bare Pico 2?
+   - **Decided, 2026-12-19:** the second Teensy, when Phase 0 reaches that step.
 5. **The rest of the findings:** fix them here, leave them, or report them upstream
    (gusmanb/logicanalyzer)? Reporting upstream is public, so it is Bob's call.
 6. **The version string:** what our firmware calls itself. The driver needs V6_0 or later, and
    MultiAnalyzerDriver needs every board to report the same version.
+   - **Decided, 2026-12-19:** `BREADBOX`, between the board name and the version:
+     `LOGIC_ANALYZER_PICO_2_BREADBOX_V6_0`. The version stays V6_0 while the protocol is 6.0's
+     (Decision 2). Our own version number and build will come in a negotiated ID line (I10).
+   - **Done the same day:** `FIRMWARE_NAME` in `Firmware/LogicAnalyzer_V2/CMakeLists.txt`, used
+     in the ID reply in `LogicAnalyzer.c`. Board 1 runs it: `la_flash.py --expect-id
+     PICO_2_BREADBOX_V6_0` passed, and CLCapture, through the stock driver, connected and
+     captured.
 
 ## Appendix A: the review's findings
 
@@ -821,6 +944,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Close the GUI or driver during an armed USB capture and reconnect: every ID frame
   leaves a held 55, and the handshake times out forever.
+
+  *Reproduced on board 1, 2026-12-19,* with `la_harness.py abandon`. Any byte other than 0x55
+  clears it. Parser part fixed; see Phase 1, "Progress", step 1.
 
 - **F27** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:474`

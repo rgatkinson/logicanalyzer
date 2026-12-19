@@ -206,6 +206,13 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 {
     for(uint pos = 0; pos < length; pos++)
     {
+        //The host escapes every 0x55 inside a frame, so a raw 0x55 is either the end of a frame
+        //(after its 0xAA) or the start of a new one. Treat any other 0x55 as a start, so that
+        //whatever came before it (the rest of a frame whose first byte an armed capture took as
+        //its cancel, or a truncated frame) cannot make the parser miss the frame it begins (F26).
+        if(data[pos] == 0x55 && bufferPos > 0 && messageBuffer[bufferPos - 1] != 0xAA)
+            bufferPos = 0;
+
         //Store char in buffer and increment position
         messageBuffer[bufferPos++] = data[pos];
         
@@ -249,7 +256,7 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
                         else
                         {
-                            sendResponse("LOGIC_ANALYZER_"BOARD_NAME"_"FIRMWARE_VERSION"\n", fromWiFi);
+                            sendResponse("LOGIC_ANALYZER_"BOARD_NAME"_"FIRMWARE_NAME"_"FIRMWARE_VERSION"\n", fromWiFi);
 
                             char msg[64];
                             
