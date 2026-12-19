@@ -9,6 +9,7 @@
 #include "hardware/exception.h"
 #include "hardware/structs/syscfg.h"
 #include "hardware/structs/systick.h"
+#include "hardware/structs/scb.h"
 #include "hardware/structs/bus_ctrl.h"
 #include "LogicAnalyzer.pio.h"
 
@@ -54,6 +55,8 @@ static volatile uint8_t timestampIndex;
 static volatile uint8_t systickLoops;
 static exception_handler_t oldNMIHandler;
 static exception_handler_t oldSysTickHandler;
+static bool burstsMeasured;                                 //True while the NMI and SysTick handlers are hooked for burst timestamps
+static const pio_program_t* simpleCaptureProgram;           //The program StartCaptureSimple loaded, so that the cleanup removes that one
 
 //Pin mapping, used to map the channels to the PIO program
 //COMPLEX_TRIGGER_IN_PIN is added at the end of the array to support the chained mode
@@ -259,8 +262,8 @@ void abort_DMAs()
     dma_channel_abort(dmaPingPong1);
 
     //Disable IRQ0
-    dma_channel_set_irq0_enabled(dmaPingPong0, false); //Enable IRQ 0
-    dma_channel_set_irq0_enabled(dmaPingPong1, false); //Enable IRQ 0
+    dma_channel_set_irq0_enabled(dmaPingPong0, false);
+    dma_channel_set_irq0_enabled(dmaPingPong1, false);
     irq_set_enabled(DMA_IRQ_0, false);
 
     irq_remove_handler (DMA_IRQ_0, dma_handler);
@@ -283,13 +286,13 @@ void fast_capture_completed()
     //Abort DMA channels
     abort_DMAs();
 
-    //Clear PIO interrupt 0 and unhook handler
+    //Clear PIO interrupt 0 (a fast capture has no handler: its end is polled, see check_fast_interrupt)
     pio_interrupt_clear(capturePIO, 0);
 
     //Stop PIO capture program and clear
     pio_sm_set_enabled(capturePIO, sm_Capture, false);
     pio_sm_unclaim(capturePIO, sm_Capture);
-    
+
     pio_remove_program(capturePIO, &FAST_CAPTURE_program, captureOffset);
 
     //Stop PIO trigger program and clear
@@ -355,8 +358,12 @@ void blast_capture_completed()
     //Not needed, left for sanity
     hw_clear_bits(&dma_hw->ch[dmaPingPong0].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
 
+    //Abort any pending transfer: a cancelled blast leaves the channel paused mid-transfer, and the
+    //next capture to claim it would resume the stale count (F1)
+    dma_channel_abort(dmaPingPong0);
+
     //Disable IRQ0
-    dma_channel_set_irq0_enabled(dmaPingPong0, false); //Enable IRQ 0
+    dma_channel_set_irq0_enabled(dmaPingPong0, false);
     irq_set_enabled(DMA_IRQ_0, false);
     irq_remove_handler (DMA_IRQ_0, blast_capture_completed);
 
@@ -399,7 +406,9 @@ void simple_capture_completed()
     pio_interrupt_clear (capturePIO, 1);
     pio_set_irq1_source_enabled(capturePIO, pis_interrupt1, false);
 
-    if(timestampIndex)
+    //Unhook the burst timestamp handlers if they were hooked. Tested by flag, not by timestampIndex,
+    //which is 0 before the first stamp and could wrap (F5)
+    if(burstsMeasured)
     {
 #if defined(BUILD_PICO_2)
         EPPB->NMI_MASK0 = 0;
@@ -409,16 +418,14 @@ void simple_capture_completed()
         exception_restore_handler(NMI_EXCEPTION, oldNMIHandler);
         systick_hw->csr = 0;
         exception_restore_handler(SYSTICK_EXCEPTION, oldSysTickHandler);
+        burstsMeasured = false;
     }
 
     //Stop PIO program and clear
     pio_sm_set_enabled(capturePIO, sm_Capture, false);
     pio_sm_unclaim(capturePIO, sm_Capture);
-    
-    if(lastTriggerInverted)
-        pio_remove_program(capturePIO, &POSITIVE_CAPTURE_program, captureOffset);
-    else
-        pio_remove_program(capturePIO, &NEGATIVE_CAPTURE_program, captureOffset);
+
+    pio_remove_program(capturePIO, simpleCaptureProgram, captureOffset);
 
     //Mark the capture as finished
     captureFinished = true;
@@ -529,13 +536,18 @@ void configureCaptureDMAs(CHANNEL_MODE channelMode)
 
 void StopCapture()
 {
+    //Interrupts off before captureFinished is tested, so that a completion interrupt cannot run the
+    //teardown between the test and the teardown below, which would then run it twice (F16)
+    uint32_t int_status = save_and_disable_interrupts();
+
     if(!captureFinished)
     {
-        //Ensure the DMA channels are stopped, else they will overrun the buffer when the interrupts are disabled
+        //Ensure the DMA channels are stopped, else they will overrun the buffer when the interrupts are disabled.
+        //A blast capture uses only dmaPingPong0; dmaPingPong1 may then be a channel someone else owns (F14)
         hw_clear_bits(&dma_hw->ch[dmaPingPong0].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
-        hw_clear_bits(&dma_hw->ch[dmaPingPong1].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
 
-        uint32_t int_status = save_and_disable_interrupts();
+        if(lastCaptureType != CAPTURE_TYPE_BLAST)
+            hw_clear_bits(&dma_hw->ch[dmaPingPong1].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
 
         #ifdef SUPPORTS_COMPLEX_TRIGGER
 
@@ -556,9 +568,51 @@ void StopCapture()
             blast_capture_completed();
 
         #endif
-
-        restore_interrupts(int_status);
     }
+
+    restore_interrupts(int_status);
+}
+
+/// @brief Checks the parts of a capture request that every capture type shares (I5): the channel
+/// mode and the capture channels.
+/// @param captureMode Channel mode requested
+/// @param capturePins Capture channels requested
+/// @param capturePinCount Number of capture channels
+/// @return The number of samples the buffer holds in this channel mode, or 0 if the request is invalid
+static uint32_t validateCaptureRequest(CHANNEL_MODE captureMode, const uint8_t* capturePins, uint8_t capturePinCount)
+{
+    uint32_t maxSamples;
+    uint8_t modeChannels;
+
+    switch(captureMode)
+    {
+        case MODE_8_CHANNEL:
+            maxSamples = CAPTURE_BUFFER_SIZE;
+            modeChannels = 8;
+            break;
+        case MODE_16_CHANNEL:
+            maxSamples = CAPTURE_BUFFER_SIZE / 2;
+            modeChannels = 16;
+            break;
+        case MODE_24_CHANNEL:
+            maxSamples = CAPTURE_BUFFER_SIZE / 4;
+            modeChannels = 24;
+            break;
+        default:
+            return 0; //Unknown channel mode (F22)
+    }
+
+    //GetBuffer packs each channel's bit at its position in the list, so the mode must have a bit
+    //for every channel (F69), and lastCapturePins holds MAX_CHANNELS of them
+    if(capturePinCount < 1 || capturePinCount > modeChannels || capturePinCount > MAX_CHANNELS)
+        return 0;
+
+    //Capture channels index pinMap, whose entry MAX_CHANNELS is the trigger input, not a channel (F3)
+    for(uint8_t i = 0; i < capturePinCount; i++)
+        if(capturePins[i] >= MAX_CHANNELS)
+            return 0;
+
+    return maxSamples;
 }
 
 #ifdef SUPPORTS_COMPLEX_TRIGGER
@@ -582,35 +636,24 @@ bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, co
     //still can glitch on low speeds and also occupies a complete PIO module (but we have one unused, so its not a problem)
 
 
-    int maxSamples;
+    //Bad channel mode or channels?
+    uint32_t maxSamples = validateCaptureRequest(captureMode, capturePins, capturePinCount);
 
-    switch(captureMode)
-    {
-        case MODE_8_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE;
-            break;
-        case MODE_16_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE / 2;
-            break;
-        case MODE_24_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE / 4;
-            break;
-    }
+    if(maxSamples == 0)
+        return false;
 
-    //Too many samples requested?
-    if(preLength + postLength > maxSamples)
+    //Too many or too few samples requested? Each length is checked on its own, so that a huge one
+    //cannot wrap the sum (F39); the program counts postLength - 1, so it must be at least 1
+    if(postLength < 1 || preLength > maxSamples || postLength > maxSamples || preLength + postLength > maxSamples)
         return false;
 
     //Frequency too high?
     if(freq > MAX_FREQ)
         return false;
 
-    //Incorrect pin count?
-    if(capturePinCount < 0 || capturePinCount > MAX_CHANNELS)
-        return false;
-
-    //Bad trigger?
-    if(triggerPinBase > 15 || triggerPinCount > 5 || triggerPinCount < 1 || triggerPinCount + triggerPinBase > 16)
+    //Bad trigger? The value must fit in the trigger's channels, or it can never match (F3)
+    if(triggerPinBase > 15 || triggerPinCount > 5 || triggerPinCount < 1 || triggerPinCount + triggerPinBase > 16 ||
+       triggerValue >= (1u << triggerPinCount))
         return false;
 
     //Clear capture buffer (to avoid sending bad data if the trigger happens before the presamples are filled)
@@ -623,6 +666,12 @@ bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, co
     lastCapturePinCount = capturePinCount;
     lastCaptureComplexFast = true;
     lastCaptureMode = captureMode;
+
+    //Clear capture status and process flags, and set the capture type, before the hardware starts: a
+    //capture that completes within a few cycles would otherwise have its completion overwritten (F15)
+    captureFinished = false;
+    captureProcessed = false;
+    lastCaptureType = CAPTURE_TYPE_FAST;
 
     //Map channels to pins
     for(uint8_t i = 0; i < capturePinCount; i++)
@@ -717,11 +766,6 @@ bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, co
     //Enable trigger state machine
     pio_sm_set_enabled(triggerPIO, sm_Trigger, true);
 
-    //Finally clear capture status and process flags
-    captureFinished = false;
-    captureProcessed = false;
-    lastCaptureType = CAPTURE_TYPE_FAST;
-
     //We're done
     return true;
 }
@@ -751,35 +795,24 @@ bool StartCaptureComplex(uint32_t freq, uint32_t preLength, uint32_t postLength,
     //Finally the trigger also has some cycles of delay, 3 instructions plus 2 cycles of propagation to the ISR, so a maximum of
     //25ns of delay can happen.
 
-    int maxSamples;
+    //Bad channel mode or channels?
+    uint32_t maxSamples = validateCaptureRequest(captureMode, capturePins, capturePinCount);
 
-    switch(captureMode)
-    {
-        case MODE_8_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE;
-            break;
-        case MODE_16_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE / 2;
-            break;
-        case MODE_24_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE / 4;
-            break;
-    }
+    if(maxSamples == 0)
+        return false;
 
-    //Too many samples requested?
-    if(preLength + postLength > maxSamples)
+    //Too many or too few samples requested? Each length is checked on its own, so that a huge one
+    //cannot wrap the sum (F39); the program counts postLength - 1, so it must be at least 1
+    if(postLength < 1 || preLength > maxSamples || postLength > maxSamples || preLength + postLength > maxSamples)
         return false;
 
     //Frequency too high?
     if(freq > MAX_FREQ)
         return false;
 
-    //Incorrect pin count?
-    if(capturePinCount < 0 || capturePinCount > MAX_CHANNELS)
-        return false;
-
-    //Bad trigger?
-    if(triggerPinBase > 15 || triggerPinCount > 16 || triggerPinCount < 1 || triggerPinCount + triggerPinBase > 16)
+    //Bad trigger? The value must fit in the trigger's channels, or it can never match (F3)
+    if(triggerPinBase > 15 || triggerPinCount > 16 || triggerPinCount < 1 || triggerPinCount + triggerPinBase > 16 ||
+       triggerValue >= (1u << triggerPinCount))
         return false;
 
     //Clear capture buffer (to avoid sending bad data if the trigger happens before the presamples are filled)
@@ -792,6 +825,12 @@ bool StartCaptureComplex(uint32_t freq, uint32_t preLength, uint32_t postLength,
     lastCapturePinCount = capturePinCount;
     lastCaptureComplexFast = true;
     lastCaptureMode = captureMode;
+
+    //Clear capture status and process flags, and set the capture type, before the hardware starts: a
+    //capture that completes within a few cycles would otherwise have its completion overwritten (F15)
+    captureFinished = false;
+    captureProcessed = false;
+    lastCaptureType = CAPTURE_TYPE_COMPLEX;
 
     //Map channels to pins
     for(uint8_t i = 0; i < capturePinCount; i++)
@@ -888,11 +927,6 @@ bool StartCaptureComplex(uint32_t freq, uint32_t preLength, uint32_t postLength,
     //Write trigger value to trigger program
     pio_sm_put_blocking(capturePIO, sm_Trigger, triggerValue);
 
-    //Finally clear capture status and process flags
-    captureFinished = false;
-    captureProcessed = false;
-    lastCaptureType = CAPTURE_TYPE_COMPLEX;
-
     //We're done
     return true;
 }
@@ -904,45 +938,53 @@ void __not_in_flash_func(sysTickRoll)()
     systickLoops++;
 }
 
+#if defined(BUILD_PICO_2)
+    #define SYSTICK_PENDING_BIT M33_ICSR_PENDSTSET_BITS
+#else
+    #define SYSTICK_PENDING_BIT M0PLUS_ICSR_PENDSTSET_BITS
+#endif
+
 void __not_in_flash_func(loopEndHandler)()
 {
-    //Save timestamp
-    loopTimestamp[timestampIndex++] = systick_hw->cvr | systickLoops << 24; //timestamp;
+    //This NMI can preempt the SysTick handler: if SysTick has wrapped but its handler has not yet
+    //counted the wrap, the counter has restarted while systickLoops is one short, and the stamp would
+    //be 2^24 ticks out (F17). So take the counter together with the pending state, rereading both if
+    //the wrap fell between them, and count a pending wrap here.
+    uint32_t pending;
+    uint32_t counter;
+
+    do
+    {
+        pending = scb_hw->icsr & SYSTICK_PENDING_BIT;
+        counter = systick_hw->cvr;
+    } while(pending != (scb_hw->icsr & SYSTICK_PENDING_BIT));
+
+    uint32_t loops = (uint32_t)systickLoops + (pending ? 1 : 0);
+
+    //Save timestamp (loops shifted as unsigned: an int shift is undefined from 128 loops on)
+    loopTimestamp[timestampIndex++] = counter | ((loops & 0xFF) << 24);
     //Clear PIO interrupt
     capturePIO->irq = (1u << 1);
 }
 
 bool StartCaptureBlast(uint32_t freq, uint32_t length, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPin, bool invertTrigger, CHANNEL_MODE captureMode)
 {
-    int maxSamples;
+    //Bad channel mode or channels?
+    uint32_t maxSamples = validateCaptureRequest(captureMode, capturePins, capturePinCount);
 
-    switch(captureMode)
-    {
-        case MODE_8_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE;
-            break;
-        case MODE_16_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE / 2;
-            break;
-        case MODE_24_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE / 4;
-            break;
-    }
+    if(maxSamples == 0)
+        return false;
 
-    //Too many samples requested?
-    if(length > maxSamples)
+    //Too many or no samples requested?
+    if(length < 1 || length > maxSamples)
         return false;
 
     //Frequency too high?
     if(freq > MAX_BLAST_FREQ)
         return false;
 
-    //Incorrect pin count?
-    if(capturePinCount < 1 || capturePinCount > MAX_CHANNELS)
-        return false;
-
     //Incorrect trigger pin?
-    if(triggerPin < 0 || triggerPin > MAX_CHANNELS)
+    if(triggerPin > MAX_CHANNELS)
         return false;
 
     //Clear capture buffer (to avoid sending bad data if the trigger happens before the presamples are filled)
@@ -956,6 +998,15 @@ bool StartCaptureBlast(uint32_t freq, uint32_t length, const uint8_t* capturePin
     lastTriggerInverted = invertTrigger;
     lastCaptureComplexFast = false;
     lastCaptureMode = captureMode;
+
+    //A blast takes no timestamps; without this a previous measured capture's would be sent (F7)
+    timestampIndex = 0;
+
+    //Clear capture status and process flags, and set the capture type, before the hardware starts: a
+    //capture that completes within a few cycles would otherwise have its completion overwritten (F15)
+    captureFinished = false;
+    captureProcessed = false;
+    lastCaptureType = CAPTURE_TYPE_BLAST;
 
     //Map channels to pins
     for(uint8_t i = 0; i < capturePinCount; i++)
@@ -1020,12 +1071,6 @@ bool StartCaptureBlast(uint32_t freq, uint32_t length, const uint8_t* capturePin
 
     //Enable state machine
     pio_sm_set_enabled(capturePIO, sm_Capture, true);
-    
-
-    //Finally clear capture status, process flags and capture type
-    captureFinished = false;
-    captureProcessed = false;
-    lastCaptureType = CAPTURE_TYPE_BLAST;
 
     //We're done
     return true;
@@ -1033,36 +1078,35 @@ bool StartCaptureBlast(uint32_t freq, uint32_t length, const uint8_t* capturePin
 
 bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, uint8_t loopCount, uint8_t measureBursts, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPin, bool invertTrigger, CHANNEL_MODE captureMode)
 {
-    int maxSamples;
+    //Bad channel mode or channels?
+    uint32_t maxSamples = validateCaptureRequest(captureMode, capturePins, capturePinCount);
 
-    switch(captureMode)
-    {
-        case MODE_8_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE;
-            break;
-        case MODE_16_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE / 2;
-            break;
-        case MODE_24_CHANNEL:
-            maxSamples = CAPTURE_BUFFER_SIZE / 4;
-            break;
-    }
+    if(maxSamples == 0)
+        return false;
 
-    //Too many samples requested?
-    if(preLength + (postLength * (loopCount + 1)) > maxSamples)
+    //Too many or too few samples requested? Each length is checked on its own, so that a huge one
+    //cannot wrap the total (F39): with postLength within the buffer, postLength * 256 cannot
+    //overflow. The program counts postLength - 1, so it must be at least 1
+    if(postLength < 1 || preLength > maxSamples || postLength > maxSamples || preLength + (postLength * (loopCount + 1)) > maxSamples)
         return false;
 
     //Frequency too high?
     if(freq > MAX_FREQ)
         return false;
 
-    //Incorrect pin count?
-    if(capturePinCount < 1 || capturePinCount > MAX_CHANNELS)
+    //Incorrect trigger pin?
+    if(triggerPin > MAX_CHANNELS)
         return false;
 
-    //Incorrect trigger pin?
-    if(triggerPin < 0 || triggerPin > MAX_CHANNELS)
+    //Measured bursts take loopCount + 2 stamps, and the stamp count is sent as one byte: more than
+    //253 loops would wrap it (F5)
+    if(measureBursts && loopCount > 253)
         return false;
+
+    //Without bursts there is nothing to measure, and the measuring programs would wait forever on
+    //their first stamp, whose handler is hooked only when there are bursts (F4)
+    if(loopCount == 0)
+        measureBursts = 0;
 
     //Clear capture buffer (to avoid sending bad data if the trigger happens before the presamples are filled)
     memset(captureBuffer, 0, sizeof(captureBuffer));
@@ -1075,6 +1119,12 @@ bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, 
     lastTriggerInverted = invertTrigger;
     lastCaptureComplexFast = false;
     lastCaptureMode = captureMode;
+
+    //Clear capture status and process flags, and set the capture type, before the hardware starts: a
+    //capture that completes within a few cycles would otherwise have its completion overwritten (F15)
+    captureFinished = false;
+    captureProcessed = false;
+    lastCaptureType = CAPTURE_TYPE_SIMPLE;
 
     //Map channels to pins
     for(uint8_t i = 0; i < capturePinCount; i++)
@@ -1100,18 +1150,19 @@ bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, 
     if(invertTrigger)
     {
         if(measureBursts)
-            captureOffset = pio_add_program(capturePIO, &NEGATIVE_CAPTURE_MEASUREBURSTS_program);
+            simpleCaptureProgram = &NEGATIVE_CAPTURE_MEASUREBURSTS_program;
         else
-            captureOffset = pio_add_program(capturePIO, &NEGATIVE_CAPTURE_program);
+            simpleCaptureProgram = &NEGATIVE_CAPTURE_program;
     }
     else
     {
         if(measureBursts)
-            captureOffset = pio_add_program(capturePIO, &POSITIVE_CAPTURE_MEASUREBURSTS_program);
+            simpleCaptureProgram = &POSITIVE_CAPTURE_MEASUREBURSTS_program;
         else
-            captureOffset = pio_add_program(capturePIO, &POSITIVE_CAPTURE_program);
-        
+            simpleCaptureProgram = &POSITIVE_CAPTURE_program;
     }
+
+    captureOffset = pio_add_program(capturePIO, simpleCaptureProgram);
 
     //Configure capture pins
     for(int i = 0; i < 24; i++)
@@ -1180,6 +1231,7 @@ bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, 
         systick_hw->cvr = 0x00FFFFFF;
         systick_hw->csr = 0x7;
 
+        burstsMeasured = true;
     }
     
     //Reset timestamp index
@@ -1197,12 +1249,6 @@ bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, 
     //Write loop count and capture length to post program to start the capture process
     pio_sm_put_blocking(capturePIO, sm_Capture, loopCount);
     pio_sm_put_blocking(capturePIO, sm_Capture, postLength - 1);
-    
-
-    //Finally clear capture status, process flags and capture type
-    captureFinished = false;
-    captureProcessed = false;
-    lastCaptureType = CAPTURE_TYPE_SIMPLE;
 
     //We're done
     return true;
@@ -1255,7 +1301,8 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
                     uint32_t blastMask = 0;
 
                     //If the capture was in blast mode and the trigger edge was positive, invert the value
-                    if(lastCaptureType == CAPTURE_TYPE_BLAST && !lastTriggerInverted)
+                    //(not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
+                    if(lastCaptureType == CAPTURE_TYPE_BLAST && !lastTriggerInverted && lastTriggerPin >= INPUT_PIN_BASE)
                         blastMask = 1 << (lastTriggerPin - INPUT_PIN_BASE);
 
                     //Sort channels
@@ -1292,7 +1339,8 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
                     uint16_t blastMask = 0;
 
                     //If the capture was in blast mode and the trigger edge was positive, invert the value
-                    if(lastCaptureType == CAPTURE_TYPE_BLAST && !lastTriggerInverted)
+                    //(not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
+                    if(lastCaptureType == CAPTURE_TYPE_BLAST && !lastTriggerInverted && lastTriggerPin >= INPUT_PIN_BASE)
                         blastMask = 1 << (lastTriggerPin - INPUT_PIN_BASE);
 
                     //Sort channels
@@ -1329,7 +1377,8 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
                     uint8_t blastMask = 0;
 
                     //If the capture was in blast mode and the trigger edge was positive, invert the value
-                    if(lastCaptureType == CAPTURE_TYPE_BLAST && !lastTriggerInverted)
+                    //(not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
+                    if(lastCaptureType == CAPTURE_TYPE_BLAST && !lastTriggerInverted && lastTriggerPin >= INPUT_PIN_BASE)
                         blastMask = 1 << (lastTriggerPin - INPUT_PIN_BASE);
 
                     //Sort channels

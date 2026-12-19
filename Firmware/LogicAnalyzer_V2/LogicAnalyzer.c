@@ -81,18 +81,23 @@
     #define LED_OFF() send_rgb(0,0,32)
 #endif
 
-//Buffer used to store received data
-uint8_t messageBuffer[128];
+//Buffer used to store received data. The longest frame a host sends, the WiFi settings (command and
+//116-byte WIFI_SETTINGS_REQUEST), is 238 bytes with every byte escaped (F21)
+uint8_t messageBuffer[256];
 //Position in the buffer
-uint8_t bufferPos = 0;
+uint16_t bufferPos = 0;
 //Capture status
 bool capturing = false;
 
+//True if the capture running was started over USB
+bool captureFromUSB = false;
+//DTR as the USB host last set it, and whether the host has dropped it since the capture started,
+//as a host does when it closes the port or dies (see tud_cdc_line_state_cb)
+volatile bool usbDtr = false;
+volatile bool usbHostLeft = false;
+
 bool blink = false;
 uint32_t blinkCount = 0;
-
-//Capture request pointer
-CAPTURE_REQUEST* req;
 
 #ifdef USE_CYGW_WIFI
 
@@ -163,6 +168,22 @@ void sendResponse(const char* response, bool toWiFi)
         printf(response);
 }
 
+/// @brief TinyUSB callback for the host's SET_CONTROL_LINE_STATE requests. A host sets DTR when
+/// it opens the port and clears it when it closes the port, including when the program that had
+/// it open dies. A drop from set to clear is recorded, so that an armed capture whose host has
+/// gone is cancelled (F26, I6). The armed loop looks only every second or so, by which time the
+/// next host may have set DTR again, so the drop itself has to be caught here.
+/// @param itf CDC interface
+/// @param dtr Data Terminal Ready
+/// @param rts Request To Send
+void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
+{
+    if(usbDtr && !dtr)
+        usbHostLeft = true;
+
+    usbDtr = dtr;
+}
+
 /// @brief Transfer a buffer of data through USB using the TinyUSB CDC functions
 /// @param data Buffer of data to transfer
 /// @param len Length of the buffer
@@ -221,7 +242,7 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
             bufferPos = 0;
         else if(bufferPos == 2 && messageBuffer[1] != 0xAA) //If we have stored the second byte and it is not 0xAA restart reception
             bufferPos = 0;
-        else if(bufferPos >= 256) //Have we overflowed the buffer? then inform to the host and restart reception
+        else if(bufferPos >= sizeof(messageBuffer)) //Have we overflowed the buffer? then inform to the host and restart reception
         {
             sendResponse("ERR_MSG_OVERFLOW\n", fromWiFi);
             bufferPos = 0;
@@ -231,13 +252,23 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
             if(messageBuffer[bufferPos - 2] == 0xAA && messageBuffer[bufferPos - 1] == 0x55) //Do we have the stop condition?
             {
 
-                //Yes, unescape the buffer,
+                //Yes, unescape the buffer in place. frameLength is then the length of the unescaped
+                //frame (start, command, data, stop), which is what the commands' length checks need.
+                //An escape character must be followed by a byte that is not part of the stop
+                //condition; otherwise the frame is malformed.
                 int dest = 0;
+                bool malformed = false;
 
                 for(int src = 0; src < bufferPos; src++)
                 {
                     if(messageBuffer[src] == 0xF0)
                     {
+                        if(src + 1 >= bufferPos - 2)
+                        {
+                            malformed = true;
+                            break;
+                        }
+
                         messageBuffer[dest] = messageBuffer[src + 1] ^ 0xF0;
                         src++;
                     }
@@ -247,12 +278,22 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                     dest++;
                 }
 
+                int frameLength = dest;
+
+                //Too short to hold a command (55 AA AA 55, or 55 AA 55), or a broken escape?
+                if(malformed || frameLength < 5)
+                {
+                    sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
+                    bufferPos = 0;
+                    continue;
+                }
+
                 switch(messageBuffer[2]) //Check the command we received
                 {
 
                     case 0: //ID request
 
-                        if(bufferPos != 5) //Malformed message?
+                        if(frameLength != 5) //Malformed message?
                             sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
                         else
                         {
@@ -272,9 +313,21 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                         break;
 
                     case 1: //Capture request
-                        
-                        req = (CAPTURE_REQUEST*)&messageBuffer[3]; //Get the request pointer
-                        
+                    {
+                        //The request must be exactly one CAPTURE_REQUEST (F31): a shorter frame would
+                        //take its missing fields from the previous message
+                        if(frameLength != 5 + sizeof(CAPTURE_REQUEST))
+                        {
+                            sendResponse("CAPTURE_ERROR\n", fromWiFi);
+                            break;
+                        }
+
+                        //Copy the request out of the buffer: at &messageBuffer[3] its 16- and 32-bit
+                        //fields are misaligned (F33)
+                        CAPTURE_REQUEST request;
+                        memcpy(&request, &messageBuffer[3], sizeof(request));
+                        CAPTURE_REQUEST* req = &request;
+
                         bool started = false;
 
                         #ifdef SUPPORTS_COMPLEX_TRIGGER
@@ -285,9 +338,9 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                                 started = StartCaptureFast(req->frequency, req->preSamples, req->postSamples, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->count, req->triggerValue, req->captureMode);
                             else if(req->triggerType == 3)
                                 started = StartCaptureBlast(req->frequency, req->postSamples, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
-                            else //Start simple trigger capture
+                            else if(req->triggerType == 0) //Start simple trigger capture
                                 started = StartCaptureSimple(req->frequency, req->preSamples, req->postSamples, req->loopCount, req->measure, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
-                        
+
                         #else
 
                             if(req->triggerType == 1 || req->triggerType == 2)
@@ -297,20 +350,23 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             }
                             else if(req->triggerType == 3)
                                 started = StartCaptureBlast(req->frequency, req->postSamples, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
-                            else //Start simple trigger capture
+                            else if(req->triggerType == 0) //Start simple trigger capture
                                 started = StartCaptureSimple(req->frequency, req->preSamples, req->postSamples, req->loopCount, req->measure, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
-                        
+
                         #endif
 
                         if(started) //If started successfully inform to the host
                         {
+                            captureFromUSB = !fromWiFi;
+                            usbHostLeft = false;
                             sendResponse("CAPTURE_STARTED\n", fromWiFi);
                             capturing = true;
                         }
                         else
-                            sendResponse("CAPTURE_ERROR\n", fromWiFi); //Else notify the error
+                            sendResponse("CAPTURE_ERROR\n", fromWiFi); //Else notify the error (an unknown trigger type included)
 
                         break;
+                    }
                     
                     #ifdef USE_CYGW_WIFI
 
@@ -371,7 +427,14 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 
                     #endif
 
+                    //Commands 4, 5 and 6 carry no data (F31)
                     case 4:
+
+                        if(frameLength != 5)
+                        {
+                            sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
+                            break;
+                        }
 
                         sendResponse("RESTARTING_BOOTLOADER\n", fromWiFi);
                         sleep_ms(1000);
@@ -380,12 +443,24 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 
                     case 5:
 
+                        if(frameLength != 5)
+                        {
+                            sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
+                            break;
+                        }
+
                         blink = true;
                         blinkCount = 0;
                         sendResponse("BLINKON\n", fromWiFi);
                         break;
 
                     case 6:
+
+                        if(frameLength != 5)
+                        {
+                            sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
+                            break;
+                        }
 
                         blink = false;
                         blinkCount = 0;
@@ -740,8 +815,17 @@ int main()
                 LED_OFF();
                 sleep_ms(1000);
 
+                //Has the USB host that started the capture closed the port (or died)? Then cancel
+                //without reading any input: what is waiting is the next host's first frame, whose
+                //leading 0x55 processCancel would otherwise consume as the cancel (F26, I6).
+                if(captureFromUSB && usbHostLeft)
+                {
+                    StopCapture();
+                    capturing = false;
+                    LED_ON();
+                }
                 //Check for cancel request
-                if(processCancel())
+                else if(processCancel())
                 {
                     //Stop capture
                     StopCapture();

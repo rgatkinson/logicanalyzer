@@ -576,6 +576,123 @@ matter for blast captures. For the other modes, measure them with the test sourc
    - **Regression:** an idle 24-channel capture passes; a capture that never triggers is
      stopped and the board answers; a capture whose request carries five 0x55 bytes, all
      escaped (rate 5,592,405, pre 597, post 1109), passes.
+2. **I6, part 2, 2026-12-19: an armed USB capture is cancelled when its host drops DTR**, in
+   `LogicAnalyzer.c`.
+   - **How:** a `tud_cdc_line_state_cb` records a drop of DTR from set to clear. The armed loop
+     looks only every second or so, and by then the next host may have set DTR again, so the
+     callback has to catch the drop itself. The armed loop acts on a recorded drop before it
+     reads any input, so the next host's first frame is left for the parser.
+   - **Scope:** only a capture started over USB, and only a drop, so a host that never sets DTR
+     is unaffected.
+   - **Checked:**
+     - `la_harness.py abandon` answers on attempt 1, three runs out of three.
+     - **The real case:** CLCapture force-killed (TerminateProcess) while armed, then run again
+       at once: the second CLCapture connected and captured. With part 1 alone it could not
+       connect, because the stock driver tries its ID request once.
+     - **Regression:** the step 1 set passes.
+3. **I6, part 3, 2026-12-19: the driver cancels an armed capture when it is disposed** (F37), in
+   `LogicAnalyzerDriver.Dispose`.
+   - **How:** before closing, it sends the 0xFF that `StopCapture` sends. It leaves `capturing`
+     set, so the read task still reports the capture as failed, as before. A first version
+     cleared it, which silenced that report, and the GUI's Forget path needs it to re-enable
+     its controls.
+   - **Checked**, with a scratch C# host that starts a capture through the real driver and
+     disposes it while armed, then the next host's first ID request:
+     - against the committed firmware (step 1 only, so the firmware's DTR cancel cannot hide
+       the driver's part): lost with the old driver, answered with the new, in two runs;
+     - with the step 2 firmware: answered, and the stray 0xFF is dropped by the parser;
+     - CLCapture, the GUI and TerminalCapture build; the regression set passes with CLCapture
+       rebuilt.
+   - **Not checked:** the network path, which is the one this part exists for. There is no
+     WiFi board here.
+4. **I5, 2026-12-19: every request is validated on the device** (F3, F21, F22, F31, F33, and
+   the firmware side of F39 and F69).
+   - **Parser, in `LogicAnalyzer.c`:**
+     - the receive buffer is 256 bytes with a 16-bit position, so the overflow check can fire
+       (F21);
+     - an escape byte that would swallow the stop condition, or a frame too short to hold a
+       command, gets `ERR_UNKNOWN_MSG`;
+     - every command's length is checked exactly, on the unescaped length (F31): a capture
+       request of the wrong length gets `CAPTURE_ERROR`, other commands `ERR_UNKNOWN_MSG`;
+     - the request is copied into an aligned local (F33), and an unknown trigger type gets
+       `CAPTURE_ERROR` instead of a simple capture.
+   - **Capture functions, in `LogicAnalyzer_Capture.c`,** share `validateCaptureRequest`:
+     - an unknown channel mode is refused (F22);
+     - every capture channel must be below 24 (F3), and the count must fit the mode, since
+       samples are packed by position (F69);
+     - each length is checked on its own, so a huge one cannot wrap the sum, and a post-trigger
+       count of 0 is refused (F39);
+     - a pattern trigger's value must fit its channels (F3).
+   - **Not done here:** the WiFi-only command code. It cannot be compiled here, because the
+     SDK copy lacks cyw43-driver and lwIP. F13 (a frequency of 0) is left to I1.
+   - **Test:** `la_harness.py fuzz` (added for this) sends 20 malformed frames, each with the
+     reply it must get. After each, the board must answer its ID; at the end it must capture.
+   - **Before** (the step 2 firmware, `--safe-only`): 10 of the 15 safe frames were wrongly
+     accepted. A truncated or overlong capture request, trigger type 7, post 0, a wrapped
+     pre + post, a pre beyond the buffer, an out-of-mask pattern and 9 channels in 8-channel
+     mode all started a capture, and blink with data turned blinking on. The other 5 frames
+     (mode 3, channels 24 and 40, a 300-byte frame, bootloader with data) were not sent:
+     without I5 they could corrupt memory or restart the board.
+   - **After:** all 20 get their reply, the board answers after each, and the valid capture at
+     the end returns its samples.
+   - **Nothing valid refused:** through CLCapture (the stock driver), with the inputs idle,
+     all of these pass:
+     - Edge on 8, 16 and 24 channels, on channels 3, 9 and 24, and with the trigger on
+       channel 24;
+     - Complex with 2 and 16 channels, and Fast with 5;
+     - Blast at 400 MS/s, and Edge with 3 bursts;
+     - a near-full 8-channel buffer (391,000 samples at 200 MS/s);
+     - the escaped request of step 1.
+   - **Also still passing:** `abandon` passes, and a capture that never triggers is stopped.
+5. **I4, 2026-12-19: the hardware is left clean after every capture and cancel** (F1, F4-F7,
+   F14-F17, and the engine nits of F20), in `LogicAnalyzer_Capture.c` and `LogicAnalyzer.pio`.
+   - **Teardown:**
+     - a blast's DMA channel is aborted before it is unclaimed (F1);
+     - `StopCapture` disables interrupts before it tests `captureFinished` (F16), and touches
+       the second DMA channel only for capture types that use it (F14).
+   - **Start:** every start function clears the completion flags and sets the capture type
+     before the hardware starts (F15). A blast resets the timestamp index (F7).
+   - **Measured bursts:**
+     - the measuring program is used only when there are bursts (F4), and more than 253
+       measured loops are refused, since the stamp count is one byte (F5);
+     - the NMI and SysTick handlers are unhooked by a flag rather than by `timestampIndex`
+       (F5);
+     - burst ends use `irq wait 1`, so two cannot merge into one stamp (F6);
+     - the NMI reads SysTick's pending wrap with the counter and shifts as unsigned (F17).
+   - **F20 nits:**
+     - the simple capture removes the program it loaded;
+     - wrong comments are corrected;
+     - the `unsigned < 0` tests are gone;
+     - a blast on the external trigger no longer computes `1 << -1`.
+   - **Before** (the I5 firmware), through CLCapture with idle inputs:
+     - a measured capture without bursts never completed (F4);
+     - three measured bursts of 2 samples at 200 MS/s, trigger already active, hung (F6);
+     - a blast after a measured-burst capture failed with "Error capturing data" (F7).
+   - **After:** all three pass. The F6 capture's `_bursts.csv` gives each burst its stamp.
+   - **Cancel matrix (new firmware only).** Each of simple, complex, fast, blast and
+     measured-burst captures was armed so that it could not trigger, and cancelled. After
+     each cancel, all five were run, triggering at once, with every one of 24 channels
+     checked for 0. 30 of 30 passed.
+     - The matrix was not run on the old firmware: per F1, a cancelled blast followed by
+       another capture could make the DMA overwrite memory, and recovering needs the BOOTSEL
+       button.
+   - **A claim disproved.** I thought a cancelled rising-edge blast left its trigger pin's
+     input inverted for later captures, and added a `disable_gpios` call to blast's cleanup
+     for it. A scratch build without that call showed no such leak: channel 1 read 0 after
+     the cancel, and a falling trigger on it fired. The likely reason is that the next
+     capture's `pio_gpio_init` calls `gpio_set_function`, which rewrites the pin's whole
+     control register and so clears the inversion. The call was removed again.
+   - **Regression:** F4/F6/F7, `fuzz`, `abandon`, the escaped request and the 31 unit tests
+     pass on the final build.
+   - **Soak:** the new `la_harness.py soak` command cycles through seven captures: edge at 8
+     channels and 10 MS/s, edge at 24 channels and 200 MS/s, complex, fast, blast at 400 MS/s,
+     three measured bursts, and a cancelled edge. Each result is checked, and after a cancel
+     the board must answer an ID request. 200 of 200 passed, in 10.3 minutes.
+   - **Not checked:**
+     - F17's race, which would show about once in a million stamps;
+     - the thousands of captures that Phase 1's "Done when" asks for: 200 is a first run;
+     - real patterns: the inputs were idle, so each capture could only be checked for
+       all-zero data. Pattern checks need the test signal (Decision 4).
 
 ### Phase 2: automation (I9-I13)
 
@@ -659,6 +776,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Pico: cancel an 8-channel 131072-sample blast, then start a 24-channel capture:
   the DMA writes 512 KB over SRAM, including the stack, and the device crashes.
 
+  *Fixed 2026-12-19* (Phase 1, "Progress", step 5); not reproduced first, being unsafe to try.
+
 - **F2** (bug; cross-checked)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:208`
 
@@ -683,6 +802,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A LAN client sends channel 40: rodata is read as a GPIO number, and SWCLK/SWDIO
   pads or IO_BANK0 interrupt enables are rewritten.
 
+  *Fixed in Firmware/LogicAnalyzer_V2, 2026-12-19* (Phase 1, "Progress", step 4); the legacy
+  firmware is unchanged.
+
 - **F4** (bug; also first review #2)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:1155`
 
@@ -696,6 +818,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* CLCapture capture … -m with no -b (or -b 1): no sample is ever taken, and the host
   waits in ReadUInt32 until Ctrl+C.
 
+  *Reproduced on board 1 and fixed in the firmware, 2026-12-19* (Phase 1, "Progress", step 5).
+  The hosts' check is not done.
+
 - **F5** (bug; also first review #5)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:53`
 
@@ -708,6 +833,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* CLCapture -b 255 -m over USB: the host waits forever for 1024 stamp bytes; over
   WiFi it shows 256 fabricated gaps.
 
+  *Firmware part fixed, 2026-12-19* (Phase 1, "Progress", step 5): more than 253 measured loops
+  are refused, and the handlers are unhooked by a flag. The driver's limit (254) is unchanged.
+
 - **F6** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.pio:120`
 
@@ -719,6 +847,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* GUI Edge trigger at max rate, 2 bursts, Measure, post 2, trigger held high: the
   device sends 2 stamps, the host reads 3 and blocks forever.
 
+  *Reproduced on board 1 (3 bursts, post 2, 200 MS/s: the capture hung) and fixed, 2026-12-19*
+  (Phase 1, "Progress", step 5).
+
 - **F7** (bug; cross-checked; also first review #9)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:915`
 
@@ -729,6 +860,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* A measured 2-burst capture, then a blast: the device sends 3 stamps the host
   doesn't expect, the read throws, and the next CAPTURE_STARTED is misread.
+
+  *Reproduced on board 1 ("Error capturing data") and fixed, 2026-12-19* (Phase 1, "Progress",
+  step 5).
 
 - **F8** (bug; cross-checked; also first review #6)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:369`
@@ -805,6 +939,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Plausible, not reproduced: cancel the first blast after boot during WiFi traffic
   on BUILD_PICO_W_WIFI: CYW43's DMA stops and core 1 hangs.
 
+  *Fixed 2026-12-19* (Phase 1, "Progress", step 5).
+
 - **F15** (bug; cross-checked)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:1203`
 
@@ -814,6 +950,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: on a W Debug build, trigger already active, post 2,
   maximum rate: the host waits forever.
+
+  *Fixed 2026-12-19* (Phase 1, "Progress", step 5).
 
 - **F16** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:532`
@@ -825,6 +963,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Plausible, not reproduced: a cancel that coincides with completion on a W build
   panics the device.
 
+  *Fixed 2026-12-19* (Phase 1, "Progress", step 5).
+
 - **F17** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:910`
 
@@ -834,6 +974,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: in long measured captures, about one stamp in a million
   is off by ~84 ms.
+
+  *Fixed 2026-12-19, untested* (Phase 1, "Progress", step 5).
 
 - **F18** (bug; cross-checked)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:1007`
@@ -875,6 +1017,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* No functional failure from the official hosts; maintainers are misled.
 
+  *Fixed 2026-12-19* (I5 and Phase 1, "Progress", step 5), except two items: the 200 MHz-only
+  rates in comments, and `first` (158), which goes with F9 in I1.
+
 ### Firmware V2: main loop and protocol
 
 - **F21** (bug; security; cross-checked)
@@ -892,6 +1037,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   bytes, or a LAN client sends 55 AA plus 200 bytes: bufferPos, capturing and later globals are
   overwritten.
 
+  *Firmware part fixed, 2026-12-19* (Phase 1, "Progress", step 4). SendNetworkConfig's check is
+  not done.
+
 - **F22** (bug; security; cross-checked)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:282`
 
@@ -902,6 +1050,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* A TCP client sends captureMode 7: the Pico W Debug build panics on an assert; in
   Release a garbage DMA configuration can overrun RAM (plausible).
+
+  *Fixed in Firmware/LogicAnalyzer_V2, 2026-12-19* (Phase 1, "Progress", step 4).
 
 - **F23** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:267`
@@ -946,7 +1096,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   leaves a held 55, and the handshake times out forever.
 
   *Reproduced on board 1, 2026-12-19,* with `la_harness.py abandon`. Any byte other than 0x55
-  clears it. Parser part fixed; see Phase 1, "Progress", step 1.
+  clears it. *Fixed:* the parser part and the cancel on USB disconnect; see Phase 1,
+  "Progress", steps 1 and 2.
 
 - **F27** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:474`
@@ -1005,6 +1156,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* 55 AA 01 00 00 AA 55 starts a capture with the previous request's channels and
   counts.
 
+  *Reproduced on board 1, and fixed for every command but the WiFi-only command 2, 2026-12-19*
+  (Phase 1, "Progress", step 4).
+
 - **F32** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:314`
 
@@ -1025,6 +1179,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   loads. Fix: memcpy the request into an aligned local.
 
   *Failure:* Plausible, not reproduced: a -O0 build hard-faults on its first capture request.
+
+  *Fixed for the capture request, 2026-12-19* (Phase 1, "Progress", step 4); the WiFi-only
+  settings request is unchanged.
 
 - **F34** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:184`
@@ -1081,6 +1238,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Click Forget (which disposes the driver) during an armed USB capture, then
   reconnect: no ID reply until the device is power-cycled.
 
+  *Fixed 2026-12-19;* see Phase 1, "Progress", step 3.
+
 - **F38** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:323`
 
@@ -1104,6 +1263,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* GUI Complex trigger at 100 MHz with post 2 (the allowed minimum): ~4.3e9 samples
   are captured and the wrong window is shown.
+
+  *Firmware part fixed, 2026-12-19* (Phase 1, "Progress", step 4): the wrapped request is now
+  refused. The driver's check (post > offset) is not done.
 
 - **F40** (bug; cross-checked; also first review #11)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:393`

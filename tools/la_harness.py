@@ -11,6 +11,17 @@
 #     python tools/la_harness.py check capture.csv --rate 10000000 --pre 512 --post 1024 \
 #         --trigger Edge:1:0 --expect clock:1:4000000
 #
+# Two protocol tests talk to the board directly, not through CLCapture; both need channel 1
+# held low (idle inputs are):
+#     python tools/la_harness.py abandon    a host that dies while armed must not leave the
+#                                           board deaf to the next one (F26, I6)
+#     python tools/la_harness.py fuzz       malformed frames must each get their error reply,
+#                                           and the board must still capture (I5); --safe-only
+#                                           for firmware without I5 (see fuzz_cases)
+#     python tools/la_harness.py soak --count N
+#                                           N mixed captures through CLCapture, each checked,
+#                                           with a cancel in every cycle (see soak_configs)
+#
 # The board: --port, or --serial (its USB serial number), or LA_SERIAL in the environment, or
 # else the only board attached. `capture` builds CLCapture (Release) first unless --no-build is
 # given, so that the CLCapture run is the one the source describes.
@@ -128,18 +139,107 @@ def encode_frame(payload):
     return bytes(out)
 
 
-def edge_capture_request(channels, rate, pre, post, trigger_channel, falling):
-    """Command 1 with the CAPTURE_REQUEST of Firmware/LogicAnalyzer_V2/LogicAnalyzer_Structs.h, in
-    its natural-alignment layout of 48 bytes, for an Edge capture. Channels and the trigger
-    channel are CLCapture's numbers, from 1."""
+def capture_payload(trigger_type=0, trigger=0, inverted=0, trigger_value=0, channels=tuple(range(8)), channel_count=None,
+                    rate=10_000_000, pre=512, post=1024, loops=0, measure=0, mode=None):
+    """Command 1 and the CAPTURE_REQUEST of Firmware/LogicAnalyzer_V2/LogicAnalyzer_Structs.h, in
+    its natural-alignment layout of 48 bytes, unescaped. Channel numbers here are the protocol's,
+    from 0. Every field can be given any value, for the fuzz test."""
     import struct
-    chans = bytes(c - 1 for c in channels).ljust(24, b"\0")
-    highest = max(channels)
-    mode = 0 if highest <= 8 else 1 if highest <= 16 else 2
-    req = struct.pack("<BBBxH24sBxIIIBBBx", 0, trigger_channel - 1, 1 if falling else 0, 0, chans, len(channels),
-                      rate, pre, post, 0, 0, mode)
+    chans = bytes(channels).ljust(24, b"\0")
+    if mode is None:
+        highest = max(channels) + 1
+        mode = 0 if highest <= 8 else 1 if highest <= 16 else 2
+    req = struct.pack("<BBBxH24sBxIIIBBBx", trigger_type, trigger, inverted, trigger_value, chans,
+                      len(channels) if channel_count is None else channel_count, rate, pre, post, loops, measure, mode)
     assert len(req) == 48
-    return encode_frame(bytes([1]) + req)
+    return bytes([1]) + req
+
+
+def edge_capture_request(channels, rate, pre, post, trigger_channel, falling):
+    """A whole frame requesting an Edge capture. Channels and the trigger channel are
+    CLCapture's numbers, from 1."""
+    return encode_frame(capture_payload(0, trigger_channel - 1, 1 if falling else 0, 0, tuple(c - 1 for c in channels),
+                                        rate=rate, pre=pre, post=post))
+
+
+# The fuzz test's malformed frames (I5): (name, raw bytes, the reply the device must give, whether
+# it is safe to send to firmware without I5's checks). The unsafe ones could, on such firmware,
+# overwrite memory (F21), program the DMA from uninitialised values (F22), index past pinMap
+# (F3) or restart the board into its bootloader.
+def fuzz_cases():
+    cp = capture_payload
+    big = 0xFFFFFFF0
+    return [
+        ("ID request with data", encode_frame(b"\x00\x01"), "ERR_UNKNOWN_MSG", True),
+        ("empty frame", bytes([0x55, 0xAA, 0xAA, 0x55]), "ERR_UNKNOWN_MSG", True),
+        ("escape swallowing the end marker", bytes([0x55, 0xAA, 0x00, 0xF0, 0xAA, 0x55]), "ERR_UNKNOWN_MSG", True),
+        ("unknown command 9", encode_frame(b"\x09"), "ERR_UNKNOWN_MSG", True),
+        ("blink with data", encode_frame(b"\x05\x00"), "ERR_UNKNOWN_MSG", True),
+        ("capture request truncated to 2 bytes (F31)", encode_frame(b"\x01\x00\x00"), "CAPTURE_ERROR", True),
+        ("capture request one byte too long (F31)", encode_frame(cp() + b"\x00"), "CAPTURE_ERROR", True),
+        ("trigger type 7", encode_frame(cp(trigger_type=7)), "CAPTURE_ERROR", True),
+        ("9 channels in 8-channel mode (F69)", encode_frame(cp(channels=tuple(range(9)), mode=0)), "CAPTURE_ERROR", True),
+        ("no channels", encode_frame(cp(channels=(), channel_count=0, mode=0)), "CAPTURE_ERROR", True),
+        ("post-trigger count 0 (F39)", encode_frame(cp(post=0)), "CAPTURE_ERROR", True),
+        ("pre + post wraps 32 bits (F39)", encode_frame(cp(pre=100, post=big)), "CAPTURE_ERROR", True),
+        ("pre-trigger count beyond the buffer", encode_frame(cp(pre=big)), "CAPTURE_ERROR", True),
+        ("trigger channel 25", encode_frame(cp(trigger=25)), "CAPTURE_ERROR", True),
+        ("complex trigger value outside its 2 bits (F3)",
+         encode_frame(cp(trigger_type=1, trigger=0, inverted=2, trigger_value=0b100)), "CAPTURE_ERROR", True),
+        ("capture mode 3 (F22)", encode_frame(cp(mode=3)), "CAPTURE_ERROR", False),
+        ("capture channel 24 (F3)", encode_frame(cp(channels=(0, 24), mode=2)), "CAPTURE_ERROR", False),
+        ("capture channel 40 (F3)", encode_frame(cp(channels=(0, 40), mode=2)), "CAPTURE_ERROR", False),
+        ("frame of 300 bytes (F21)", bytes([0x55, 0xAA]) + b"\x01" * 300, "ERR_MSG_OVERFLOW", False),
+        ("bootloader with data", encode_frame(b"\x04\x00"), "ERR_UNKNOWN_MSG", False),
+    ]
+
+
+def send_raw(port, data, settle=1.5):
+    """Sends raw bytes and returns the reply lines that arrive within `settle` seconds. A reply
+    of CAPTURE_STARTED is answered with a cancel, so that no case leaves the board armed."""
+    import serial
+    with serial.Serial(port, 115200, timeout=settle) as sp:
+        sp.dtr = True
+        time.sleep(0.2)
+        sp.reset_input_buffer()
+        sp.write(data)
+        lines = []
+        while True:
+            line = sp.readline()
+            if not line:
+                break
+            text = line.decode("ascii", "replace").rstrip("\r\n")
+            lines.append(text)
+            if text == "CAPTURE_STARTED":
+                sp.write(b"\xff")
+                time.sleep(2.5)
+                sp.reset_input_buffer()
+                break
+        return lines
+
+
+def check_capture_works(port, pre=512, post=1024):
+    """After the fuzz cases: a valid Edge capture, falling edge on channel 1 (held low, so it
+    triggers at once), must return its pre + post samples."""
+    import serial
+    with serial.Serial(port, 115200, timeout=5) as sp:
+        sp.dtr = True
+        time.sleep(0.2)
+        sp.reset_input_buffer()
+        sp.write(encode_frame(capture_payload(0, 0, 1, pre=pre, post=post)))
+        reply = sp.readline().decode("ascii", "replace").strip()
+        if reply != "CAPTURE_STARTED":
+            return f"capture request answered {reply or '<nothing>'}"
+        head = sp.read(4)
+        if len(head) < 4:
+            sp.write(b"\xff")
+            return "capture started but no data came (CH1 not held low?)"
+        count = int.from_bytes(head, "little")
+        data = sp.read(count)
+        stamps = sp.read(1)
+        if count != pre + post or len(data) != count or len(stamps) != 1:
+            return f"{count} samples announced, {len(data)} bytes read, stamp byte {'present' if stamps else 'missing'}"
+        return None
 
 
 def abandon_test(port, trigger_channel, attempts):
@@ -233,6 +333,8 @@ def run_clcapture(port, args, out_csv, timeout):
            str(args.pre), str(args.post), args.trigger.clcapture_arg(), str(out_csv)]
     if args.bursts > 1:
         cmd += ["-b", str(args.bursts)]
+    if args.measure:
+        cmd += ["-m"]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, creationflags=flags)
     try:
@@ -502,6 +604,7 @@ def add_capture_args(p):
     p.add_argument("--post", type=int, required=True, help="post-trigger samples")
     p.add_argument("--trigger", type=Trigger.parse, required=True, help="TYPE:CHANNEL:VALUE, e.g. Edge:1:1")
     p.add_argument("--bursts", type=int, default=0, help="CLCapture's -b")
+    p.add_argument("--measure", action="store_true", help="CLCapture's -m (measure bursts)")
     p.add_argument("--expect", type=parse_expect, action="append", default=[], help="see the file's header")
     p.add_argument("--tolerance", type=int, default=0, help="extra samples allowed in clock and counter timing")
     p.add_argument("--max-skew", type=int, default=1, help="samples a counter's bits may change apart")
@@ -570,6 +673,90 @@ def cmd_abandon(args):
                   {"port": port}, args.json)
 
 
+def cmd_fuzz(args):
+    """I5: every malformed frame gets its error reply, and the board answers its ID after each
+    and still captures at the end."""
+    port = choose_port(args.port, args.serial)
+    results = []
+    for name, data, expected, safe in fuzz_cases():
+        if args.safe_only and not safe:
+            continue
+        lines = send_raw(port, data)
+        got = lines[0] if lines else "<no reply>"
+        ok = got == expected and len(lines) == 1
+        detail = f"{got}" + (f" (then {lines[1:]})" if len(lines) > 1 else "") + ("" if ok else f"; expected {expected}")
+        if not request_id(port):
+            send_cancel(port)
+            alive = bool(request_id(port))
+            results.append(Result(name, False, detail + "; the board then stopped answering its ID request"
+                                  + ("" if alive else ", even after a cancel byte")))
+            if not alive:
+                break
+            continue
+        results.append(Result(name, ok, detail))
+    problem = check_capture_works(port)
+    results.append(Result("a valid capture afterwards", problem is None, problem or "pre + post samples returned"))
+    return report(results, {"port": port}, args.json)
+
+
+def soak_configs():
+    """The mixed captures `soak` cycles through, all for idle inputs (every channel low): each
+    triggers at once and must read all zeros, except the last, which cannot trigger and is
+    cancelled."""
+    def cfg(name, rate, channels, pre, post, trigger, bursts=0, measure=False, cancel=False):
+        return name, dict(rate=rate, channels=parse_channels(channels), pre=pre, post=post, trigger=Trigger.parse(trigger),
+                          bursts=bursts, measure=measure, cancel=cancel)
+    return [
+        cfg("edge 8ch 10M", 10_000_000, "1-8", 512, 1024, "Edge:1:0"),
+        cfg("edge 24ch 200M", 200_000_000, "1-24", 2000, 90000, "Edge:1:0"),
+        cfg("complex 16ch 50M", 50_000_000, "1-16", 1000, 5000, "Complex:1:00"),
+        cfg("fast 8ch 100M", 100_000_000, "1-8", 1000, 20000, "Fast:1:000"),
+        cfg("blast 8ch 400M", 400_000_000, "1-8", 0, 100000, "Blast:1:0"),
+        cfg("3 measured bursts", 10_000_000, "1-8", 512, 1024, "Edge:1:0", bursts=3, measure=True),
+        cfg("cancelled edge", 10_000_000, "1-24", 1000, 5000, "Edge:1:1", cancel=True),
+    ]
+
+
+def cmd_soak(args):
+    """Phase 1's soak test: `count` captures cycling through soak_configs, each checked. A
+    passing capture's CSV is deleted; a failing one's is kept and named."""
+    port = choose_port(args.port, args.serial)
+    if not args.no_build:
+        build_clcapture()
+    out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.gettempdir()) / "la-harness" / "soak"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    configs = soak_configs()
+    failures = 0
+    started = time.monotonic()
+    for i in range(args.count):
+        name, c = configs[i % len(configs)]
+        run = argparse.Namespace(expect=[("constant", 0, None)], tolerance=0, max_skew=1, **{k: v for k, v in c.items() if k != "cancel"})
+        out_csv = out_dir / f"soak-{i:05d}.csv"
+        t0 = time.monotonic()
+        try:
+            code, output, timed_out = run_clcapture(port, run, out_csv, 4 if c["cancel"] else 15)
+            if c["cancel"]:
+                ok, detail = timed_out, "cancelled; board answers" if timed_out else f"triggered (exit {code})"
+            elif code != 0 or timed_out:
+                ok, detail = False, f"CLCapture exit {code}" + (", no data" if timed_out else "")
+            else:
+                results = run_checks(read_csv(out_csv), run)
+                ok = all(r.passed for r in results)
+                detail = "; ".join(r.detail for r in results if not r.passed) or "ok"
+        except HarnessError as ex:
+            ok, detail = False, str(ex)
+        if ok and out_csv.exists():
+            out_csv.unlink()
+        failures += 0 if ok else 1
+        print(f"{i + 1:5d}/{args.count}  {'PASS' if ok else 'FAIL'}  {name:18s} {time.monotonic() - t0:5.1f} s  {detail}"
+              + ("" if ok or not out_csv.exists() else f"  ({out_csv})"), flush=True)
+        if not ok and "power cycle" in detail:
+            break
+    total = time.monotonic() - started
+    print(f"{args.count - failures} of {args.count} passed, {failures} failed, in {total / 60:.1f} min", flush=True)
+    return 0 if failures == 0 else 1
+
+
 def cmd_check(args):
     cap = read_csv(args.csv, args.channels)
     results = run_checks(cap, args)
@@ -607,9 +794,25 @@ def main(argv=None):
     p.add_argument("--allow", type=int, default=1, help="the attempt by which the board must answer to pass")
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("fuzz", help="I5: send malformed frames; each must get its error reply")
+    p.add_argument("--port")
+    p.add_argument("--serial", help="the board's USB serial number (default: LA_SERIAL)")
+    p.add_argument("--safe-only", action="store_true",
+                   help="only the frames that are safe for firmware without I5's checks (see fuzz_cases)")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("soak", help="many mixed captures, each checked (idle inputs)")
+    p.add_argument("--port")
+    p.add_argument("--serial", help="the board's USB serial number (default: LA_SERIAL)")
+    p.add_argument("--count", type=int, default=100)
+    p.add_argument("--out-dir", help="where failing captures' CSVs are kept (default: %%TEMP%%/la-harness/soak)")
+    p.add_argument("--no-build", action="store_true", help="use CLCapture as built")
+
     args = parser.parse_args(argv)
     try:
-        return {"list": cmd_list, "capture": cmd_capture, "check": cmd_check, "abandon": cmd_abandon}[args.command](args)
+        commands = {"list": cmd_list, "capture": cmd_capture, "check": cmd_check, "abandon": cmd_abandon, "fuzz": cmd_fuzz,
+                    "soak": cmd_soak}
+        return commands[args.command](args)
     except HarnessError as ex:
         print(f"ERROR: {ex}")
         if getattr(args, "json", False):

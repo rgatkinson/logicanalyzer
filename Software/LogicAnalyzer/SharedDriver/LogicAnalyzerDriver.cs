@@ -780,6 +780,22 @@ namespace SharedDriver
         #region IDisposable implementation
         public override void Dispose()
         {
+            // A capture still armed is cancelled before the connection closes, with the same byte StopCapture sends, so
+            // that the device is not left waiting for a trigger with no host (F37). Over USB the firmware also cancels when
+            // the port closes (DTR drops), but over the network nothing else tells it. capturing is left set, so that the
+            // read task, failing on the closed port, still reports the capture as failed, as it did before this was added
+            // (clearing it would silence that report, as StopCapture does). The GUI's capture-completed handler is what
+            // re-enables its controls when Forget closes the device mid-capture.
+            if (capturing)
+            {
+                try
+                {
+                    baseStream?.WriteByte(0xff);
+                    baseStream?.Flush();
+                }
+                catch { }
+            }
+
             try
             {
                 sp.Close();

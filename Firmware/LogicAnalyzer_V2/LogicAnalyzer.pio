@@ -41,7 +41,7 @@ LOCK:
 
 LOOP:
 
-    mov x, osr                  ;read loop count
+    mov x, osr                  ;reload capture length
 
 INNER_LOOP:
 
@@ -78,7 +78,7 @@ LOCK:
 
 LOOP:
 
-    mov x, osr                  ;read loop count
+    mov x, osr                  ;reload capture length
 
 INNER_LOOP:
     jmp pin INNER_LOOP          ;wait for trigger
@@ -108,7 +108,7 @@ POST_CAPTURE:
 
     jmp y-- LOOP                ;jump to loop control
 
-    irq 1                       ;trigger NMI on the CPU to capture burst timestamp
+    irq wait 1                  ;trigger NMI on the CPU to capture burst timestamp, and wait until it has taken it (F6)
     irq 0                       ;notify to the main program that we have finished capturing
 
 LOCK:
@@ -117,8 +117,8 @@ LOCK:
 
 LOOP:
     
-    irq 1                       ;trigger NMI on the CPU to capture burst timestamp
-    mov x, osr                  ;read loop count
+    irq wait 1                  ;trigger NMI on the CPU to capture burst timestamp, and wait until it has taken it (F6)
+    mov x, osr                  ;reload capture length
 
 INNER_LOOP:
 
@@ -148,7 +148,7 @@ POST_CAPTURE:
 
     jmp y-- LOOP                ;jump to loop control
 
-    irq 1                       ;trigger NMI on the CPU to capture burst timestamp
+    irq wait 1                  ;trigger NMI on the CPU to capture burst timestamp, and wait until it has taken it (F6)
     irq 0                       ;notify to the main program that we have finished capturing
 
 LOCK:
@@ -157,8 +157,8 @@ LOCK:
 
 LOOP:
 
-    irq 1                       ;trigger NMI on the CPU to capture burst timestamp
-    mov x, osr                  ;read loop count
+    irq wait 1                  ;trigger NMI on the CPU to capture burst timestamp, and wait until it has taken it (F6)
+    mov x, osr                  ;reload capture length
 
 INNER_LOOP:
     jmp pin INNER_LOOP          ;wait for trigger
