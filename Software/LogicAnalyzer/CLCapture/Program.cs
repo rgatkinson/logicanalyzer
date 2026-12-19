@@ -44,7 +44,7 @@ async Task<int> Capture(CLCaptureOptions opts)
 
     string ext = Path.GetExtension(opts.OutputFile).ToLower();
 
-    if (ext != ".csv" || ext != ".lac")
+    if (ext != ".csv" && ext != ".lac")
     {
         Console.WriteLine("Unsupported output file type. Must be .csv or .lac.");
         return -1;
@@ -79,6 +79,7 @@ async Task<int> Capture(CLCaptureOptions opts)
     switch (opts.Trigger.TriggerType)
     {
         case TriggerType.Edge:
+        case TriggerType.Blast:
 
             if (opts.Trigger.Channel < 1 || opts.Trigger.Channel > 24)
             {
@@ -131,7 +132,7 @@ async Task<int> Capture(CLCaptureOptions opts)
     session.TriggerType = opts.Trigger.TriggerType;
     session.TriggerChannel = opts.Trigger.Channel - 1;
 
-    if (session.TriggerType == TriggerType.Edge)
+    if (session.TriggerType == TriggerType.Edge || session.TriggerType == TriggerType.Blast)
     {
         session.TriggerInverted = opts.Trigger.Value == "0";
     }
@@ -164,34 +165,69 @@ async Task<int> Capture(CLCaptureOptions opts)
     Console.WriteLine($"Device max. channels: {driver.ChannelCount}");
     Console.WriteLine($"Device buffer size: {driver.BufferSize}");
 
-    if (opts.SamplingFrequency > driver.MaxFrequency || opts.SamplingFrequency < driver.MinFrequency)
-    {
-        driver.Dispose();
-        Console.WriteLine($"Requested sampling frequency out of device's capabilities ({driver.MinFrequency}-{driver.MaxFrequency}).");
-        return -1;
-    }
-
     var limits = driver.GetLimits(session.CaptureChannels.Select(c => c.ChannelNumber).ToArray());
 
-    if(session.PreTriggerSamples > limits.MaxPreSamples || session.PreTriggerSamples < limits.MinPreSamples)
+    if (session.TriggerType == TriggerType.Blast)
     {
-        driver.Dispose();
-        Console.WriteLine($"Requested pre-trigger samples out of device's capabilities ({limits.MinPreSamples}-{limits.MaxPreSamples}).");
-        return -1;
-    }
+        // Blast mode samples at one rate only, the device's blast frequency, and only after the trigger: no pre-trigger
+        // samples and no bursts. These are the driver's own conditions (LogicAnalyzerDriver.ValidateSettings).
+        if (opts.SamplingFrequency != driver.BlastFrequency)
+        {
+            driver.Dispose();
+            Console.WriteLine($"Blast captures must sample at the device's blast frequency ({driver.BlastFrequency}).");
+            return -1;
+        }
 
-    if (session.PostTriggerSamples > limits.MaxPostSamples || session.PostTriggerSamples < limits.MinPostSamples)
-    {
-        driver.Dispose();
-        Console.WriteLine($"Requested post-trigger samples out of device's capabilities ({limits.MinPostSamples}-{limits.MaxPostSamples}).");
-        return -1;
-    }
+        if (session.PreTriggerSamples != 0)
+        {
+            driver.Dispose();
+            Console.WriteLine("Blast captures take no pre-trigger samples: specify 0.");
+            return -1;
+        }
 
-    if(session.TotalSamples > limits.MaxTotalSamples)
+        if (session.PostTriggerSamples > limits.MaxTotalSamples || session.PostTriggerSamples < limits.MinPostSamples)
+        {
+            driver.Dispose();
+            Console.WriteLine($"Requested post-trigger samples out of device's capabilities ({limits.MinPostSamples}-{limits.MaxTotalSamples}).");
+            return -1;
+        }
+
+        if (session.LoopCount != 0)
+        {
+            driver.Dispose();
+            Console.WriteLine("Blast captures cannot be taken in bursts.");
+            return -1;
+        }
+    }
+    else
     {
-        driver.Dispose();
-        Console.WriteLine($"Requested total samples exceed device's capabilities ({limits.MaxTotalSamples}).");
-        return -1;
+        if (opts.SamplingFrequency > driver.MaxFrequency || opts.SamplingFrequency < driver.MinFrequency)
+        {
+            driver.Dispose();
+            Console.WriteLine($"Requested sampling frequency out of device's capabilities ({driver.MinFrequency}-{driver.MaxFrequency}).");
+            return -1;
+        }
+
+        if (session.PreTriggerSamples > limits.MaxPreSamples || session.PreTriggerSamples < limits.MinPreSamples)
+        {
+            driver.Dispose();
+            Console.WriteLine($"Requested pre-trigger samples out of device's capabilities ({limits.MinPreSamples}-{limits.MaxPreSamples}).");
+            return -1;
+        }
+
+        if (session.PostTriggerSamples > limits.MaxPostSamples || session.PostTriggerSamples < limits.MinPostSamples)
+        {
+            driver.Dispose();
+            Console.WriteLine($"Requested post-trigger samples out of device's capabilities ({limits.MinPostSamples}-{limits.MaxPostSamples}).");
+            return -1;
+        }
+
+        if (session.TotalSamples > limits.MaxTotalSamples)
+        {
+            driver.Dispose();
+            Console.WriteLine($"Requested total samples exceed device's capabilities ({limits.MaxTotalSamples}).");
+            return -1;
+        }
     }
 
     captureCompletedTask = new TaskCompletionSource<CaptureEventArgs>();
@@ -207,7 +243,11 @@ async Task<int> Capture(CLCaptureOptions opts)
                 Console.WriteLine("Device is busy, stop the capture before starting a new one.");
                 return -1;
             case CaptureError.BadParams:
-                Console.WriteLine("Specified parameters are incorrect.\r\n\r\n    -Frequency must be between 3.1Khz and 100Mhz\r\n    -PreSamples must be between 2 and 31743\r\n    -PostSamples must be between 512 and 32767\r\n    -Total samples cannot exceed 32767");
+                Console.WriteLine("Specified parameters are incorrect for this device. Its limits for these channels:");
+                Console.WriteLine($"    -Frequency: {driver.MinFrequency}-{driver.MaxFrequency} ({driver.BlastFrequency} in blast mode)");
+                Console.WriteLine($"    -PreSamples: {limits.MinPreSamples}-{limits.MaxPreSamples} (0 in blast mode)");
+                Console.WriteLine($"    -PostSamples: {limits.MinPostSamples}-{limits.MaxPostSamples}");
+                Console.WriteLine($"    -Total samples: {limits.MaxTotalSamples}");
                 return -1;
             case CaptureError.HardwareError:
                 Console.WriteLine("Device reported error starting capture. Restart the device and try again.");
@@ -234,7 +274,7 @@ async Task<int> Capture(CLCaptureOptions opts)
 
     Console.WriteLine("Done.");
 
-    return 1;
+    return 0;
 }
 
 async Task WriteOutput(CaptureSession session, string outputFile)
@@ -377,7 +417,7 @@ int Configure(CLNetworkOptions opts)
     driver.Dispose();
     Console.WriteLine("Done.");
 
-    return 1;
+    return 0;
 }
 
 void CaptureFinished(CaptureEventArgs e)
