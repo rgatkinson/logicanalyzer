@@ -18,9 +18,14 @@
 #     python tools/la_harness.py fuzz       malformed frames must each get their error reply,
 #                                           and the board must still capture (I5); --safe-only
 #                                           for firmware without I5 (see fuzz_cases)
+#     python tools/la_harness.py status     the Breadbox extensions (I9, I10, I12): the info
+#                                           reply, status blocks checked against independent
+#                                           figures, capture timeouts and cancels; needs
+#                                           firmware that has them
 #     python tools/la_harness.py soak --count N
-#                                           N mixed captures through CLCapture, each checked,
-#                                           with a cancel in every cycle (see soak_configs)
+#                                           N mixed captures through CLCapture, each checked;
+#                                           on idle inputs the Edge and Blast ones must not
+#                                           trigger, and are cancelled (see soak_configs)
 #
 # The board: --port, or --serial (its USB serial number), or LA_SERIAL in the environment, or
 # else the only board attached. `capture` builds CLCapture (Release) first unless --no-build is
@@ -33,8 +38,10 @@
 #     counter:BASE:BITS:STEP         channels BASE..BASE+BITS-1 carry a binary counter, bit 0 on
 #                                    BASE, that goes up by one every STEP seconds (1e-6 or 1us)
 #     trigger                        the trigger sample is at index --pre: an Edge trigger's
-#                                    channel is active there and inactive just before (F11);
-#                                    a pattern trigger's channels match the pattern there
+#                                    channel is active there and inactive just before (F11),
+#                                    or one sample earlier than that (the edge loop's latency);
+#                                    a Blast trigger's must be exact; a pattern trigger's
+#                                    channels match the pattern there
 # Always checked: CLCapture exits 0 and writes the number of samples asked for.
 #
 # Exit status: 0 every check passed, 1 a check failed, 2 the capture or the harness failed.
@@ -191,6 +198,20 @@ def fuzz_cases():
         ("capture channel 40 (F3)", encode_frame(cp(channels=(0, 40), mode=2)), "CAPTURE_ERROR", False),
         ("frame of 300 bytes (F21)", bytes([0x55, 0xAA]) + b"\x01" * 300, "ERR_MSG_OVERFLOW", False),
         ("bootloader with data", encode_frame(b"\x04\x00"), "ERR_UNKNOWN_MSG", False),
+        ("Breadbox info with data (I10)", encode_frame(bytes([CMD_BREADBOX_INFO, 0])), "ERR_UNKNOWN_MSG", True),
+        ("Breadbox capture truncated (I10)", encode_frame(bytes([CMD_BREADBOX_CAPTURE, 0, 0])), "CAPTURE_ERROR", True),
+        ("Breadbox capture options of the wrong length (I12)",
+         encode_frame(bytes([CMD_BREADBOX_CAPTURE]) + cp()[1:] + capture_options(1000, length=12)), "CAPTURE_ERROR", True),
+        ("Breadbox capture options too short (I12)",
+         encode_frame(bytes([CMD_BREADBOX_CAPTURE]) + cp()[1:] + capture_options(1000, length=4)[:4]), "CAPTURE_ERROR", True),
+        # The PIO's divider is below 65536: 1,526 Hz is the least rate at 200 MHz, 3,052 at 400 MHz, and
+        # twice that for blast, which takes one cycle per sample. 6,103 Hz is the stock driver's MinFrequency
+        ("rate 0 (F13)", encode_frame(cp(rate=0)), "CAPTURE_ERROR", True),
+        ("rate 1,000 Hz, beyond the divider (F13)", encode_frame(cp(rate=1000)), "CAPTURE_ERROR", True),
+        ("complex rate 1,000 Hz (F13)", encode_frame(cp(trigger_type=1, trigger=0, inverted=1, rate=1000)), "CAPTURE_ERROR", True),
+        ("blast rate 1,000 Hz (F13)", encode_frame(cp(trigger_type=3, rate=1000, pre=0)), "CAPTURE_ERROR", True),
+        ("rate 6,103 Hz, the driver's least, accepted (F13)", encode_frame(cp(rate=6103)), "CAPTURE_STARTED", True),
+        ("blast rate 6,104 Hz accepted (F13)", encode_frame(cp(trigger_type=3, rate=6104, pre=0)), "CAPTURE_STARTED", True),
     ]
 
 
@@ -219,14 +240,15 @@ def send_raw(port, data, settle=1.5):
 
 
 def check_capture_works(port, pre=512, post=1024):
-    """After the fuzz cases: a valid Edge capture, falling edge on channel 1 (held low, so it
-    triggers at once), must return its pre + post samples."""
+    """After the fuzz cases: a valid Complex capture, pattern 0 on channel 1 (held low, so it
+    triggers at once), must return its pre + post samples. A pattern trigger matches a level,
+    so it fires on idle inputs; an Edge trigger no longer does once the firmware has I2."""
     import serial
     with serial.Serial(port, 115200, timeout=5) as sp:
         sp.dtr = True
         time.sleep(0.2)
         sp.reset_input_buffer()
-        sp.write(encode_frame(capture_payload(0, 0, 1, pre=pre, post=post)))
+        sp.write(encode_frame(capture_payload(trigger_type=1, trigger=0, inverted=1, trigger_value=0, pre=pre, post=post)))
         reply = sp.readline().decode("ascii", "replace").strip()
         if reply != "CAPTURE_STARTED":
             return f"capture request answered {reply or '<nothing>'}"
@@ -273,6 +295,181 @@ def abandon_test(port, trigger_channel, attempts):
     if not request_id(port):
         raise HarnessError("after the test, the board does not answer even after a cancel byte: power-cycle it")
     return answered, log
+
+
+# ---------------------------------------------------------------------------------------------
+# The Breadbox protocol extensions (Firmware/LogicAnalyzer_V2/LogicAnalyzer_Structs.h, I10)
+# ---------------------------------------------------------------------------------------------
+
+CMD_BREADBOX_INFO = 0x40
+CMD_BREADBOX_CAPTURE = 0x41
+
+BREADBOX_PROTOCOL_VERSION = 2
+
+# STATUS_BLOCK: natural alignment, little-endian. Version 1 has these fields (36 bytes); version 2
+# appends `flags` (40 bytes). A later version may only append fields, so a block is read by its
+# length and these are its first fields.
+STATUS_BLOCK_FORMAT = "<HBBIIIIIIhBxI"
+STATUS_BLOCK_FIELDS = ("length", "version", "overrun", "system_clock_hz", "sample_period_256", "sample_count",
+                       "trigger_index", "valid_pre_samples", "armed_micros", "temperature_centi_c", "stamp_count", "crc32")
+STATUS_FLAG_TIMEOUT = 0x00000001
+STATUS_FLAG_TAIL_UNKNOWN = 0x00000002
+OVERRUN_STATES = {0: "none", 1: "detected", 2: "unknown"}
+TEMPERATURE_NOT_READ = -32768
+
+
+def capture_options(timeout_ms=0, length=8):
+    """CAPTURE_OPTIONS (version 2), which may follow CMD_BREADBOX_CAPTURE's request. `length` is
+    the length the options declare; a wrong one is for the fuzz test."""
+    import struct
+    return struct.pack("<HHI", length, 0, timeout_ms)
+
+
+def parse_status_block(raw):
+    """A STATUS_BLOCK's fields as a dict, plus the sample rate it implies (sample_rate_hz). raw
+    must be the whole block, `length` bytes."""
+    import struct
+    size = struct.calcsize(STATUS_BLOCK_FORMAT)
+    if len(raw) < size:
+        raise HarnessError(f"status block of {len(raw)} bytes; version 1 has {size}")
+    block = dict(zip(STATUS_BLOCK_FIELDS, struct.unpack_from(STATUS_BLOCK_FORMAT, raw)))
+    if block["length"] != len(raw):
+        raise HarnessError(f"status block says it has {block['length']} bytes; {len(raw)} were read")
+    if block["version"] < 1:
+        raise HarnessError(f"status block version {block['version']}")
+    if block["version"] >= 2:
+        if len(raw) < size + 4:
+            raise HarnessError(f"status block version {block['version']} of {len(raw)} bytes; version 2 has {size + 4}")
+        block["flags"] = struct.unpack_from("<I", raw, size)[0]
+    else:
+        block["flags"] = 0
+    block["timed_out"] = bool(block["flags"] & STATUS_FLAG_TIMEOUT)
+    block["tail_unknown"] = bool(block["flags"] & STATUS_FLAG_TAIL_UNKNOWN)
+    block["overrun"] = OVERRUN_STATES.get(block["overrun"], f"<{block['overrun']}>")
+    period = block["sample_period_256"]
+    block["sample_rate_hz"] = block["system_clock_hz"] * 256 / period if period else None
+    temperature = block["temperature_centi_c"]
+    block["temperature_c"] = None if temperature == TEMPERATURE_NOT_READ else temperature / 100
+    return block
+
+
+def parse_info(lines):
+    """The CMD_BREADBOX_INFO reply's KEY:VALUE lines as a dict, or None for firmware without the
+    extensions, which answers ERR_UNKNOWN_MSG."""
+    if not lines or lines[0] == "ERR_UNKNOWN_MSG":
+        return None
+    info = {}
+    for line in lines:
+        if line == "END":
+            return info
+        key, sep, value = line.partition(":")
+        if not sep:
+            raise HarnessError(f"unexpected line in the info reply: {line!r}")
+        info[key] = value
+    raise HarnessError("the info reply did not end with END")
+
+
+def breadbox_info(port, timeout=2.0):
+    import serial
+    with serial.Serial(port, 115200, timeout=timeout) as sp:
+        sp.dtr = True
+        time.sleep(0.2)
+        sp.reset_input_buffer()
+        sp.write(encode_frame(bytes([CMD_BREADBOX_INFO])))
+        lines = []
+        while True:
+            line = sp.readline()
+            if not line:
+                break
+            lines.append(line.decode("ascii", "replace").rstrip("\r\n"))
+            if lines[-1] in ("END", "ERR_UNKNOWN_MSG"):
+                break
+        return parse_info(lines)
+
+
+def read_exact(sp, n):
+    data = bytearray()
+    while len(data) < n:
+        chunk = sp.read(n - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return bytes(data)
+
+
+def direct_capture(port, payload, timeout, with_status, options=b""):
+    """Sends a capture request (capture_payload's bytes; command 1, or CMD_BREADBOX_CAPTURE with
+    `options` after it if with_status) and reads the reply: the sample count, the samples, the
+    stamp count, the stamps (sent only when there are more than one), and with_status the
+    STATUS_BLOCK. Returns a dict; `trailing` holds any bytes after the end, and `seconds` the time
+    from the request to the end of the reply. A capture that does not trigger within timeout is
+    cancelled, and HarnessError raised."""
+    import serial
+    with serial.Serial(port, 115200, timeout=timeout) as sp:
+        sp.dtr = True
+        time.sleep(0.2)
+        return capture_on(sp, payload, timeout, with_status, options)
+
+
+def capture_on(sp, payload, timeout, with_status, options=b"", trailing_wait=0.5):
+    """direct_capture on a port already open. trailing_wait is how long to wait for bytes after
+    the reply's end: 0 takes only those already received."""
+    import struct
+    bytes_per_sample = {0: 1, 1: 2, 2: 4}[payload[47]]
+    command = bytes([CMD_BREADBOX_CAPTURE]) + payload[1:] + options if with_status else payload
+    sp.reset_input_buffer()
+    started = time.monotonic()
+    sp.write(encode_frame(command))
+    sp.timeout = 3
+    reply = sp.readline().decode("ascii", "replace").strip()
+    if reply != "CAPTURE_STARTED":
+        raise HarnessError(f"capture request answered {reply or '<nothing>'}")
+    sp.timeout = timeout
+    head = read_exact(sp, 4)
+    if len(head) < 4:
+        cancel_armed(sp, with_status)
+        raise HarnessError(f"no data within {timeout} s; cancelled")
+    sp.timeout = 3
+    count = struct.unpack("<I", head)[0]
+    samples = read_exact(sp, count * bytes_per_sample)
+    stamp_count = read_exact(sp, 1)
+    if len(samples) != count * bytes_per_sample or not stamp_count:
+        raise HarnessError(f"{count} samples announced; {len(samples)} bytes of samples and "
+                           f"{'a' if stamp_count else 'no'} stamp count read")
+    stamp_count = stamp_count[0]
+    stamps = []
+    if stamp_count > 1:
+        raw = read_exact(sp, stamp_count * 4)
+        stamps = list(struct.unpack(f"<{len(raw) // 4}I", raw[:len(raw) // 4 * 4]))
+    status = None
+    if with_status:
+        length = read_exact(sp, 2)
+        if len(length) < 2:
+            raise HarnessError("no status block")
+        rest = read_exact(sp, struct.unpack("<H", length)[0] - 2)
+        status = parse_status_block(length + rest)
+    seconds = time.monotonic() - started
+    sp.timeout = trailing_wait
+    trailing = sp.read(65536) if trailing_wait else sp.read(sp.in_waiting)
+    sp.timeout = 3  # Not left at trailing_wait: 0 would make the caller's next reads return at once
+    return dict(count=count, samples=samples, bytes_per_sample=bytes_per_sample, stamp_count=stamp_count, stamps=stamps,
+                status=status, trailing=trailing, seconds=seconds)
+
+
+def cancel_armed(sp, breadbox):
+    """Cancels an armed capture on an open port: one 0xFF byte. A CMD_BREADBOX_CAPTURE capture is
+    answered with CAPTURE_CANCELLED at once (I9), which this returns; a stock one gets no reply,
+    and the armed loop looks for the byte only every two seconds, so this waits 2.5 s."""
+    sp.write(b"\xff")
+    if breadbox:
+        sp.timeout = 3
+        reply = sp.readline().decode("ascii", "replace").strip()
+        if reply != "CAPTURE_CANCELLED":
+            raise HarnessError(f"cancel answered {reply or '<nothing>'}, not CAPTURE_CANCELLED")
+        return reply
+    time.sleep(2.5)
+    sp.reset_input_buffer()
+    return None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -543,9 +740,22 @@ def check_trigger(cap, trigger, pre):
             return Result(name, False, f"CH{ch} is {s[pre]} at the trigger sample {pre}, not {active}")
         if pre == 0:
             return Result(name, True, f"CH{ch} is {active} at sample 0 (no sample before it to show the edge)")
-        if s[pre - 1] == active:
-            return Result(name, False, f"CH{ch} is already {active} at sample {pre - 1}: no edge at the trigger (F11)")
-        return Result(name, True, f"CH{ch} goes {1 - active}->{active} at sample {pre}")
+        # An Edge capture waits in a loop that samples and then tests the line, an instruction
+        # each, so its trigger sample is the first active sample, or the one after it when the
+        # edge fell between a test and the next sample (plan, Phase 1, "Progress", step 16).
+        # Blast tests and then samples, so its trigger sample is always the first active one.
+        allowed_late = 1 if trigger.kind == "Edge" else 0
+        first_active = pre
+        while first_active > 0 and s[first_active - 1] == active:
+            first_active -= 1
+        late = pre - first_active
+        if late == 0:
+            return Result(name, True, f"CH{ch} goes {1 - active}->{active} at sample {pre}")
+        if late <= allowed_late and first_active > 0:
+            return Result(name, True, f"CH{ch} goes {1 - active}->{active} at sample {first_active}, "
+                                      f"{late} before the trigger sample {pre} (allowed for {trigger.kind})")
+        return Result(name, False, f"CH{ch} is already {active} from sample {first_active}, {late} before the trigger "
+                                   f"sample {pre}: no edge at the trigger (F11)")
     chans = range(trigger.channel, trigger.channel + len(trigger.value))
     missing = [c for c in chans if c not in cap.samples]
     if missing:
@@ -699,28 +909,265 @@ def cmd_fuzz(args):
     return report(results, {"port": port}, args.json)
 
 
+def expected_sample_period_256(system_clock_hz, rate, blast):
+    """The sample period, in 256ths of a system clock cycle, that the firmware's divider gives for
+    `rate`: the divider is computed as a float and the SDK (sm_config_set_clkdiv) truncates it to
+    an integer and 8 fractional bits; blast samples every cycle, the other programs every other."""
+    import struct
+    cycles = 1 if blast else 2
+    single = lambda x: struct.unpack("<f", struct.pack("<f", x))[0]  # noqa: E731 (the firmware's float)
+    div = single(single(float(system_clock_hz)) / single(float(rate * cycles)))
+    div_int = int(div)
+    div_frac = int(single(div - div_int) * 256) if div_int else 0
+    return (div_int * 256 + div_frac) * cycles
+
+
+def status_configs():
+    """The captures `status` takes, for idle inputs: pattern triggers, which fire at once."""
+    def cfg(name, trigger_type, channels, rate, pre, post, value_bits=1):
+        payload = capture_payload(trigger_type=trigger_type, trigger=0, inverted=value_bits, trigger_value=0,
+                                  channels=tuple(range(channels)), rate=rate, pre=pre, post=post)
+        return name, payload, rate, pre, post
+    return [
+        cfg("complex 8ch 10M", 1, 8, 10_000_000, 512, 1024),
+        cfg("complex 16ch 50M", 1, 16, 50_000_000, 1000, 5000, 2),
+        cfg("complex 24ch 200M", 1, 24, 200_000_000, 2000, 90000),
+        cfg("fast 8ch 100M", 2, 8, 100_000_000, 1000, 20000, 3),
+        cfg("complex 8ch, full buffer", 1, 8, 10_000_000, 1000, 392216),
+    ]
+
+
+def check_status_capture(name, cap, info, rate, pre, post, timeout):
+    """Checks one CMD_BREADBOX_CAPTURE capture's status block against what is known without it."""
+    import zlib
+    s = cap["status"]
+    problems = []
+    if s["crc32"] != zlib.crc32(cap["samples"]):
+        problems.append(f"CRC {s['crc32']:08X}, but the samples received give {zlib.crc32(cap['samples']):08X}")
+    if not s["sample_count"] == cap["count"] == pre + post:
+        problems.append(f"sample count {s['sample_count']}, header {cap['count']}, requested {pre + post}")
+    if s["trigger_index"] != pre:
+        problems.append(f"trigger index {s['trigger_index']}, expected {pre}")
+    if not 0 <= s["valid_pre_samples"] <= pre:
+        problems.append(f"{s['valid_pre_samples']} valid pre-trigger samples of {pre}")
+    sysclk = int(info["SYSCLK"])
+    if s["system_clock_hz"] != sysclk:
+        problems.append(f"system clock {s['system_clock_hz']}, the info reply says {sysclk}")
+    expected = expected_sample_period_256(sysclk, rate, False)
+    if s["sample_period_256"] != expected:
+        problems.append(f"sample period {s['sample_period_256']}/256 cycles, expected {expected}/256")
+    if s["overrun"] != "none":
+        problems.append(f"overrun {s['overrun']}")
+    if s["stamp_count"] != cap["stamp_count"] or s["stamp_count"] != 0:
+        problems.append(f"stamp count {s['stamp_count']}, {cap['stamp_count']} sent")
+    if s["temperature_c"] is None or not 0 < s["temperature_c"] < 100:
+        problems.append(f"temperature {s['temperature_c']}")
+    if not 0 < s["armed_micros"] < timeout * 1e6:
+        problems.append(f"armed for {s['armed_micros']} us")
+    if cap["trailing"]:
+        problems.append(f"{len(cap['trailing'])} bytes after the status block")
+    if s["version"] != BREADBOX_PROTOCOL_VERSION or s["flags"]:
+        problems.append(f"version {s['version']}, flags {s['flags']:#x}")
+    detail = (f"{s['sample_rate_hz'] / 1e6:g} MS/s, {s['valid_pre_samples']}/{pre} pre valid, armed {s['armed_micros']} us, "
+              f"{s['temperature_c']} C, CRC {s['crc32']:08X}, reply in {cap['seconds']:.3f} s")
+    return Result(name, not problems, "; ".join(problems) or detail, s)
+
+
+def cmd_status(args):
+    """I10: the info reply, the stock capture reply unchanged, and status blocks checked."""
+    port = choose_port(args.port, args.serial)
+    results = []
+    info = breadbox_info(port)
+    if info is None:
+        raise HarnessError("the board does not know the Breadbox extensions (CMD_BREADBOX_INFO answered ERR_UNKNOWN_MSG)")
+    serial_number = next((b.serial_number for b in find_boards() if b.device.upper() == port.upper()), None)
+    problems = []
+    if info.get("PROTOCOL") != str(BREADBOX_PROTOCOL_VERSION):
+        problems.append(f"PROTOCOL {info.get('PROTOCOL')}")
+    if info.get("SERIAL") != serial_number:
+        problems.append(f"SERIAL {info.get('SERIAL')}, the USB serial number is {serial_number}")
+    if not info.get("SYSCLK", "").isdigit():
+        problems.append(f"SYSCLK {info.get('SYSCLK')}")
+    if not 0 < float(info.get("TEMP", "nan")) < 100:
+        problems.append(f"TEMP {info.get('TEMP')}")
+    results.append(Result("info", not problems, "; ".join(problems) or " ".join(f"{k}:{v}" for k, v in info.items()), info))
+
+    name, payload, rate, pre, post = status_configs()[0]
+    cap = direct_capture(port, payload, args.timeout, with_status=False)
+    ok = cap["count"] == pre + post and not cap["trailing"]
+    results.append(Result("stock capture (command 1) unchanged", ok,
+                          f"{cap['count']} samples, {len(cap['trailing'])} bytes after the stamp count, "
+                          f"reply in {cap['seconds']:.3f} s"))
+
+    for name, payload, rate, pre, post in status_configs():
+        cap = direct_capture(port, payload, args.timeout, with_status=True)
+        results.append(check_status_capture(name, cap, info, rate, pre, post, args.timeout))
+
+    # I12: a capture that finishes before its timeout is unaffected by it
+    name, payload, rate, pre, post = status_configs()[0]
+    cap = direct_capture(port, payload, args.timeout, True, capture_options(timeout_ms=5000))
+    results.append(check_status_capture(name + ", timeout 5 s", cap, info, rate, pre, post, args.timeout))
+
+    # I12: a capture still running at its timeout is stopped, without samples, and the board must
+    # answer afterwards. Those that idle inputs never trigger (a rising edge on channel 1) cover each
+    # capture type's teardown: blast's drain channel, the measured bursts' NMI and SysTick hooks. The
+    # timeout bounds the whole capture, so one that has triggered but is still taking samples is
+    # stopped too
+    untriggerable = dict(trigger_type=0, trigger=0, inverted=0, channels=tuple(range(8)))
+    stopped = [
+        ("edge, no trigger", 1000, capture_payload(pre=512, post=1024, **untriggerable)),
+        ("blast 400 MS/s, no trigger", 1000, capture_payload(**{**untriggerable, "trigger_type": 3}, rate=400_000_000, pre=0,
+                                                              post=100000)),
+        ("blast 200 MS/s, no trigger", 1000, capture_payload(**{**untriggerable, "trigger_type": 3}, rate=200_000_000, pre=0,
+                                                              post=100000)),
+        ("3 measured bursts, no trigger", 1000, capture_payload(pre=512, post=1024, loops=2, measure=1, **untriggerable)),
+        ("complex, triggered, 5 ms of samples", 1, capture_payload(trigger_type=1, trigger=0, inverted=1, trigger_value=0,
+                                                                     channels=tuple(range(8)), rate=10_000_000, pre=512,
+                                                                     post=50000)),
+    ]
+    for name, timeout_ms, payload in stopped:
+        cap = direct_capture(port, payload, args.timeout, True, capture_options(timeout_ms=timeout_ms))
+        s = cap["status"]
+        problems = []
+        if cap["count"] or s["sample_count"] or cap["stamp_count"] or cap["samples"]:
+            problems.append(f"{cap['count']} samples and {cap['stamp_count']} stamps sent, block says {s['sample_count']} samples")
+        if not s["timed_out"]:
+            problems.append(f"flags {s['flags']:#x}: the timeout flag is not set")
+        # A CMD_BREADBOX_CAPTURE capture is polled continuously (I9), so its timeout is kept closely
+        if not timeout_ms * 1000 <= s["armed_micros"] <= timeout_ms * 1000 + 100_000:
+            problems.append(f"armed for {s['armed_micros']} us with a timeout of {timeout_ms} ms")
+        if s["crc32"] != 0 or s["trigger_index"] or s["valid_pre_samples"]:
+            problems.append(f"CRC {s['crc32']:08X}, trigger index {s['trigger_index']}, {s['valid_pre_samples']} pre valid")
+        if cap["trailing"]:
+            problems.append(f"{len(cap['trailing'])} bytes after the status block")
+        if not request_id(port):
+            problems.append("the board does not answer its ID request afterwards")
+        results.append(Result(f"{name}, timeout {timeout_ms} ms", not problems,
+                              "; ".join(problems) or f"stopped after {s['armed_micros']} us, no samples; board answers", s))
+
+    # I9: cancelling a CMD_BREADBOX_CAPTURE capture is answered at once with CAPTURE_CANCELLED
+    import serial
+    payload = capture_payload(trigger_type=0, trigger=0, inverted=0, channels=tuple(range(8)), pre=512, post=1024)
+    with serial.Serial(port, 115200, timeout=3) as sp:
+        sp.dtr = True
+        time.sleep(0.2)
+        sp.reset_input_buffer()
+        sp.write(encode_frame(bytes([CMD_BREADBOX_CAPTURE]) + payload[1:]))
+        started = sp.readline().decode("ascii", "replace").strip()
+        time.sleep(0.5)
+        t0 = time.monotonic()
+        try:
+            reply = cancel_armed(sp, True)
+        except HarnessError as ex:
+            reply = str(ex)
+        seconds = time.monotonic() - t0
+    ok = started == "CAPTURE_STARTED" and reply == "CAPTURE_CANCELLED" and seconds < 0.5 and bool(request_id(port))
+    results.append(Result("cancel answered at once", ok, f"{started}, then {reply} {seconds:.3f} s after the cancel byte"))
+
+    # And the next capture works
+    name, payload, rate, pre, post = status_configs()[0]
+    cap = direct_capture(port, payload, args.timeout, with_status=True)
+    results.append(check_status_capture(name + ", after the timeouts and the cancel", cap, info, rate, pre, post, args.timeout))
+    return report(results, {"port": port}, args.json)
+
+
 def soak_configs():
-    """The mixed captures `soak` cycles through, all for idle inputs (every channel low): each
-    triggers at once and must read all zeros, except the last, which cannot trigger and is
-    cancelled."""
+    """The mixed captures `soak` cycles through, all for idle inputs (every channel low).
+    Pattern triggers match a level, so the Complex and Fast captures trigger at once and must
+    read all zeros. Edge and Blast triggers wait for an edge (I2), which idle inputs never
+    give: those captures must not trigger, and are cancelled. Without a test signal they are
+    the only way to exercise those modes, and they check I2 on every cycle."""
     def cfg(name, rate, channels, pre, post, trigger, bursts=0, measure=False, cancel=False):
         return name, dict(rate=rate, channels=parse_channels(channels), pre=pre, post=post, trigger=Trigger.parse(trigger),
                           bursts=bursts, measure=measure, cancel=cancel)
     return [
-        cfg("edge 8ch 10M", 10_000_000, "1-8", 512, 1024, "Edge:1:0"),
-        cfg("edge 24ch 200M", 200_000_000, "1-24", 2000, 90000, "Edge:1:0"),
+        cfg("complex 8ch 10M", 10_000_000, "1-8", 512, 1024, "Complex:1:0"),
+        cfg("complex 24ch 200M", 200_000_000, "1-24", 2000, 90000, "Complex:1:0"),
         cfg("complex 16ch 50M", 50_000_000, "1-16", 1000, 5000, "Complex:1:00"),
         cfg("fast 8ch 100M", 100_000_000, "1-8", 1000, 20000, "Fast:1:000"),
-        cfg("blast 8ch 400M", 400_000_000, "1-8", 0, 100000, "Blast:1:0"),
-        cfg("3 measured bursts", 10_000_000, "1-8", 512, 1024, "Edge:1:0", bursts=3, measure=True),
-        cfg("cancelled edge", 10_000_000, "1-24", 1000, 5000, "Edge:1:1", cancel=True),
+        cfg("falling edge, line low", 200_000_000, "1-24", 2000, 90000, "Edge:1:0", cancel=True),
+        cfg("falling blast, line low", 400_000_000, "1-8", 0, 100000, "Blast:1:0", cancel=True),
+        cfg("3 measured bursts, line low", 10_000_000, "1-8", 512, 1024, "Edge:1:0", bursts=3, measure=True, cancel=True),
     ]
+
+
+def breadbox_soak(args, port):
+    """`soak --breadbox`: captures through CMD_BREADBOX_CAPTURE on one connection, cycling through
+    status_configs, a capture that idle inputs cannot trigger, ended by a 20 ms timeout, and one
+    cancelled. Each capture is checked against its status block and the bytes received (its CRC),
+    and must read all zeros. Failures are printed as they happen, and progress every --every."""
+    import serial
+    # From a known state: a cancel byte, then the ID request (F26)
+    send_cancel(port)
+    request_id(port)
+    info = breadbox_info(port)
+    if info is None:
+        raise HarnessError("the board does not know the Breadbox extensions (CMD_BREADBOX_INFO answered ERR_UNKNOWN_MSG)")
+    cases = [("capture",) + c for c in status_configs()]
+    untriggerable = capture_payload(trigger_type=0, trigger=0, inverted=0, channels=tuple(range(8)), pre=512, post=1024)
+    cases.append(("timeout", "edge, no trigger, timeout 20 ms", untriggerable, None, None, None))
+    cases.append(("cancel", "edge, no trigger, cancelled", untriggerable, None, None, None))
+    failures = 0
+    counts = {}
+    started = time.monotonic()
+    with serial.Serial(port, 115200, timeout=3) as sp:
+        sp.dtr = True
+        time.sleep(0.2)
+        for i in range(args.count):
+            kind, name, payload, rate, pre, post = cases[i % len(cases)]
+            try:
+                if kind == "capture":
+                    cap = capture_on(sp, payload, 10, True, trailing_wait=0)
+                    result = check_status_capture(name, cap, info, rate, pre, post, 10)
+                    ok, detail = result.passed, result.detail
+                    if ok and any(cap["samples"]):
+                        ok, detail = False, "samples are not all zero"
+                elif kind == "timeout":
+                    cap = capture_on(sp, payload, 10, True, capture_options(timeout_ms=20), trailing_wait=0)
+                    s = cap["status"]
+                    ok = s["timed_out"] and cap["count"] == 0 and not cap["trailing"]
+                    detail = f"timed out {s['timed_out']}, {cap['count']} samples, stopped after {s['armed_micros']} us"
+                else:
+                    sp.reset_input_buffer()
+                    sp.write(encode_frame(bytes([CMD_BREADBOX_CAPTURE]) + payload[1:]))
+                    reply = sp.readline().decode("ascii", "replace").strip()
+                    ok = reply == "CAPTURE_STARTED" and cancel_armed(sp, True) == "CAPTURE_CANCELLED"
+                    detail = reply
+            except HarnessError as ex:
+                ok, detail = False, str(ex)
+            counts[name] = counts.get(name, 0) + 1
+            if not ok:
+                failures += 1
+                print(f"{i + 1:6d}/{args.count}  FAIL  {name}: {detail}", flush=True)
+                # Back to a known state on this connection: a cancel byte (dropped by an idle board),
+                # then the ID request, in that order (F26)
+                sp.write(b"\xff")
+                time.sleep(2.5)
+                sp.reset_input_buffer()
+                sp.write(bytes([0x55, 0xAA, 0x00, 0xAA, 0x55]))
+                if not sp.readline():
+                    print("the board no longer answers its ID request; stopping", flush=True)
+                    break
+                time.sleep(0.5)
+                sp.reset_input_buffer()
+            if (i + 1) % args.every == 0 or i + 1 == args.count:
+                elapsed = time.monotonic() - started
+                print(f"{i + 1:6d}/{args.count}  {i + 1 - failures} passed, {failures} failed, {elapsed:.0f} s, "
+                      f"{(i + 1) / elapsed:.1f} captures/s", flush=True)
+    total = time.monotonic() - started
+    done = sum(counts.values())
+    print(f"{done - failures} of {done} passed, {failures} failed, in {total / 60:.1f} min"
+          + (f", stopped after {done} of {args.count}" if done < args.count else "")
+          + f" ({', '.join(f'{n}: {c}' for n, c in counts.items())})", flush=True)
+    return 0 if failures == 0 and done == args.count else 1
 
 
 def cmd_soak(args):
     """Phase 1's soak test: `count` captures cycling through soak_configs, each checked. A
     passing capture's CSV is deleted; a failing one's is kept and named."""
     port = choose_port(args.port, args.serial)
+    if args.breadbox:
+        return breadbox_soak(args, port)
     if not args.no_build:
         build_clcapture()
     out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.gettempdir()) / "la-harness" / "soak"
@@ -748,7 +1195,7 @@ def cmd_soak(args):
         if ok and out_csv.exists():
             out_csv.unlink()
         failures += 0 if ok else 1
-        print(f"{i + 1:5d}/{args.count}  {'PASS' if ok else 'FAIL'}  {name:18s} {time.monotonic() - t0:5.1f} s  {detail}"
+        print(f"{i + 1:5d}/{args.count}  {'PASS' if ok else 'FAIL'}  {name:28s} {time.monotonic() - t0:5.1f} s  {detail}"
               + ("" if ok or not out_csv.exists() else f"  ({out_csv})"), flush=True)
         if not ok and "power cycle" in detail:
             break
@@ -801,17 +1248,26 @@ def main(argv=None):
                    help="only the frames that are safe for firmware without I5's checks (see fuzz_cases)")
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("status", help="I10: the Breadbox info reply, and status blocks checked (idle inputs)")
+    p.add_argument("--port")
+    p.add_argument("--serial", help="the board's USB serial number (default: LA_SERIAL)")
+    p.add_argument("--timeout", type=float, default=10.0, help="seconds to wait for each capture's data")
+    p.add_argument("--json", action="store_true")
+
     p = sub.add_parser("soak", help="many mixed captures, each checked (idle inputs)")
     p.add_argument("--port")
     p.add_argument("--serial", help="the board's USB serial number (default: LA_SERIAL)")
     p.add_argument("--count", type=int, default=100)
     p.add_argument("--out-dir", help="where failing captures' CSVs are kept (default: %%TEMP%%/la-harness/soak)")
     p.add_argument("--no-build", action="store_true", help="use CLCapture as built")
+    p.add_argument("--breadbox", action="store_true",
+                   help="capture through the Breadbox extensions instead of CLCapture: fast, each checked by its CRC")
+    p.add_argument("--every", type=int, default=100, help="with --breadbox, report progress every N captures")
 
     args = parser.parse_args(argv)
     try:
         commands = {"list": cmd_list, "capture": cmd_capture, "check": cmd_check, "abandon": cmd_abandon, "fuzz": cmd_fuzz,
-                    "soak": cmd_soak}
+                    "status": cmd_status, "soak": cmd_soak}
         return commands[args.command](args)
     except HarnessError as ex:
         print(f"ERROR: {ex}")

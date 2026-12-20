@@ -41,6 +41,56 @@
 
     }CAPTURE_REQUEST;
 
+    //Breadbox protocol extensions (I10). Their command numbers are far from upstream's (0-6), so
+    //that upstream's next commands do not collide with them; a host that never sends them sees
+    //the stock protocol unchanged
+    #define CMD_BREADBOX_INFO 0x40              //Replies KEY:VALUE lines, then END
+    #define CMD_BREADBOX_CAPTURE 0x41           //A CAPTURE_REQUEST and optionally CAPTURE_OPTIONS, answered as command 1, plus a STATUS_BLOCK at the end
+
+    //Version 1: the info reply and the status block (I10). Version 2: CAPTURE_OPTIONS with a capture
+    //timeout, and the status block's flags (I12, and F2's); captures polled continuously, and a cancel
+    //answered with CAPTURE_CANCELLED (I9)
+    #define BREADBOX_PROTOCOL_VERSION 2
+
+    //May follow the CAPTURE_REQUEST of CMD_BREADBOX_CAPTURE, little-endian as laid out here. A later
+    //version may only append fields, so the firmware takes `length` bytes and uses those it knows
+    typedef struct _CAPTURE_OPTIONS
+    {
+        uint16_t length;                //Of the whole options, this field included: at least 8
+        uint16_t reserved;
+        uint32_t timeoutMs;             //If not 0, a capture still running this long after it starts, triggered or not, is stopped and ends without samples (I12)
+
+    } CAPTURE_OPTIONS;
+
+    _Static_assert(sizeof(CAPTURE_OPTIONS) == 8, "CAPTURE_OPTIONS is received as laid out");
+
+    #define STATUS_FLAG_TIMEOUT 0x00000001      //The capture's timeout expired before it finished: no samples were sent
+    #define STATUS_FLAG_TAIL_UNKNOWN 0x00000002 //The capture finished, but the DMA's state placed none of its samples: none were sent (F2)
+
+    //Sent after the timestamps of a capture started with CMD_BREADBOX_CAPTURE, little-endian as
+    //laid out here (natural alignment, no padding). A later version may only append fields, so a
+    //host reads `length` bytes and uses those it knows
+    typedef struct _STATUS_BLOCK
+    {
+        uint16_t length;                //Of the whole block, this field included
+        uint8_t version;                //BREADBOX_PROTOCOL_VERSION
+        uint8_t overrun;                //OVERRUN_STATE: 0 no samples lost, 1 lost, 2 not known (I3)
+        uint32_t systemClockHz;         //The clock the PIO divides
+        uint32_t samplePeriod256;       //Sample period in 256ths of a system clock cycle, as the PIO's divider made it
+        uint32_t sampleCount;           //Samples sent
+        uint32_t triggerIndex;          //Index of the trigger sample among them
+        uint32_t validPreSamples;       //Pre-trigger samples really captured: the first triggerIndex - validPreSamples are fill
+        uint32_t armedMicros;           //Time from the start of the capture to its end. A Fast capture's end is polled, about once a second, so its time can be that much long
+        int16_t temperatureCentiC;      //Die temperature, in 0.01 C, after the capture; INT16_MIN if not read
+        uint8_t stampCount;             //Burst timestamps sent
+        uint8_t reserved;
+        uint32_t crc32;                 //CRC-32 (IEEE 802.3, as zlib's crc32) of the sample bytes as sent
+        uint32_t flags;                 //STATUS_FLAG_ bits (version 2)
+
+    } STATUS_BLOCK;
+
+    _Static_assert(sizeof(STATUS_BLOCK) == 40, "STATUS_BLOCK is sent as laid out");
+
     #ifdef USE_CYGW_WIFI
 
         typedef struct _WIFI_SETTINGS

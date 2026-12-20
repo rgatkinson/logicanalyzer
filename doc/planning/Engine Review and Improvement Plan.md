@@ -736,6 +736,439 @@ matter for blast captures. For the other modes, measure them with the test sourc
    - **Regression, production build:** the cancel matrix (each type cancelled, then all five run
      and checked by the protocol) 25 of 25; `fuzz`, `abandon`, a 21-capture soak and the 31 unit
      tests pass.
+7. **I2, 2026-12-19: the edge triggers are edges** (F11), in `LogicAnalyzer.pio` and
+   `LogicAnalyzer_Capture.c`.
+   - **The change:**
+     - the edge program first samples until the trigger line is inactive, then until it is
+       active, still two cycles per sample, with no gap between the two loops;
+     - between bursts it waits for the inactive level too, so each burst needs an edge of its
+       own;
+     - blast does the same, waiting for the inactive level before its one-cycle trigger loop.
+   - **One program for both edges:** a falling-edge capture now inverts the trigger pin (INOVER)
+     and uses the rising-edge program, as blast already did the other way round. The two
+     negative programs are gone, and `GetBuffer` inverts the trigger pin's samples back for
+     either capture type (`lastTriggerPinInverted`, replacing `lastTriggerInverted`).
+   - **A test signal without the Teensy.** The board joins GPIO0 (the trigger output) to GPIO1
+     (the trigger input, channel 25 in CLCapture), which Complex and Fast captures rely on. A
+     scratch build adds a command with which core 1 drives GPIO0 through timed levels, so
+     captures triggered on the trigger input get real edges. That build is the repository's
+     source plus `patch_i2.py`, in `%TEMP%\la-tools`, outside the repository.
+   - **Before** (the I3 firmware with that command), 4 of 18 cases passed: with the line already
+     at the active level, edge and blast captures triggered at once in both polarities, also
+     when the edge came 3 s later, and one held level fired all three measured bursts back to
+     back (stamp gaps 0.0 s).
+   - **After**, all 22 cases pass (a run of 18, then the 6 burst cases, 2 of them repeated):
+     - edge and blast, rising and falling: a line held active, or only going inactive, does
+       not trigger in 8 s; inactive then active triggers, and active, inactive, active triggers
+       only after the edge;
+     - three measured bursts, rising and falling, and three unmeasured: one held edge does not
+       complete them, three pulses do. The measured ones' stamps are 1.0 s and 1.0 s apart, as
+       driven.
+   - **Also passing:** the cancel matrix, with edge, blast and bursts triggered by GPIO0, 25 of
+     25; on the production build, `fuzz`, `abandon`, a 14-capture soak and the 31 unit tests.
+   - **The harness:** idle inputs no longer trigger Edge or Blast captures. So `soak` now runs
+     Complex and Fast captures, which trigger on a level pattern, and Edge, Blast and burst
+     captures that must not trigger (a falling edge on an idle-low line), which checks I2 on
+     every cycle. `fuzz`'s closing capture is a Complex one. Without a signal source, the soak
+     can no longer complete an Edge or Blast capture: only the scratch build can.
+   - **Not checked:**
+     - the trigger sample's position, and the inverted pin's samples coming back right: both
+       need a signal on a capture channel, as the trigger input is not sampled;
+     - where pre-trigger samples are missing (the trigger came sooner than the pre-trigger
+       count), the zero fill now reads 1 on a falling-edge trigger's channel, as it already did
+       for a rising-edge blast. I10's count of valid pre-trigger samples is the remedy.
+8. **I10, 2026-12-19: the status block** (and I19's temperature), in `LogicAnalyzer.c`,
+   `LogicAnalyzer_Structs.h` and `LogicAnalyzer_Capture.c` and `.h`; the host side in
+   `tools/la_harness.py`.
+   - **Negotiated, as Decision 2 asks:** two new commands, which upstream's software never
+     sends, so it sees the stock protocol unchanged. They are numbered 0x40 and 0x41, away from
+     upstream's 0-6, which v6_5 also uses, so that upstream's next commands do not collide.
+     - **0x40, info:** `KEY:VALUE` lines, then `END`: `PROTOCOL:1`, `SYSCLK`, `SERIAL` (the
+       board ID, which is also the USB serial number) and `TEMP` (°C). Firmware without the
+       extensions answers `ERR_UNKNOWN_MSG`, which is how a host tells.
+     - **0x41, capture with status:** the same 48-byte request as command 1, answered the same
+       way, and followed by a `STATUS_BLOCK`. It is refused (`ERR_UNSUPPORTED`) over WiFi, whose
+       path is neither built nor tested here.
+   - **The block** (36 bytes, version 1, laid out in `LogicAnalyzer_Structs.h`; a later version
+     may only append): the overrun state (I3); the system clock and the sample period in 256ths
+     of its cycle, as the PIO's divider made it; the sample count; the trigger sample's index;
+     how many pre-trigger samples were really captured (I2); the time armed; the die
+     temperature; the stamp count; a CRC-32 (zlib's) of the sample bytes as sent.
+     - **Valid pre-trigger samples:** all of them once the ring has wrapped (the DMA handler
+       notes it); before that, those written before the trigger, from the tail.
+     - **Time armed:** from the start function to the completion handler. A Fast capture's end
+       is polled, about once a second, so its time includes that delay until I9.
+     - **Temperature:** the SDK's formula (`hardware/adc.h`), assuming a 3.3 V ADC reference.
+       Not on WiFi builds, whose core 1 uses the ADC.
+   - **The harness:** `la_harness.py status` reads the info reply, checks that command 1 still
+     sends nothing after the stamp count, and takes five 0x41 captures (Complex and Fast, so
+     that idle inputs trigger them), checking each block against what is known without it.
+     `fuzz` has two cases for the new commands. Unit tests cover the block's parsing.
+   - **Checked, production build on board 1:**
+     - `status` passes: `SERIAL` is the USB serial number; every CRC matches the CRC of the
+       bytes received; every sample period equals the one computed from the request with the
+       SDK's float rounding; the time armed matches the samples taken over the rate (39,233 µs
+       for 392,217 samples at 10 MS/s); temperatures 31-35 °C;
+     - `fuzz`, `abandon`, a 14-capture soak and the 39 unit tests pass.
+   - **Checked with edges from GPIO0** (the scratch build of step 7):
+     - an edge 1.3 s after arming a 100 kS/s capture whose pre-trigger buffer needs 3 s:
+       129,746 of 300,000 pre-trigger samples valid, where the time armed gives 129,750;
+     - blast at 400 MS/s reports the overrun as unknown, at 200 MS/s none; three measured
+       bursts report 4 stamps;
+     - the I2 tests (22 of 22) and the cancel matrix (25 of 25) still pass.
+   - **A fault in I3, found and fixed here.** With I3's drain channel, a 400 MS/s blast's
+     completion came 0.67 s late, the drain's whole count, while one at 200 MS/s was on time.
+     Not chaining the drain where the overrun is reported as unknown anyway (a divider below
+     1 + 16/256) put both on time (1.297 s and 1.298 s after arming, for an edge then).
+     - The likely reason: the drain reads the PIO's FIFO on every cycle with the DMA's bus
+       priority, keeping the CPU from the PIO's registers, which the handler touches first.
+       Not measured directly.
+     - Ruled out on the way: writing the drain's sink as a ring across all 8 SRAM banks, in
+       case it was starving the CPU of one bank, made no difference.
+     - So every 400 MS/s blast since I3 took 0.67 s longer, with the CPU kept from the PIO
+       meanwhile. The data was unaffected (CRCs and cancel matrix passed).
+   - **Not checked:** the temperature against a thermometer; the CRC catching a real transfer
+     error (I7's subject); the info and block over WiFi.
+9. **I12, 2026-12-19: a capture timeout**, in `LogicAnalyzer.c`, `LogicAnalyzer_Structs.h` and
+   `LogicAnalyzer_Capture.c` and `.h`; the protocol extensions become version 2.
+   - **Not an arm timeout.** I12 above asks for a bound on the wait for a trigger. What the
+     firmware can bound cheaply is the whole capture: once triggered, a capture still has its
+     post-trigger samples (and any bursts) to take, and the armed loop cannot tell that phase
+     from waiting. So the timeout counts from the start of the capture, triggered or not, and
+     a capture still running when it expires is stopped and sends no samples. A script sets
+     it longer than the trigger wait plus the capture's own length. A first version called it
+     an arm timeout; it was renamed everywhere once a triggered capture was seen stopped.
+   - **The request:** command 0x41's request may be followed by `CAPTURE_OPTIONS`, which give
+     their own length (so that later versions can append) and the timeout in milliseconds, 0
+     for none. Options of a length other than they declare, or shorter than 8 bytes, get
+     `CAPTURE_ERROR`.
+   - **The end:** a timed-out capture's reply keeps its usual shape: zero samples, zero
+     stamps, and the status block, whose new `flags` field (40 bytes, version 2) has bit 0
+     (`STATUS_FLAG_TIMEOUT`) set. With I9 (step 10) the armed loop checks continuously, so
+     the timeout is precise to well under a millisecond.
+   - **A race closed:** a capture can finish just as its timeout expires; it must then send its
+     data. `StopCapture` now reports whether it stopped a running capture, testing that with
+     interrupts off; and a Fast capture whose end has happened but not yet been polled counts
+     as finished.
+   - **Checked, production build on board 1** (`la_harness.py status`, 18 checks):
+     - edge, blast at 400 and 200 MS/s, and measured-burst captures that idle inputs cannot
+       trigger, each with a 1 s timeout, ended about 1,000,030 µs after arming, with no
+       samples and the flag set; the board answered afterwards, and the next capture worked;
+     - a Complex capture that triggers at once but needs 5 ms for its samples, with a 1 ms
+       timeout, was stopped after 1,040 µs with no samples and the flag set;
+     - a capture that triggers and completes before a 5 s timeout is unaffected;
+     - `fuzz` (two new cases for the options), `abandon`, a 14-capture soak and the 41 unit
+       tests pass; on the scratch build, the I2 tests (22), the cancel matrix (25) and the
+       edge-driven status checks (4).
+   - **Not checked:** the race at the exact moment, for any capture type. An earlier test aimed
+     at it (a Fast capture with a 1 ms timeout, ending at once but noticed only by the
+     one-second poll) no longer reaches it now that I9 polls continuously.
+10. **I9, 2026-12-19: completion noticed at once**, for command 0x41 only, in `LogicAnalyzer.c`.
+    - **The change:** while a 0x41 capture is armed, the main loop checks for its end, its
+      timeout, a cancel byte and a dropped DTR every 50 µs, instead of sleeping a second
+      before and after each check; the two 100 ms sleeps before the reply are skipped; and the
+      LED blinks by the clock (a second off, a second on) rather than by the sleeps.
+    - **Cancel:** a 0x41 capture that is cancelled answers `CAPTURE_CANCELLED` at once, so a
+      host need not wait to learn that the board is idle.
+    - **Stock captures are unchanged** (command 1 keeps upstream's sleeps and silent cancel).
+      I9 above names the driver fix for F60 as a prerequisite: upstream's driver reads the
+      text and binary replies through separate readers, and could misread data that followed
+      `CAPTURE_STARTED` at once. Keeping the fast path to 0x41, which upstream's driver never
+      sends, avoids needing that fix here; our own driver work (I11) must read 0x41 replies
+      through one stream.
+    - **Checked, production build on board 1** (`la_harness.py status`):
+      - a Complex capture's full reply arrives 0.009 s after the request with 0x41, against
+        2.203 s for the same capture with command 1;
+      - a Fast capture is armed for 229 µs, where its end used to be polled about a second
+        later (step 8's time armed);
+      - a cancel is answered 0.006 s after the cancel byte;
+      - timeouts end within about 40 µs of their deadline (step 9).
+    - **Breadbox soak:** `la_harness.py soak --breadbox` (added for this) cycles the five
+      status captures of step 8, a 20 ms timeout on a capture that cannot trigger, and a
+      cancel, all through 0x41 on one connection, checking every status block, and that the
+      idle inputs' samples are all zero; a failure
+      recovers with a cancel byte and an ID request on the same port. 140 of 140 passed, at
+      about 5.5 captures a second.
+    - **A hang in the long soak.** A run of 20,000 (`soak --breadbox --count 20000`) passed
+      2,000 of 2,000 checks in 365 s, then, about 5 minutes later, board 1 stopped answering USB
+      control requests: pyserial could not configure the port ("The semaphore timeout period
+      has expired"), right after writing the next request. The previous capture had passed. The
+      board stayed enumerated, but an ID request then hung too, and it needs unplugging and
+      plugging back in. Nothing else touched the port (the unit tests run meanwhile open none).
+      - **Likely cause, not shown:** F34. `cdc_transfer` calls TinyUSB without the lock the
+        SDK's own background `tud_task` takes, and a stuck control endpoint is what corrupting
+        TinyUSB's state would look like. I9 makes captures more than ten times as frequent as
+        the stock loop's, so a rare race gets far more chances. Step 12 is the fix, not yet
+        run on the board.
+      - **Unlikely:** F2 (step 11), whose index from before the buffer needs the samples
+        pushed to end exactly on a lap of the ring. The soak's full-buffer capture does that
+        only if its trigger comes exactly 1,000 samples late, and a Complex trigger on idle
+        inputs comes after about 1 (`status` reports 1 of 512 pre-trigger samples valid).
+    - **Not checked:** the time from trigger to file through CLCapture, which I9 asks for: the
+      stock driver and CLCapture do not send 0x41 yet (I11, I13).
+11. **I1, 2026-12-19: every sample where the host thinks it is** (F2, F8, F9, F13), in
+    `LogicAnalyzer_Capture.c` and the new `LogicAnalyzer_CaptureTail.h`. Checked off the board,
+    then on board 1 once it was plugged back in after step 10's hang.
+    - **F2:** when a capture ends exactly as one ping-pong channel finishes the buffer, the
+      other has just been chained to and still holds its full count, so the tail came out as
+      -1. It is now the buffer's last index. A tail that the DMA's state cannot give (neither
+      channel busy, or a count out of range) is refused: `GetBuffer` then sends no samples, and
+      the status block sets a new flag, `STATUS_FLAG_TAIL_UNKNOWN` (bit 1), rather than
+      indexing with it.
+    - **F8:** a blast's tail is its last sample, `length - 1`, not `length`, which dropped the
+      first sample (the trigger's) and sent one never written.
+    - **F9:** the Fast trigger program starts at an instruction that reads the pins. It started
+      at instruction 0, which for pattern 0 is the match itself, so it fired at once whatever
+      the inputs.
+    - **F13:** each start function refuses a rate of 0, and one whose divider the PIO cannot
+      hold (65,536 or more): below 3,052 Hz at 400 MHz, 6,104 Hz for blast. The SDK checks only
+      with parameter assertions on, which our builds do not set, and otherwise wraps the
+      divider. Upstream's driver never asks for less than 6,103 Hz, so nothing it sends is
+      refused. One helper now computes the divider, with the same expression the start
+      functions used, for both the check and the configuration.
+    - **Off the board:** the tail and start-position arithmetic moved, unchanged apart from
+      F2, into `LogicAnalyzer_CaptureTail.h`, which needs no SDK. `tools/test_capture_tail.py`
+      compiles `tools/test_capture_tail.c` with it, using Visual Studio's compiler, and checks
+      every count of samples pushed over three laps, for buffers of 1 to 40 samples (every
+      total) and the three real sizes (selected totals): 26,972,295 checks pass. With the F2
+      branch removed (a scratch copy) 129 fail, exactly the lap boundaries.
+    - **The harness:** `fuzz` has six new cases: a rate of 0 (Simple), and 1,000 Hz for
+      Simple, Complex and blast captures, refused; 6,103 Hz (Simple) and 6,104 Hz (blast)
+      accepted. The status block's new flag is parsed (`tail_unknown`), and any flag fails a
+      status check. The unit tests (42, including the tail test) pass.
+    - **On board 1,** with scratch builds made by `%TEMP%\la-tools\patch_i1.py` (with and
+      without `--before`, which reverts F8 and F9), which can fill the buffer with 0xFF and
+      invert the inputs so that idle lines read 1, checked by `i1_test.py`:
+      - **Before** (F8 and F9 reverted), 2 of 7: every blast (8 and 24 channels, 200 and 400
+        MS/s) ended with one never-written sample (0xFF, 0xFFFFFF) and reported a tail of
+        `post`; Fast pattern-0 triggers, on one and on two channels, fired after about 125 µs
+        with the inputs reading 1. The two pattern triggers that should fire did.
+      - **After,** 23 of 23: the blasts return only zeros with a tail of `post - 1`; the
+        pattern-0 triggers do not fire, and time out after about 1,000,035 µs, while pattern 1 on
+        inputs reading 1, and pattern 0 on inputs reading 0, fire; and 16 Complex and Fast
+        captures of the whole buffer, with 1 to 8 pre-trigger samples, all return their
+        samples, all zero, with matching CRCs. Two of them ended exactly on the lap boundary
+        (tail 393,215: Complex with 1 pre-trigger sample, Fast with 2), F2's case. The old
+        code was not run there, as its out-of-range write could fault the board.
+      - **Production build:** `status` (15 checks), `fuzz` (31, including the six F13 cases),
+        `abandon` and a 14-capture soak pass.
+12. **I7, 2026-12-19: TinyUSB serialised** (F34), in `cdc_transfer`, `LogicAnalyzer.c`.
+    - **The change:** the SDK's `stdio_usb` runs `tud_task` from a low-priority interrupt,
+      under a mutex that is private to `stdio_usb.c`, so the plan's first option (take that
+      mutex) is not available; its second (drive TinyUSB only from the main loop) would need
+      the SDK's background task turned off and every loop, including the stock armed loop's
+      one-second sleeps, to call `tud_task`. Instead, each pass of `cdc_transfer` makes its
+      TinyUSB calls with interrupts off, which keeps that interrupt out, as it runs on the same
+      core. Interrupts are on between passes. No capture runs while it is called.
+    - **Checked on board 1** (the production build with steps 11, 12 and 15), after it was
+      plugged back in: `status` passes, with reply times as before (0.009 s for a Complex
+      capture of 1,536 samples; 0.638 s for a full 8-channel buffer); then
+      `soak --breadbox --count 20000` passed 20,000 of 20,000 in 60.9 minutes, at 5.5
+      captures a second: about 2,857 of each of its seven cases, including 2,857 full-buffer
+      transfers, each checked against its CRC (I7's check). The build without this fix hung
+      after 2,000 to 3,000. That is evidence for the fix, not proof that F34 was the hang's
+      cause.
+13. **I8, 2026-12-19: checked, and no change proposed** (F19), from the V6.0 board's design
+    (`Electronics/LogicAnalyzer/LogicAnalyzerV2/main.stanza`), TI's TXU0104 data sheet
+    (SCES937B, February 2025) and the RP2350 data sheet's erratum RP2350-E9 (appendix D.5.1).
+    - **When the inputs can float:** every capture GPIO is driven by a TXU0104 output (B
+      side, VCCB = 3.3 V), and every TXU0104's OE is tied to 3.3 V, so the outputs are always
+      enabled. VCCA is VREF, from the switch J1: 3.3 V, 5 V, or the external reference on the
+      input connector. The data sheet's section 7.3.5: "The outputs for this device are
+      disabled and enter a high-impedance state when either supply is <100 mV or left
+      floating (disconnected)". So the GPIOs float only with J1 on external and no reference
+      connected. Probes left unconnected do not make them float: the A-side inputs have 5 MΩ
+      pull-downs (section 7.3.1.1), so those channels read 0.
+    - **What E9 does there:** on A2 silicon, a pad with its input enabled and its voltage
+      between VIL and VIH sources about 120 µA and holds itself near 2.2 V; "The pad
+      pull-down (if enabled) is significantly weaker than the leakage current in this state".
+      Stepping A3 fixes it (appendix C.2.1).
+    - **So the proposed change gains nothing:** with the outputs driven, E9 cannot arise.
+      With them floating, turning the pull-downs off would not help on A2, whose leakage
+      overpowers them anyway, and on A3 and later, where E9 is fixed, it would make matters
+      worse: the pull-down is what holds an undriven input at 0. No firmware can make a
+      floating input mean anything; a reference must be connected when J1 is on external.
+    - **Not checked:** which stepping board 1's RP2350 is, and the board's actual
+      assembly against the design file.
+14. **I11, part 1, 2026-12-19: the driver's reads and checks** (F38, F43, F44, F45, F52, F55,
+    F61), in `SharedDriver/LogicAnalyzerDriver.cs` and `MultiAnalyzerDriver.cs`. Built
+    (SharedDriver and CLCapture, no new warnings); run through CLCapture on board 1, below.
+    - **Reads:**
+      - the sample count the device sends must equal the count requested, and the stamps
+        read are the ones it says it sends (over USB only when more than one, F35); a
+        difference fails the capture rather than leaving the read waiting (F38);
+      - a serial read that ends because the port closed fails the capture, instead of
+        taking the missing bytes as zero samples and reporting success (F61);
+      - a failed read clears `capturing` before reporting, so the next capture is not
+        refused as Busy (F43). A capture stopped by `StopCapture` is still not reported.
+    - **Checks:** an empty channel list is BadParams, not a device fault (F55); a Fast pattern
+      of up to 5 bits is accepted at any base up to channel 16, as the firmware accepts it,
+      and the multi-device driver no longer accepts 16-bit Fast patterns (F45); Complex and
+      Fast captures with bursts are refused, where they used to hang the read (F44).
+    - **Connect:** any failure in the constructor, not only a bad reply, closes the port or
+      socket (F52).
+    - **Not done:** F63, since no caller uses `StopCapture`'s result, so reporting the
+      failure needs the GUI to act on it; finite timeouts on every read, sized from the data
+      expected.
+    - **To check, with a board:** a normal capture of each type through CLCapture; Complex
+      with `-b 3` refused; a Fast pattern at channel 6 accepted; channels `,` refused as bad
+      parameters. F52 needs a port that opens but is not a board; the other ports on this
+      machine are the Teensys, a J-Link and an FTDI device, so which one may be used is
+      Bob's choice.
+    - **Checked on board 1, 2026-12-19,** through CLCapture (Release, built after the driver
+      changes) and the harness, with the Teensy's binary counter on all 24 channels (1 µs
+      steps, 10 MS/s), in the production build of steps 11 and 12 (`driver_test.py`,
+      `driver_test_stamps.py`, in `%TEMP%\la-tools`):
+      - **Captures, 10 of 10 as expected:** Edge rising on CH1 (8 channels) and falling on CH3
+        (24 channels, the counter checked on all 24); Complex `11` on CH1-CH2; Fast `1` on CH6,
+        which the driver used to refuse (F45); Edge with bursts of 2, 3 and 11 measured (3, 4
+        and 12 stamps read, F38) and 3 unmeasured; Complex with `-m` and no bursts (no stamps
+        expected and none read). Each returned the samples asked for; the six that were not
+        bursts also had the counter whole and the trigger at sample `pre`. An Edge capture
+        after the burst cases was correct, so no read left the stream out of step. (CLCapture
+        does not print the stamps' values; step 16 checked those over the raw protocol.)
+      - **Refused, 2 of 2, at once and before anything was sent:** Complex with `-b 3` (F44),
+        and channels `,` (F55), each as "Specified parameters are incorrect" (BadParams), where
+        they used to hang the read and to report a device fault.
+      - **One harness failure, not the driver's:** Edge with `-m` and no bursts returned its
+        samples and counter correctly, but its trigger sample was the second active sample,
+        and the harness's `trigger` check (F11's) requires the first. Step 16 found that an
+        Edge trigger sample is the first active sample or the one after; repeated 6 times
+        each, without and with `-m`, it was the one after in 1 and 4 captures. The check is
+        stricter than the firmware's loop can be.
+      - **The harness's check relaxed to match (Bob, 2026-12-19):** an Edge trigger's channel
+        must now go active at `pre` or at `pre - 1`; two or more samples early still fails as
+        F11. Blast stays exact, as its loop tests and then samples. Unit tests 44 (one changed
+        to pass the one-sample case, two added); the failing capture's CSV now passes `check`,
+        and the five cases of `driver_test_stamps.py` passed again on board 1.
+      - **Not exercised:** F43, F52 and F61, which need a read to fail, a port that is not a
+        board, or the port closing mid-read; each CLCapture run is a fresh driver, so F43's
+        Busy could not show there anyway.
+15. **A review of the uncommitted firmware, 2026-12-19,** by a separate agent given the diff
+    and not my conclusions. It found nothing serious, and no mechanism for step 10's hang in
+    the current code. That code already has step 12's fix; the firmware that hung did not.
+    Three findings:
+    - **A stale DMA completion flag (fixed):** a channel that completed while `StopCapture`
+      had interrupts off kept its flag, as no teardown cleared it. The next capture to claim
+      that channel would take its handler as soon as it enabled the interrupt. A blast would
+      then end at once, with zero samples, and leave its channel and state machine running
+      unowned; a ring capture would report fill as valid pre-trigger samples. Both teardowns
+      now clear both channels' flags (`INTR`).
+    - **A cancel crossing a timeout (documented, a rule for hosts):** a cancel byte that
+      arrives as a 0x41 capture times out, or just after it finishes, gets the capture's
+      binary reply rather than `CAPTURE_CANCELLED`. A host that cancels must accept either.
+      The harness's cancel case cannot meet this, as its captures can neither trigger nor
+      time out.
+    - **The LED (fixed):** after a normal 0x41 capture, the LED could stay off where the
+      blinking left it; it is turned on when the reply has been sent.
+    - Built; the unit tests (42) pass; on board 1 in the production build that passed step 11's
+      checks and step 12's soak of 20,000.
+16. **The test signal, stage 1, 2026-12-19** (Phase 0, step 3; Decision 4): the second Teensy
+    (serial 2130948, on a screw-terminal breakout) runs `tools/teensy_signal`, which drives 20
+    signal bits on its GPIO6 pins, so that each change of them is one store, and a trigger
+    output, under commands on its USB serial port; timed runs keep interrupts off. Wired in
+    stages; stage 1 is Teensy pins 19, 18, 14 and 15 to CH1-CH4, and GND (production build).
+    - **Levels:** each value 0-15 held on CH1-CH4 reads back exactly, with CH5-CH8 at 0 (16 of
+      16): no wire dead, swapped or shorted.
+    - **A binary counter is the wrong signal at speed:** its steps change several bits at once,
+      and skew between the wires shows as values between steps at 100 MS/s and above. A
+      Complex trigger, sampling at 400 MHz, even fired on such a glitch. The sketch has a Gray
+      counter for this (one bit per step); the binary counter stays for checking where several
+      bits must change together.
+    - **Ten captures, all passing,** a Gray counter on CH1-CH4 each time: Edge rising and
+      falling at 10, 50, 100 and 200 MS/s in 8-, 16- and 24-channel modes; blast rising at 400
+      and falling at 200 MS/s; Complex and Fast patterns of 2 to 4 bits at 10 and 100 MS/s.
+      In each: one bit changes per step; every edge's position against its step number lies on
+      a line of exactly the expected slope (40.0001 samples per 100 ns step at 400 MS/s, over
+      100,000 samples), within 2.1 samples (5.2 ns) at worst, which is the Teensy's own jitter:
+      so no sample was lost; the CRCs match; the other channels read 0.
+    - **Falling-edge captures** read their trigger channel correctly (I2's inverted pin,
+      inverted back), in Edge and blast modes: the first check of it with a real signal.
+    - **The trigger sample (I2, I10):** an Edge capture's trigger sample is the first sample
+      after the test that saw the edge, since its loop samples and then tests, an instruction
+      each. It is therefore the first active sample, or the one after, as the edge fell in the
+      cycle; both were seen. Blast tests in a one-instruction loop and then samples, so its
+      first sample is the first active one. Complex and Fast captures trigger a few samples
+      after the pattern first appears at 100 MS/s (their trigger path's delay, which the stock
+      driver offsets), and at it at 10 MS/s.
+    - **Skew,** all four bits toggled by one store every 101.67 ns, blast at 400 MS/s, 12,290
+      edges: CH2, CH3 and CH4 against CH1 at +0.05, -0.86 and +0.32 ns. The four channels lie
+      within about 1.2 ns, end to end (the Teensy's pins, the wires, the level shifters and the
+      RP2350's inputs).
+    - **Measured bursts,** Edge on CH1 rising, which the Gray counter raises every 4 steps: 3
+      and 11 bursts of 100 samples at 10 MS/s (CH1 period 40 µs), and 21 of 500 at 100 MS/s
+      (period 4 µs, so each burst outlasts CH1's high time and the next waits a period more).
+      All pass: the stamp count is loops + 2; successive burst ends are 16,000 ticks (40 µs at
+      400 MHz) apart, or 2 periods in the third case, within 2 ticks (5 ns), except the first
+      gap, up to 20 ticks long: one PIO instruction at that divider, since the first burst is
+      found by the edge loop and the later ones by the loop between bursts; each burst begins
+      with CH1 active and runs as Gray code. The stamps count the 400 MHz clock, as F40 says
+      the stock driver does not assume.
+    - **Scripts,** outside the repository (`%TEMP%\la-tools`): `stage1_test.py` (levels, a
+      binary counter), `stage1_modes.py` (the ten captures), `stage1_skew.py`,
+      `stage1_bursts.py`.
+    - **TRG is an output, not an external trigger input** (a mistake in the first wiring plan,
+      caught before any capture ran with the wire in place). The board's D1 has its anode on
+      GPIO0/GPIO1 and its cathode on the connector's TRG pin, which carries the Complex/Fast
+      trigger out, for a scope or another analyser. A Teensy output wired there and held low
+      would fight GPIO0 through the diode when a Complex or Fast capture raised it. So the sketch
+      keeps pin 2 an input (high impedance) except after its `ext` and `pulses` commands, and
+      pin 2 is now wired to TRG to watch the trigger output (for measuring its latency, later).
+      The external trigger input proper is GPIO1, on the chain headers' EXT pin (J3, J4), joined
+      to GPIO0 with no diode, so driving it needs a series resistor.
+    - **Stage 3, CH5-CH16** (Teensy pins 40, 41, 17, 16, 22, 23, 20, 21, 38, 39, 26, 27;
+      `stage3_test.py`):
+      - **Levels,** captured in 24-channel mode: each bit alone, each bit cleared alone, 0xAAAA,
+        0x5555, 0x0000 and 0xFFFF. The first run found CH5 and CH6 crossed (bit 4 read on CH6,
+        bit 5 on CH5, in all six affected values, and nothing else wrong); with the two wires
+        swapped, 36 of 36 read back exactly, with CH17-CH24 at 0.
+      - **Modes,** a Gray counter on 16 bits, 7 of 7: Edge rising and falling at 1, 100 and 200
+        MS/s in 16- and 24-channel modes; blast rising and falling at 400 MS/s in 16- and
+        24-channel modes (150,000 and 90,000 samples); Complex on 8 bits (CH5-CH12) at 50 MS/s;
+        Fast on 5 bits from CH12 at 100 MS/s, the case F45's driver check refused. In each,
+        one bit per change, every edge within 1.3 samples (3.3 ns) of its schedule at 400 MS/s
+        and within 8.8 ns at worst elsewhere, the slope exact (80.0000 samples per step at 400
+        MS/s), CH17-CH24 at 0, CRCs matching. (A first run asked for 101,000 samples in
+        24-channel mode, beyond its 98,304, and was rightly refused with `CAPTURE_ERROR`.)
+      - **Skew,** all 16 toggled by one store, 12,290 edges: every channel within 0.83 ns of the
+        others (CH2 +0.14 to CH7 -0.69 ns against CH1).
+    - **Stage 4, CH17-CH24** (`stage4_test.py`). Each analyser pin, and each Teensy terminal,
+      takes one wire only, so CH21-CH24 could not be jumpered to CH1-CH4 as first planned. GPIO6
+      has no more pins on the Teensy's edges, so the sketch drives signal bits 20-23 on Teensy
+      pins 10-13 (GPIO7), with a second store straight after GPIO6's: they change a cycle or two
+      later. CH17-CH20 are Teensy pins 1, 0, 24, 25; CH21-CH24 pins 10, 11, 12, 13.
+      - **Levels:** each of the 24 bits alone, each cleared alone, 0xAAAAAA, 0x555555, 0 and
+        0xFFFFFF: 52 of 52 read back exactly. Every wire is right.
+      - **Modes,** a Gray counter in 24-channel mode, 4 of 4: Edge rising at 10 MS/s, falling at
+        100 MS/s; blast at 400 MS/s; Complex on all 16 pattern bits at 20 MS/s. Each exact in
+        slope, edges within 1.2 samples (3.1 ns) at 400 MS/s. (Gray bits above about 12 change
+        too rarely to trigger on within a run, which two first attempts found by timing out,
+        and cancelling cleanly.)
+      - **Skew,** all 24 toggled: CH21-CH24 within 0.74 ns of each other and 1.35 ns after the
+        rest on average, the Teensy's second store; CH1-CH20 within 2.30 ns, where stage 3 had
+        CH1-CH16 within 0.83 ns. Rerun in 16-channel mode, CH1-CH16 now spread 2.20 ns too, so
+        the change is on the signal side, not in the capture: the only difference is eight more
+        Teensy outputs and wires switching together, with all their current returning through
+        one GND wire. Ground bounce in the test setup is the likely cause; a second GND wire is
+        the test of it. Either way every channel lies within one sample at 400 MS/s.
+      - **With a second GND wire** (to the analyser's other GND pin): CH1-CH14 within about 1.1
+        ns (CH5-CH8 fell from about +1.1 to +0.1-0.7 ns, so ground bounce was part of it), but
+        CH15-CH20 stayed 1.7-2.1 ns late, in both 24- and 16-channel modes. They are driven
+        from Teensy pins 26, 27, 1, 0, 24, 25, all on one side of the Teensy, whereas CH13 and
+        CH14, in the same column of the analyser's connector, come from pins 38 and 39 on the
+        other side and are on time. CH21-CH24 (pins 10-13, the same side, and the second store)
+        are 1.7-2.4 ns late. So the remaining spread follows the Teensy's pins, not the
+        analyser's channels; wire length cannot explain 1.8 ns (about 36 cm). The analyser's
+        own channel-to-channel skew is at most about 1 ns across both columns, as far as this
+        source can show.
+
+**Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
+repository must not build with files from the Breadbox repository. Today it does, in three
+places:
+- `tools/teensy_signal` (the Teensy test signal) uses Breadbox's TeensyDuino snapshot, its Arm
+  toolchain and its `tools/Upload-Teensy.ps1`;
+- the firmware build (Phase 0, step 1) uses the Arm GNU Toolchain in Breadbox's `toolcache`;
+- the scratch build script in `%TEMP%\la-tools`, outside the repository, does the same.
 
 ### Phase 2: automation (I9-I13)
 
@@ -833,6 +1266,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Trigger timing makes the total samples pushed a multiple of N: one element before
   captureBuffer is rewritten and total × size bytes of unrelated RAM are sent.
 
+  *Fixed 2026-12-19, and tested off the board and on board 1* (Phase 1, "Progress", step 11):
+  two captures ended on the lap boundary and returned their samples. The old code was not run
+  there, being unsafe to try.
+
 - **F3** (bug; security; cross-checked)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:629`
 
@@ -918,6 +1355,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A rising-edge blast is missing its trigger sample and ends with the memset value
   XOR blastMask; a full-buffer blast comes back rotated.
 
+  *Reproduced on board 1 and fixed, 2026-12-19* (Phase 1, "Progress", step 11).
+
 - **F9** (bug; cross-checked; also first review #12)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:715`
 
@@ -928,6 +1367,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* CLCapture TriggerType:Fast,Channel:1,Value:00 with the pins at 11: the capture
   triggers on the first cycle.
+
+  *Reproduced on board 1 and fixed, 2026-12-19* (Phase 1, "Progress", step 11), with the inputs
+  inverted in a scratch build to read 1.
 
 - **F10** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.pio:178`
@@ -950,6 +1392,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A rising-edge capture with the line already high triggers immediately; in burst
   mode every burst fires back to back.
 
+  *Reproduced on board 1 and fixed, 2026-12-19* (Phase 1, "Progress", step 7), using the
+  board's own trigger output as the signal.
+
 - **F12** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:709`
 
@@ -971,6 +1416,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   divider can't represent.
 
   *Failure:* A crafted 1 kHz request samples at about 2.9 kHz, without error.
+
+  *Fixed 2026-12-19* (Phase 1, "Progress", step 11); `fuzz` checks the refusals and the least
+  accepted rates on board 1.
 
 - **F14** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:536`
@@ -1042,6 +1490,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: on a Pico 2, a tri-stated channel that was driven high
   reads high.
+
+  *Checked 2026-12-19, no change proposed* (Phase 1, "Progress", step 13): on the V6.0 board
+  the channels float only with VREF on external and nothing connected, and turning off the
+  pull-downs would not help there.
 
 - **F20** (nit)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:262`
@@ -1239,6 +1691,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: long bulk transfers occasionally corrupt data or stall.
 
+  *Fixed 2026-12-19, not yet run on the board* (Phase 1, "Progress", step 12). A USB hang in a
+  long soak (step 10) may have been this.
+
 - **F35** (nit)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:586`
 
@@ -1297,6 +1752,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* CLCapture Complex trigger with -b 3 -m: the device sends 0 stamps and the host
   waits forever for LoopCount+2 of them.
+
+  *Fixed 2026-12-19, not yet run against a board* (Phase 1, "Progress", step 14). *Run through
+  CLCapture on board 1:* bursts of 2, 3 and 11 measured read the 3, 4 and 12 stamps sent, and
+  `-m` without bursts none.
 
 - **F39** (bug; also first review #8)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:552`
@@ -1359,6 +1818,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* WiFi drops mid-transfer: the GUI says try again, but every Capture or Repeat
   reports 'Device is busy' until the device is reopened.
 
+  *Fixed 2026-12-19, not yet run against a board* (Phase 1, "Progress", step 14).
+
 - **F44** (bug; also first review #1)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:283`
 
@@ -1371,6 +1832,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* CLCapture TriggerType:Complex,Channel:1,Value:1 -b 3: over USB the read waits
   forever; over WiFi WriteCSV (Program.cs:309, 315) throws IndexOutOfRange.
 
+  *Fixed 2026-12-19, not yet run against a board* (Phase 1, "Progress", step 14): LoopCount is
+  refused; MeasureBursts without bursts is still accepted, as it expects no stamps. *Run
+  through CLCapture on board 1:* Complex with -b 3 is refused at once as BadParams.
+
 - **F45** (bug; also first review #10)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:613`
 
@@ -1382,6 +1847,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* GUI fast pattern '1' on first channel 6: 'Specified parameters are incorrect'.
   TerminalCapture then waits forever.
+
+  *Fixed in the drivers 2026-12-19, not yet run against a board* (Phase 1, "Progress", step
+  14); TerminalCapture's wait is not addressed. *Run through CLCapture on board 1:* Fast '1'
+  on channel 6 is accepted and triggers correctly (the multi-device driver is not run).
 
 - **F46** (bug; cross-checked)
   `Software/LogicAnalyzer/SharedDriver/MultiAnalyzerDriver.cs:183`
@@ -1452,6 +1921,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Wrong COM port: retrying gives 'Access denied' until GC; over WiFi the leaked
   socket holds the device's only client slot.
 
+  *First part fixed 2026-12-19, not yet run* (Phase 1, "Progress", step 14); the ':' test for
+  a network address is unchanged.
+
 - **F53** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:75`
 
@@ -1481,6 +1953,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* CLCapture with channels ',': 'Device reported error… Restart the device', although
   nothing was sent.
+
+  *Fixed in the drivers 2026-12-19, not yet run* (Phase 1, "Progress", step 14). *Run through
+  CLCapture on board 1:* channels ',' give "Specified parameters are incorrect" (BadParams)
+  (the multi-device driver is not run).
 
 - **F56** (bug)
   `Software/LogicAnalyzer/SharedDriver/MultiAnalyzerDriver.cs:265`
@@ -1535,6 +2011,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: Dispose during a transfer longer than 2 s reports
   success with zeroed samples.
+
+  *Fixed 2026-12-19, not yet run* (Phase 1, "Progress", step 14).
 
 - **F62** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:537`

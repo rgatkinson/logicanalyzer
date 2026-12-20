@@ -72,10 +72,21 @@ namespace SharedDriver
             if (ConnectionString == null)
                 throw new ArgumentNullException(ConnectionString);
 
-            if (ConnectionString.IndexOf(":") != -1)
-                InitNetwork(ConnectionString);
-            else
-                InitSerialPort(ConnectionString, 115200);
+            // Any failure, a handshake timeout or an IO error as well as a bad reply, closes what was opened: otherwise the
+            // port stays open until the GC runs, and a retry is refused access, or the socket holds the device's only
+            // client slot (F52)
+            try
+            {
+                if (ConnectionString.IndexOf(":") != -1)
+                    InitNetwork(ConnectionString);
+                else
+                    InitSerialPort(ConnectionString, 115200);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         #region Initialization code
@@ -277,7 +288,8 @@ namespace SharedDriver
                 if (capturing || baseStream == null || readResponse == null)
                     return CaptureError.Busy;
 
-                if (Session.CaptureChannels == null || Session.CaptureChannels.Length < 0)
+                // An empty list is bad parameters, not a device fault: ValidateSettings' Min() would throw on it (F55)
+                if (Session.CaptureChannels == null || Session.CaptureChannels.Length == 0)
                     return CaptureError.BadParams;
 
                 int requestedSamples = Session.PreTriggerSamples + (Session.PostTriggerSamples * ((byte)Session.LoopCount + 1));
@@ -320,7 +332,14 @@ namespace SharedDriver
 
                 uint length = readData.ReadUInt32();
                 UInt32[] samples = new UInt32[length];
-                UInt64[] timestamps = new UInt64[Session.LoopCount == 0 || !Session.MeasureBursts ? 0 : Session.LoopCount + 2];
+                int expectedStamps = Session.LoopCount == 0 || !Session.MeasureBursts ? 0 : Session.LoopCount + 2;
+
+                // The device says how many samples and stamps it sends; read exactly those, so that a reply that differs
+                // from the request fails the capture instead of leaving the read waiting for bytes that never come (F38)
+                if (length != Samples)
+                    throw new InvalidDataException($"The device sent {length} samples; {Samples} were requested");
+
+                int bytesPerSample = Mode == CaptureMode.Channels_8 ? 1 : (Mode == CaptureMode.Channels_16 ? 2 : 4);
 
                 BinaryReader rdData;
 
@@ -328,24 +347,8 @@ namespace SharedDriver
                     rdData = readData;
                 else
                 {
-                    int bufLen = Samples * (Mode == CaptureMode.Channels_8 ? 1 : (Mode == CaptureMode.Channels_16 ? 2 : 4));
-
-                    if (Session.LoopCount == 0 || !Session.MeasureBursts)
-                        bufLen += 1;
-                    else
-                        bufLen += 1 + (Session.LoopCount + 2) * 4;
-
-                    byte[] readBuffer = new byte[bufLen];
-                    int left = readBuffer.Length;
-                    int pos = 0;
-
-                    while (left > 0 && sp.IsOpen)
-                    {
-                        pos += sp.Read(readBuffer, pos, left);
-                        left = readBuffer.Length - pos;
-                    }
-
-                    MemoryStream ms = new MemoryStream(readBuffer);
+                    // The samples and the stamp count byte that follows them
+                    MemoryStream ms = new MemoryStream(ReadSerialExactly((int)length * bytesPerSample + 1));
                     rdData = new BinaryReader(ms);
                 }
 
@@ -367,11 +370,18 @@ namespace SharedDriver
 
                 byte stampLength = rdData.ReadByte();
 
-                if (stampLength > 0)
-                {
-                    for (int buc = 0; buc < Session.LoopCount + 2; buc++)
-                        timestamps[buc] = rdData.ReadUInt32();
-                }
+                // The stamps themselves follow only if there are any: over USB the firmware sends them only when there are
+                // more than one, over the network when there are more than none (F35)
+                int stampsSent = isNetwork ? stampLength : (stampLength > 1 ? stampLength : 0);
+
+                BinaryReader rdStamps = isNetwork ? rdData : new BinaryReader(new MemoryStream(ReadSerialExactly(stampsSent * 4)));
+                UInt64[] timestamps = new UInt64[stampsSent];
+
+                for (int buc = 0; buc < stampsSent; buc++)
+                    timestamps[buc] = rdStamps.ReadUInt32();
+
+                if (stampsSent != expectedStamps)
+                    throw new InvalidDataException($"The device sent {stampsSent} burst stamps; {expectedStamps} were expected");
 
                 List<BurstInfo> bursts = new List<BurstInfo>();
 
@@ -491,11 +501,35 @@ namespace SharedDriver
                 if (!capturing)
                     return;
 
+                // Cleared before reporting, or every later capture on this driver would return Busy (F43)
+                capturing = false;
+
                 if (CaptureCompletedHandler != null)
                     CaptureCompletedHandler(new CaptureEventArgs { Success = false, Session = Session });
                 else if (CaptureCompleted != null)
                     CaptureCompleted(this, new CaptureEventArgs { Success = false, Session = Session });
             }
+        }
+
+        // Reads exactly Count bytes from the serial port. A port closed before they have all come is a failure: the bytes
+        // missing would otherwise be taken as zero samples, and the capture reported as a success (F61)
+        private byte[] ReadSerialExactly(int Count)
+        {
+            if (sp == null)
+                throw new IOException("The serial port is closed");
+
+            byte[] buffer = new byte[Count];
+            int pos = 0;
+
+            while (pos < Count)
+            {
+                if (!sp.IsOpen)
+                    throw new IOException($"The serial port closed after {pos} of {Count} bytes");
+
+                pos += sp.Read(buffer, pos, Count - pos);
+            }
+
+            return buffer;
         }
 
         private void ExtractSamples(AnalyzerChannel channel, int ChannelIndex, UInt32[]? samples)
@@ -606,11 +640,17 @@ namespace SharedDriver
                 if (
                     numChan.Min() < 0 ||
                     numChan.Max() > ChannelCount - 1 ||
+                    // As the firmware checks: a Fast pattern has at most 5 bits, at any base, and every pattern ends by
+                    // channel 16 (F45)
                     session.TriggerBitCount < 1 ||
                     session.TriggerBitCount > (session.TriggerType == TriggerType.Complex ? 16 : 5) ||
                     session.TriggerChannel < 0 ||
                     session.TriggerChannel > 15 ||
-                    session.TriggerChannel + session.TriggerBitCount > (session.TriggerType == TriggerType.Complex ? 16 : 5) ||
+                    session.TriggerChannel + session.TriggerBitCount > 16 ||
+                    // The firmware takes no bursts for pattern triggers, and would send pre + post samples where the
+                    // read expects pre + post x (LoopCount + 1), so the read would wait forever (F44). MeasureBursts
+                    // without bursts expects no stamps, and works
+                    session.LoopCount != 0 ||
                     session.PreTriggerSamples < captureLimits.MinPreSamples ||
                     session.PostTriggerSamples < captureLimits.MinPostSamples ||
                     session.PreTriggerSamples > captureLimits.MaxPreSamples ||

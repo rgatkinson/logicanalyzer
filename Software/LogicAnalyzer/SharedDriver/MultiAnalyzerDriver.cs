@@ -145,7 +145,8 @@ namespace SharedDriver
                 if (capturing)
                     return CaptureError.Busy;
 
-                if (Session.CaptureChannels == null || Session.CaptureChannels.Length < 0)
+                // An empty list is bad parameters, not a device fault: Min() below would throw on it (F55)
+                if (Session.CaptureChannels == null || Session.CaptureChannels.Length == 0)
                     return CaptureError.BadParams;
 
                 var numChan = Session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
@@ -156,11 +157,12 @@ namespace SharedDriver
                 if (
                 numChan.Min() < 0 ||
                 numChan.Max() > ChannelCount - 1 ||
+                // As the firmware checks: a Fast pattern has at most 5 bits, at any base, and every pattern ends by channel 16 (F45)
                 Session.TriggerBitCount < 1 ||
-                Session.TriggerBitCount > 16 ||
+                Session.TriggerBitCount > (Session.TriggerType == TriggerType.Complex ? 16 : 5) ||
                 Session.TriggerChannel < 0 ||
                 Session.TriggerChannel > 15 ||
-                Session.TriggerChannel + Session.TriggerBitCount > (Session.TriggerType == TriggerType.Complex ? 16 : 5) ||
+                Session.TriggerChannel + Session.TriggerBitCount > 16 ||
                 Session.PreTriggerSamples < captureLimits.MinPreSamples ||
                 Session.PostTriggerSamples < captureLimits.MinPostSamples ||
                 Session.PreTriggerSamples > captureLimits.MaxPreSamples ||

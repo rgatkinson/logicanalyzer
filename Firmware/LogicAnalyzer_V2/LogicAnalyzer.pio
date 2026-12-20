@@ -1,6 +1,14 @@
 ;--------------------------------------------------------------------------------------------
 .program BLAST_CAPTURE
 
+;Triggers on a falling edge of the jmp pin; a rising-edge capture inverts the pin (INOVER). The line
+;must first be seen inactive (high), so that one already low does not trigger at once (I2, F11)
+
+WAIT_INACTIVE:
+
+    jmp pin LOOP                ;wait for the line to be inactive
+    jmp WAIT_INACTIVE
+
 LOOP:
 
     jmp pin LOOP                ;wait for trigger
@@ -14,10 +22,19 @@ LOOP:
 ;--------------------------------------------------------------------------------------------
 .program POSITIVE_CAPTURE
 
+;Triggers on a rising edge of the jmp pin; a falling-edge capture inverts the pin (INOVER). Before the
+;first burst and before each later one, the line must first be seen inactive (low), so that one
+;already high does not trigger at once, and a burst needs an edge of its own (I2, F11)
+
     pull
     out y 32    		        ;read loop count
     pull
     mov x, osr                  ;read capture length (use MOV instead of PULL so we can MOV it again on each loop)
+
+WAIT_INACTIVE:
+
+    in pins 32			        ;read sample
+    jmp pin WAIT_INACTIVE		;loop while the line is active, then fall into the trigger wait
 
 .wrap_target
 
@@ -43,56 +60,30 @@ LOOP:
 
     mov x, osr                  ;reload capture length
 
+INNER_INACTIVE:
+
+    jmp pin INNER_INACTIVE      ;wait for the line to be inactive
+
 INNER_LOOP:
 
     jmp pin POST_CAPTURE        ;wait for trigger
     jmp INNER_LOOP
 
 ;--------------------------------------------------------------------------------------------
-.program NEGATIVE_CAPTURE
-
-    pull
-    out y 32    		        ;read loop count
-    pull
-    mov x, osr                  ;read capture length (use MOV instead of PULL so we can MOV it again on each loop)
-
-PRE_CAPTURE:
-
-    in pins 32			        ;read sample
-    jmp pin PRE_CAPTURE		    ;loop if pin is set
-
-POST_CAPTURE:
-
-.wrap_target
-
-    in pins 32			        ;read sample
-    jmp x-- POST_CAPTURE		;loop if more samples needed
-
-    jmp y-- LOOP                ;jump to loop control
-
-    irq 0                       ;notify to the main program that we have finished capturing
-
-LOCK:
-
-    jmp LOCK                    ;block the program
-
-LOOP:
-
-    mov x, osr                  ;reload capture length
-
-INNER_LOOP:
-    jmp pin INNER_LOOP          ;wait for trigger
-
-.wrap
-
-;--------------------------------------------------------------------------------------------
 .program POSITIVE_CAPTURE_MEASUREBURSTS
+
+;Triggers on rising edges like POSITIVE_CAPTURE (I2, F11)
 
     pull
     out y 32    		        ;read loop count
     pull
     mov x, osr                  ;read capture length (use MOV instead of PULL so we can MOV it again on each loop)
     irq wait 1                       ;trigger NMI to sync first timestamp
+
+WAIT_INACTIVE:
+
+    in pins 32			        ;read sample
+    jmp pin WAIT_INACTIVE		;loop while the line is active, then fall into the trigger wait
 
 .wrap_target
 
@@ -120,50 +111,14 @@ LOOP:
     irq wait 1                  ;trigger NMI on the CPU to capture burst timestamp, and wait until it has taken it (F6)
     mov x, osr                  ;reload capture length
 
+INNER_INACTIVE:
+
+    jmp pin INNER_INACTIVE      ;wait for the line to be inactive
+
 INNER_LOOP:
 
     jmp pin POST_CAPTURE        ;wait for trigger
     jmp INNER_LOOP
-
-;--------------------------------------------------------------------------------------------
-.program NEGATIVE_CAPTURE_MEASUREBURSTS
-
-    pull
-    out y 32    		        ;read loop count
-    pull
-    mov x, osr                  ;read capture length (use MOV instead of PULL so we can MOV it again on each loop)
-    irq wait 1                  ;trigger NMI to sync first timestamp
-
-PRE_CAPTURE:
-
-    in pins 32			        ;read sample
-    jmp pin PRE_CAPTURE		    ;loop if pin is set
-
-POST_CAPTURE:
-
-.wrap_target
-
-    in pins 32			        ;read sample
-    jmp x-- POST_CAPTURE		;loop if more samples needed
-
-    jmp y-- LOOP                ;jump to loop control
-
-    irq wait 1                  ;trigger NMI on the CPU to capture burst timestamp, and wait until it has taken it (F6)
-    irq 0                       ;notify to the main program that we have finished capturing
-
-LOCK:
-
-    jmp LOCK                    ;block the program
-
-LOOP:
-
-    irq wait 1                  ;trigger NMI on the CPU to capture burst timestamp, and wait until it has taken it (F6)
-    mov x, osr                  ;reload capture length
-
-INNER_LOOP:
-    jmp pin INNER_LOOP          ;wait for trigger
-
-.wrap
 
 ;--------------------------------------------------------------------------------------------
 .program COMPLEX_CAPTURE

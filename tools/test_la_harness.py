@@ -124,9 +124,21 @@ class TriggerTests(unittest.TestCase):
         self.assertFalse(r.passed)
         self.assertIn("F11", r.detail)
 
-    def test_edge_one_sample_late_fails(self):
+    def test_edge_one_sample_late_passes(self):
+        # The edge fell between the wait loop's test and its next sample (plan, step 16).
         s = [0] * 99 + [1] * 101
-        self.assertFalse(h.check_trigger(capture({1: s}), h.Trigger("Edge", 1, "1"), 100).passed)
+        r = h.check_trigger(capture({1: s}), h.Trigger("Edge", 1, "1"), 100)
+        self.assertTrue(r.passed, r.detail)
+
+    def test_edge_two_samples_late_fails(self):
+        s = [0] * 98 + [1] * 102
+        r = h.check_trigger(capture({1: s}), h.Trigger("Edge", 1, "1"), 100)
+        self.assertFalse(r.passed)
+        self.assertIn("F11", r.detail)
+
+    def test_blast_one_sample_late_fails(self):
+        s = [1] * 99 + [0] * 101
+        self.assertFalse(h.check_trigger(capture({1: s}), h.Trigger("Blast", 1, "0"), 100).passed)
 
     def test_pattern(self):
         cap = capture({3: [1] * 10, 4: [0] * 10, 5: [1] * 10})
@@ -193,6 +205,76 @@ class OtherTests(unittest.TestCase):
             h.parse_channels("1,1")
         self.assertEqual(h.parse_expect("counter:9:8:1us"), ("counter", 9, 8, 1e-6))
         self.assertEqual(h.Trigger.parse("edge:2:0").clcapture_arg(), "TriggerType:Edge,Channel:2,Value:0")
+
+
+class BreadboxExtensionTests(unittest.TestCase):
+    """I10's host side: the STATUS_BLOCK layout of Firmware/LogicAnalyzer_V2/LogicAnalyzer_Structs.h."""
+
+    def block(self, **changes):
+        import struct
+        fields = dict(length=36, version=1, overrun=0, system_clock_hz=400_000_000, sample_period_256=10240,
+                      sample_count=1536, trigger_index=512, valid_pre_samples=7, armed_micros=123456,
+                      temperature_centi_c=3125, stamp_count=0, crc32=0xDEADBEEF)
+        fields.update(changes)
+        return struct.pack(h.STATUS_BLOCK_FORMAT, *(fields[f] for f in h.STATUS_BLOCK_FIELDS))
+
+    def test_layout_is_36_bytes(self):
+        self.assertEqual(len(self.block()), 36)
+
+    def test_fields_and_rate(self):
+        s = h.parse_status_block(self.block())
+        self.assertEqual((s["sample_count"], s["trigger_index"], s["valid_pre_samples"]), (1536, 512, 7))
+        self.assertEqual(s["overrun"], "none")
+        self.assertEqual(s["crc32"], 0xDEADBEEF)
+        self.assertEqual(s["sample_rate_hz"], 10_000_000)
+        self.assertEqual(s["temperature_c"], 31.25)
+
+    def test_overrun_states_and_missing_temperature(self):
+        self.assertEqual(h.parse_status_block(self.block(overrun=2))["overrun"], "unknown")
+        self.assertIsNone(h.parse_status_block(self.block(temperature_centi_c=h.TEMPERATURE_NOT_READ))["temperature_c"])
+
+    def test_version_2_flags(self):
+        import struct
+        s = h.parse_status_block(self.block(length=40, version=2) + struct.pack("<I", h.STATUS_FLAG_TIMEOUT))
+        self.assertTrue(s["timed_out"])
+        self.assertFalse(s["tail_unknown"])
+        s = h.parse_status_block(self.block(length=40, version=2) + struct.pack("<I", h.STATUS_FLAG_TAIL_UNKNOWN))
+        self.assertEqual((s["timed_out"], s["tail_unknown"]), (False, True))
+        self.assertFalse(h.parse_status_block(self.block(length=40, version=2) + bytes(4))["timed_out"])
+        self.assertFalse(h.parse_status_block(self.block())["timed_out"])  # version 1 has no flags
+        with self.assertRaises(h.HarnessError):
+            h.parse_status_block(self.block(version=2))  # version 2 without its flags
+
+    def test_later_version_with_more_fields(self):
+        s = h.parse_status_block(self.block(length=44, version=3) + bytes(4) + b"\x01\x02\x03\x04")
+        self.assertEqual((s["version"], s["sample_count"], s["flags"]), (3, 1536, 0))
+
+    def test_capture_options(self):
+        self.assertEqual(h.capture_options(1000), bytes([8, 0, 0, 0, 0xE8, 0x03, 0, 0]))
+
+    def test_length_mismatch_and_short_block_fail(self):
+        with self.assertRaises(h.HarnessError):
+            h.parse_status_block(self.block(length=40))
+        with self.assertRaises(h.HarnessError):
+            h.parse_status_block(self.block()[:30])
+
+    def test_info(self):
+        self.assertEqual(h.parse_info(["PROTOCOL:1", "SYSCLK:400000000", "SERIAL:A3", "TEMP:31.25", "END"]),
+                         {"PROTOCOL": "1", "SYSCLK": "400000000", "SERIAL": "A3", "TEMP": "31.25"})
+        self.assertIsNone(h.parse_info(["ERR_UNKNOWN_MSG"]))
+        with self.assertRaises(h.HarnessError):
+            h.parse_info(["PROTOCOL:1"])
+
+    def test_expected_sample_period(self):
+        self.assertEqual(h.expected_sample_period_256(400_000_000, 10_000_000, False), 20 * 256 * 2)
+        self.assertEqual(h.expected_sample_period_256(400_000_000, 400_000_000, True), 256)
+        # 400 / (2 x 3) = 66.67: the SDK keeps 66 and 170/256
+        self.assertEqual(h.expected_sample_period_256(400_000_000, 3_000_000, False), (66 * 256 + 170) * 2)
+
+    def test_capture_mode_byte(self):
+        # direct_capture reads the channel mode from the request's last field
+        self.assertEqual(h.capture_payload(channels=tuple(range(24)))[47], 2)
+        self.assertEqual(h.capture_payload(channels=tuple(range(9)))[47], 1)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,8 @@
 #include "tusb.h"
 #include "pico/unique_id.h"
 #include "pico/bootrom.h"
+#include "hardware/adc.h"
+#include "hardware/sync.h"
 
 #ifdef WS2812_LED
     #include "LogicAnalyzer_W2812.h"
@@ -95,6 +97,18 @@ bool captureFromUSB = false;
 //as a host does when it closes the port or dies (see tud_cdc_line_state_cb)
 volatile bool usbDtr = false;
 volatile bool usbHostLeft = false;
+
+//True if the capture running was started with CMD_BREADBOX_CAPTURE, so a STATUS_BLOCK follows its data (I10)
+bool captureWithStatus = false;
+
+//The timeout of the capture running (0: none), and when it expires (I12)
+uint32_t captureTimeoutMs = 0;
+absolute_time_t captureDeadline;
+
+//When the capture running was started, and the LED's state while it is armed, for the blinking of
+//CMD_BREADBOX_CAPTURE captures (see setArmedLed); -1 until it is first set
+absolute_time_t armStart;
+int armedLedState = -1;
 
 bool blink = false;
 uint32_t blinkCount = 0;
@@ -185,6 +199,13 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
 }
 
 /// @brief Transfer a buffer of data through USB using the TinyUSB CDC functions
+/// @details The SDK's stdio_usb also runs tud_task, from a low-priority interrupt that the USB
+/// interrupt (or else a 1 ms timer) sets pending, and TinyUSB is not reentrant. The SDK's own
+/// writes hold a mutex that keeps that task out, but the mutex is private to stdio_usb.c. So each
+/// pass's calls into TinyUSB run with interrupts off, which keeps the task out the same way, since
+/// it runs on this core (F34, I7). Interrupts are on again between passes, so the USB interrupt and
+/// the task still run while a long transfer waits for the host. No capture is running when this is
+/// called, so no capture interrupt is held up.
 /// @param data Buffer of data to transfer
 /// @param len Length of the buffer
 void cdc_transfer(unsigned char* data, int len)
@@ -195,6 +216,9 @@ void cdc_transfer(unsigned char* data, int len)
 
     while(left > 0)
     {
+        bool connected = true;
+        uint32_t interrupts = save_and_disable_interrupts();
+
         int avail = (int) tud_cdc_write_available();
 
         if(avail > left)
@@ -205,7 +229,7 @@ void cdc_transfer(unsigned char* data, int len)
             int transferred = (int) tud_cdc_write(data + pos, avail);
             tud_task();
             tud_cdc_write_flush();
-            
+
             pos += transferred;
             left -= transferred;
         }
@@ -213,10 +237,165 @@ void cdc_transfer(unsigned char* data, int len)
         {
             tud_task();
             tud_cdc_write_flush();
-            if (!tud_cdc_connected())
-                break;
+            connected = tud_cdc_connected();
         }
+
+        restore_interrupts(interrupts);
+
+        if (!connected)
+            break;
     }
+}
+
+/// @brief Continues a CRC-32 (IEEE 802.3, reflected, as zlib's crc32) over more data
+/// @param crc The CRC so far: 0 to start
+/// @param data Data to add
+/// @param len Its length
+/// @return The CRC including the data
+static uint32_t crc32Update(uint32_t crc, const uint8_t* data, uint32_t len)
+{
+    static uint32_t table[256];
+    static bool tableReady = false;
+
+    if(!tableReady)
+    {
+        for(uint32_t i = 0; i < 256; i++)
+        {
+            uint32_t c = i;
+
+            for(int bit = 0; bit < 8; bit++)
+                c = (c & 1) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+
+            table[i] = c;
+        }
+
+        tableReady = true;
+    }
+
+    crc = ~crc;
+
+    for(uint32_t i = 0; i < len; i++)
+        crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+
+    return ~crc;
+}
+
+/// @brief Reads the die temperature (I19)
+/// @return The temperature in 0.01 C, or INT16_MIN on builds where core 1 uses the ADC
+static int16_t readTemperatureCentiC()
+{
+    #ifdef USE_CYGW_WIFI
+
+        //The WiFi core reads VSYS with the ADC (LogicAnalyzer_WiFi.c), and the two would clash
+        return INT16_MIN;
+
+    #else
+
+        static bool adcReady = false;
+
+        if(!adcReady)
+        {
+            adc_init();
+            adc_set_temp_sensor_enabled(true);
+            adcReady = true;
+        }
+
+        adc_select_input(ADC_TEMPERATURE_CHANNEL_NUM);
+
+        uint32_t sum = 0;
+
+        for(int i = 0; i < 16; i++)
+            sum += adc_read();
+
+        //The SDK's approximation (hardware/adc.h): T = 27 - (V - 0.706) / 0.001721, with V from the
+        //12-bit reading, assuming a 3.3 V ADC reference (not measured on the board)
+        float volts = (sum / 16.0f) * 3.3f / 4096.0f;
+        float celsius = 27.0f - (volts - 0.706f) / 0.001721f;
+
+        return (int16_t)(celsius * 100.0f);
+
+    #endif
+}
+
+/// @brief Sends the STATUS_BLOCK that ends a CMD_BREADBOX_CAPTURE capture's data (I10), over USB
+/// @param buffer The capture buffer GetBuffer returned
+/// @param first Byte index of the first sample sent
+/// @param length Bytes of samples sent, from first, wrapping at the end of the buffer
+/// @param sampleCount Samples sent
+/// @param stampCount Timestamps sent
+/// @param flags STATUS_FLAG_ bits
+static void sendStatusBlock(uint8_t* buffer, uint32_t first, uint32_t length, uint32_t sampleCount, uint8_t stampCount, uint32_t flags)
+{
+    CAPTURE_STATUS capture;
+    GetCaptureStatus(&capture);
+
+    STATUS_BLOCK block;
+    memset(&block, 0, sizeof(block));
+
+    block.length = sizeof(block);
+    block.version = BREADBOX_PROTOCOL_VERSION;
+    block.overrun = (uint8_t)capture.overrun;
+    block.systemClockHz = clock_get_hz(clk_sys);
+    block.samplePeriod256 = capture.samplePeriod256;
+    block.sampleCount = sampleCount;
+    block.armedMicros = capture.armedMicros;
+    block.temperatureCentiC = readTemperatureCentiC();
+    block.stampCount = stampCount;
+    block.flags = flags | (capture.tailUnknown ? STATUS_FLAG_TAIL_UNKNOWN : 0);
+
+    //Without samples there is no trigger sample, nor pre-trigger ones
+    if(sampleCount)
+    {
+        block.triggerIndex = capture.triggerIndex;
+        block.validPreSamples = capture.validPreSamples;
+    }
+
+    //Over the same bytes, in the same order, as the samples were sent
+    if(length == 0)
+        block.crc32 = crc32Update(0, NULL, 0);
+    else if(first + length > CAPTURE_BUFFER_SIZE)
+    {
+        block.crc32 = crc32Update(0, buffer + first, CAPTURE_BUFFER_SIZE - first);
+        block.crc32 = crc32Update(block.crc32, buffer, (first + length) - CAPTURE_BUFFER_SIZE);
+    }
+    else
+        block.crc32 = crc32Update(0, buffer + first, length);
+
+    cdc_transfer((unsigned char*)&block, sizeof(block));
+}
+
+/// @brief Blinks the LED while a CMD_BREADBOX_CAPTURE capture is armed, as upstream's loop does with
+/// its sleeps: off for a second, then on for a second (I9). The LED is set only when that changes:
+/// on Pico W builds each setting is a call to the WiFi chip
+static void setArmedLed()
+{
+    int on = (int)((absolute_time_diff_us(armStart, get_absolute_time()) / 1000000) & 1);
+
+    if(on == armedLedState)
+        return;
+
+    if(on)
+    {
+        LED_ON();
+    }
+    else
+    {
+        LED_OFF();
+    }
+
+    armedLedState = on;
+}
+
+/// @brief Ends a CMD_BREADBOX_CAPTURE capture whose timeout expired (I12): the reply has the usual
+/// shape, with no samples and no stamps, and its status block says why
+static void sendTimedOutCapture()
+{
+    uint32_t noSamples = 0;
+    uint8_t noStamps = 0;
+
+    cdc_transfer((unsigned char*)&noSamples, 4);
+    cdc_transfer(&noStamps, 1);
+    sendStatusBlock(NULL, 0, 0, 0, 0, STATUS_FLAG_TIMEOUT);
 }
 
 /// @brief Processes data received from the host application
@@ -312,13 +491,71 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                         }
                         break;
 
+                    case CMD_BREADBOX_INFO: //Breadbox extension: what the stock ID reply does not say (I10)
+
+                        if(frameLength != 5) //Malformed message?
+                            sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
+                        else
+                        {
+                            char msg[64];
+                            char serial[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];
+                            pico_get_unique_board_id_string(serial, sizeof(serial));
+
+                            sprintf(msg, "PROTOCOL:%d\n", BREADBOX_PROTOCOL_VERSION);
+                            sendResponse(msg, fromWiFi);
+                            sprintf(msg, "SYSCLK:%lu\n", (unsigned long)clock_get_hz(clk_sys));
+                            sendResponse(msg, fromWiFi);
+                            sprintf(msg, "SERIAL:%s\n", serial);
+                            sendResponse(msg, fromWiFi);
+
+                            int16_t temperature = readTemperatureCentiC();
+
+                            if(temperature != INT16_MIN)
+                            {
+                                int magnitude = temperature < 0 ? -temperature : temperature;
+                                sprintf(msg, "TEMP:%s%d.%02d\n", temperature < 0 ? "-" : "", magnitude / 100, magnitude % 100);
+                                sendResponse(msg, fromWiFi);
+                            }
+
+                            sendResponse("END\n", fromWiFi);
+                        }
+                        break;
+
+                    case CMD_BREADBOX_CAPTURE: //Breadbox extension: a capture whose data ends with a STATUS_BLOCK (I10)
                     case 1: //Capture request
                     {
+                        bool withStatus = messageBuffer[2] == CMD_BREADBOX_CAPTURE;
+                        uint32_t requestTimeoutMs = 0;
+
                         //The request must be exactly one CAPTURE_REQUEST (F31): a shorter frame would
-                        //take its missing fields from the previous message
-                        if(frameLength != 5 + sizeof(CAPTURE_REQUEST))
+                        //take its missing fields from the previous message. CMD_BREADBOX_CAPTURE's may be
+                        //followed by CAPTURE_OPTIONS of the length they give (I12)
+                        if(withStatus && frameLength > 5 + sizeof(CAPTURE_REQUEST))
+                        {
+                            uint32_t optionsLength = frameLength - 5 - sizeof(CAPTURE_REQUEST);
+                            uint8_t* optionsData = &messageBuffer[3 + sizeof(CAPTURE_REQUEST)];
+                            uint16_t declaredLength = optionsData[0] | (optionsData[1] << 8);
+
+                            if(optionsLength < sizeof(CAPTURE_OPTIONS) || declaredLength != optionsLength)
+                            {
+                                sendResponse("CAPTURE_ERROR\n", fromWiFi);
+                                break;
+                            }
+
+                            CAPTURE_OPTIONS options;
+                            memcpy(&options, optionsData, sizeof(options));
+                            requestTimeoutMs = options.timeoutMs;
+                        }
+                        else if(frameLength != 5 + sizeof(CAPTURE_REQUEST))
                         {
                             sendResponse("CAPTURE_ERROR\n", fromWiFi);
+                            break;
+                        }
+
+                        //Only the USB path sends the status block: no WiFi build is made or tested here
+                        if(withStatus && fromWiFi)
+                        {
+                            sendResponse("ERR_UNSUPPORTED\n", fromWiFi);
                             break;
                         }
 
@@ -358,6 +595,11 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                         if(started) //If started successfully inform to the host
                         {
                             captureFromUSB = !fromWiFi;
+                            captureWithStatus = withStatus;
+                            captureTimeoutMs = requestTimeoutMs;
+                            captureDeadline = make_timeout_time_ms(requestTimeoutMs);
+                            armStart = get_absolute_time();
+                            armedLedState = -1;
                             usbHostLeft = false;
                             sendResponse("CAPTURE_STARTED\n", fromWiFi);
                             capturing = true;
@@ -703,7 +945,8 @@ int main()
                 uint8_t* lengthPointer = (uint8_t*)&length;
 
                 //Send capture length
-                sleep_ms(100);
+                if(!captureWithStatus)
+                    sleep_ms(100);
 
                 #ifdef USE_CYGW_WIFI
 
@@ -722,7 +965,11 @@ int main()
                     cdc_transfer(lengthPointer, 4);
                 #endif
 
-                sleep_ms(100);
+                //Upstream's pauses are kept for stock captures only, whose hosts' timing they may suit (I9)
+                if(!captureWithStatus)
+                    sleep_ms(100);
+
+                uint32_t sampleCount = length;
 
                 //Tanslate sample numbers to byte indexes, makes easier to send data
                 switch(mode)
@@ -790,6 +1037,9 @@ int main()
 
                         if(stampsLength > 1)
                             cdc_transfer((unsigned char*)timestamps, stampsLength * 4);
+
+                        if(captureWithStatus)
+                            sendStatusBlock(buffer, first, length, sampleCount, stampsLength, 0);
                     }
                 #else
 
@@ -802,18 +1052,35 @@ int main()
                         cdc_transfer(buffer + first, length);
 
                     cdc_transfer(&stampsLength, 1);
-                        
+
                     if(stampsLength > 1)
                         cdc_transfer((unsigned char*)timestamps, stampsLength * 4);
 
+                    if(captureWithStatus)
+                        sendStatusBlock(buffer, first, length, sampleCount, stampsLength, 0);
+
                 #endif
-                //Done!
+                //Done! The LED is on again when idle: a CMD_BREADBOX_CAPTURE capture's blinking may have left it off
                 capturing = false;
+                LED_ON();
             }
             else
             {
-                LED_OFF();
-                sleep_ms(1000);
+                //A CMD_BREADBOX_CAPTURE capture is polled continuously, so that its end, its timeout and
+                //a cancel are noticed at once (I9), and the LED blinks by the clock. A stock capture
+                //keeps upstream's loop, with a second's sleep between checks: upstream's driver reads
+                //the text and binary replies through separate readers (F60), and could misread data
+                //that followed CAPTURE_STARTED at once
+                if(captureWithStatus)
+                {
+                    sleep_us(50);
+                    setArmedLed();
+                }
+                else
+                {
+                    LED_OFF();
+                    sleep_ms(1000);
+                }
 
                 //Has the USB host that started the capture closed the port (or died)? Then cancel
                 //without reading any input: what is waiting is the next host's first frame, whose
@@ -824,21 +1091,43 @@ int main()
                     capturing = false;
                     LED_ON();
                 }
+                //Has the timeout of a CMD_BREADBOX_CAPTURE capture expired (I12)? Then stop the capture,
+                //triggered or not, and tell the host it has no samples, unless it finished meanwhile:
+                //then the next pass sends its data
+                else if(captureTimeoutMs && time_reached(captureDeadline))
+                {
+                    if(StopCapture())
+                    {
+                        capturing = false;
+                        sendTimedOutCapture();
+                    }
+
+                    LED_ON();
+                }
                 //Check for cancel request
                 else if(processCancel())
                 {
                     //Stop capture
                     StopCapture();
                     capturing = false;
+
+                    //A Breadbox host is told at once that the board is idle again, rather than waiting (I9)
+                    if(captureWithStatus)
+                        sendResponse("CAPTURE_CANCELLED\n", false);
+
                     LED_ON();
                 }
                 else
                 {
-                    LED_ON();
+                    if(!captureWithStatus)
+                        LED_ON();
+
                     #ifdef SUPPORTS_COMPLEX_TRIGGER
                     check_fast_interrupt();
                     #endif
-                    sleep_ms(1000);
+
+                    if(!captureWithStatus)
+                        sleep_ms(1000);
                 }
             }
         }
