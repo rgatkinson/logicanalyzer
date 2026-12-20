@@ -46,9 +46,9 @@ async Task<int> Capture(CLCaptureOptions opts)
 
     string ext = Path.GetExtension(opts.OutputFile).ToLower();
 
-    if (ext != ".csv" && ext != ".lac")
+    if (ext != ".csv" && ext != ".lac" && ext != ".vcd")
     {
-        Console.WriteLine("Unsupported output file type. Must be .csv or .lac.");
+        Console.WriteLine("Unsupported output file type. Must be .csv, .lac or .vcd.");
         return -1;
     }
 
@@ -399,7 +399,7 @@ async Task<int> Capture(CLCaptureOptions opts)
     // Checked before capturing, but the disk can still refuse: report it rather than crash (F66)
     try
     {
-        await WriteOutput(session, opts.OutputFile);
+        await WriteOutput(session, opts.OutputFile, status, deviceVersion);
     }
     catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
     {
@@ -465,7 +465,7 @@ string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string devi
     return JsonConvert.SerializeObject(summary, Formatting.None);
 }
 
-async Task WriteOutput(CaptureSession session, string outputFile)
+async Task WriteOutput(CaptureSession session, string outputFile, CaptureStatus? status, string deviceVersion)
 {
     string ext = Path.GetExtension(outputFile).ToLower();
 
@@ -477,6 +477,89 @@ async Task WriteOutput(CaptureSession session, string outputFile)
     {
         await WriteLAC(session, outputFile);
     }
+    else if (ext == ".vcd")
+    {
+        await WriteVCD(session, outputFile, status, deviceVersion);
+    }
+}
+
+// A Value Change Dump (I13), as Surfer and GTKWave read it: each channel's changes on a time scale in picoseconds, from 0
+// at the first sample. The sample period is the device's actual one when the status block gives it (the divider can make
+// it differ from the period requested), otherwise the period requested. Measured bursts are placed on one timeline, each
+// after the gap measured before it; bursts not measured are joined end to end, as their gaps are not known
+async Task WriteVCD(CaptureSession session, string outputFile, CaptureStatus? status, string deviceVersion)
+{
+    double periodPs = status != null && status.SamplePeriod256 != 0 && status.SystemClockHz != 0 ?
+        status.SamplePeriod256 * 1e12 / (256.0 * status.SystemClockHz) : 1e12 / session.Frequency;
+
+    // Each burst after the first starts later by its measured gap, in ps, from its first sample on
+    var gapStarts = (session.Bursts ?? Array.Empty<BurstInfo>()).Skip(1)
+        .Select(b => (start: b.BurstSampleStart, gapPs: (double)b.BurstTimeGap * 1000.0)).OrderBy(g => g.start).ToArray();
+
+    var channels = session.CaptureChannels;
+    int total = session.TotalSamples;
+
+    // One printable character per channel, as VCD identifiers ('!' to '~': 94, more than the 24 channels)
+    string Id(int index) => ((char)('!' + index)).ToString();
+    string Name(AnalyzerChannel c) => string.IsNullOrWhiteSpace(c.ChannelName) ? $"CH{c.ChannelNumber + 1}" : c.ChannelName.Replace(' ', '_');
+
+    using var sw = new StreamWriter(outputFile, false, new UTF8Encoding(false));
+    sw.NewLine = "\n";
+
+    sw.WriteLine($"$date {DateTime.Now:yyyy-MM-dd HH:mm:ss} $end");
+    sw.WriteLine($"$version CLCapture $end");
+    sw.WriteLine($"$comment device {deviceVersion}; {(status != null ? $"{status.SampleRateHz:0.###} samples/s (the device's actual rate)" : $"{session.Frequency} samples/s (requested)")}; " +
+                 $"sample period {periodPs:0.###} ps; trigger at sample {session.PreTriggerSamples}, time {session.PreTriggerSamples * periodPs:0} ps" +
+                 $"{(session.LoopCount > 0 ? (gapStarts.Length > 0 ? $"; {session.LoopCount + 1} bursts, placed by their measured gaps" : $"; {session.LoopCount + 1} bursts, gaps not measured: joined end to end") : "")} $end");
+    sw.WriteLine("$timescale 1 ps $end");
+    sw.WriteLine("$scope module logic_analyzer $end");
+
+    for (int c = 0; c < channels.Length; c++)
+        sw.WriteLine($"$var wire 1 {Id(c)} {Name(channels[c])} $end");
+
+    sw.WriteLine("$upscope $end");
+    sw.WriteLine("$enddefinitions $end");
+
+    byte[] last = new byte[channels.Length];
+    double offsetPs = 0;
+    int nextGap = 0;
+    var line = new StringBuilder();
+
+    for (int s = 0; s < total; s++)
+    {
+        while (nextGap < gapStarts.Length && gapStarts[nextGap].start <= s)
+            offsetPs += gapStarts[nextGap++].gapPs;
+
+        line.Clear();
+
+        for (int c = 0; c < channels.Length; c++)
+        {
+            byte v = channels[c].Samples?[s] ?? 0;
+
+            if (s == 0 || v != last[c])
+            {
+                line.Append(v == 1 ? '1' : '0').Append(Id(c)).Append('\n');
+                last[c] = v;
+            }
+        }
+
+        if (line.Length == 0)
+            continue;
+
+        long t = (long)Math.Round(s * periodPs + offsetPs);
+
+        if (s == 0)
+        {
+            await sw.WriteAsync($"#0\n$dumpvars\n{line}$end\n");
+        }
+        else
+        {
+            await sw.WriteAsync($"#{t}\n{line}");
+        }
+    }
+
+    // The end of the last sample, so that a viewer shows it for its whole period
+    await sw.WriteAsync($"#{(long)Math.Round(total * periodPs + offsetPs)}\n");
 }
 
 async Task WriteLAC(CaptureSession session, string outputFile)

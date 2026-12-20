@@ -3,8 +3,9 @@
 # Engine Review and Improvement Plan
 
 **Status, 2026-12-19:** under way. Phases 0 and 1 are done: Phase 1's "Done when" was met by a
-soak of 3,000 captures of the Teensy test signal (Phase 1, "Progress", step 17). Phase 2 has
-begun: I9, I10 and I12 came with Phase 1, I11 is done (steps 14 and 18), and I13 is next.
+soak of 3,000 captures of the Teensy test signal (Phase 1, "Progress", step 17). In Phase 2, I9,
+I10 and I12 came with Phase 1, and I11 and I13 are done (steps 14, 18-21); its "Done when"
+(step 23) found a transfer stall in about one capture in eight, which is next.
 Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is open, and Bob has yet
 to agree I8's "no change" (step 13).
 
@@ -1328,7 +1329,81 @@ matter for blast captures. For the other modes, measure them with the test sourc
       glitches (`01` at both, or `10` then `01`). So the scratch regression's Complex cases now
       drive the Gray counter; with it the step-14 cases pass 8 of 8 (Complex 3 of 3 runs) and
       the stamp cases 5 of 5.
-    - **Not yet:** VCD output.
+    - **Not yet:** VCD output (step 21).
+21. **I13, part 3, 2026-12-19: VCD output** (`CLCapture/Program.cs`, `WriteVCD`): an output file
+    ending `.vcd` is a Value Change Dump, as Surfer and GTKWave read it. Only the changes are
+    written, in picoseconds from the first sample, at the device's actual sample period when
+    the status block gives it (otherwise the requested one, and the `$comment` says which).
+    Measured bursts lie on one timeline, each after its measured gap; bursts not measured are
+    joined end to end, and the comment says so. The comment also gives the device, the rate and
+    the trigger's sample and time.
+    - **Checked on board 1** (`vcd_test.py`), each VCD parsed, the samples rebuilt from its
+      change times and checked against the Teensy's Gray counter: a blast at 400 MS/s on 16
+      channels, every change on the 2.5 ns grid, the edges on schedule within 3.1 ns and no
+      step; Edge at 10 MS/s on 24 channels, every change the next count, exact; Edge at 3 MS/s,
+      a rate the divider cannot make, written at the device's 3,000,117 samples/s (333,320.3 ps)
+      and on schedule at that rate; four measured bursts, CH1's 101 rising edges on one 2 µs grid
+      across all of them within 2-5 ns, in three runs of three. A first run had one edge 52 ns
+      off: its first gap read 2,052 ns, step 16's first-burst stamp, a PIO instruction late. That
+      is within a sample, the most a burst's placement can promise, since each burst restarts its
+      sampling at its own edge. A VCD written with `--stock` gives the requested rate and says
+      so. Not opened in Surfer here.
+    - **I13 is done,** but for the chained capture it lists, which waits for I20.
+22. **The test signal's clock, 2026-12-19** (Bob's choice, for Phase 2's unattended CLK
+    analysis): `tools/teensy_signal` version 2 adds `clock <hz> <ms> [<hex mask>]`, a square wave
+    on the masked signal bits (CH1 by default), its half period a whole number of the Teensy's
+    600 MHz cycles: 4 MHz, Breadbox's CLK, is exact at 75. Flashed to Teensy 2130948.
+    - **Checked** (`clock_test.py`), through CLCapture and the harness's `clock` check: at 100
+      MS/s every one of 1,999 periods is 25 samples and the mean 4,000,000.000 Hz (+0.0 ppm),
+      CH2-CH8 at 0; in a 400 MS/s blast the periods are 98-102 samples (100 expected), so the
+      check needs `--tolerance 2`: an edge up to 5 ns early or late, the Teensy's own jitter
+      (step 16), with the mean +5.0 ppm, one sample over the 500 µs capture.
+    - **Examples for Surfer,** written by `vcd_examples.py` to `%TEMP%\la-harness\vcd-examples`:
+      the 4 MHz CLK at 100 MS/s, the Gray counter on 16 channels in a 400 MS/s blast, and four
+      measured bursts of the binary counter at 10 MS/s. All three load in Surfer.
+23. **Phase 2's "Done when," 2026-12-19.**
+    - **Captures per minute, before and after** (`throughput.py`, in `%TEMP%\la-tools`): board 1,
+      inputs idle, pattern triggers that fire at once, so that the protocol's and the tools'
+      overhead and the transfer are what is timed. "Before" is the stock capture command, whose
+      armed loop on this firmware is still upstream's (a second's sleep between looks; the
+      upstream image itself was not flashed for this); "after" is 0x41 (I9). On one open
+      connection (10 captures each), and as whole CLCapture runs, start to CSV written (5 each):
+
+      | Capture | Connection, stock | Connection, 0x41 | CLCapture `--stock` | CLCapture |
+      |---|---|---|---|---|
+      | 8ch 10 MS/s, 1,536 samples | 27.2/min | 4,858/min | 25.9/min | 428.5/min |
+      | 16ch 50 MS/s, 6,000 samples | 27.0/min | 2,143/min | 25.0/min | 414.9/min |
+      | 24ch 200 MS/s, 92,000 samples | 21.7/min | 103.4/min | 20.4/min | 79.8/min |
+      | 8ch 10 MS/s, 393,216 samples | 21.1/min | 85.9/min | 19.8/min | 67.8/min |
+
+      A small capture through CLCapture takes 0.14 s, program start included, where it took 2.3.
+      Large ones are now bounded by the USB transfer, about 600 KB/s (368 KB in 0.58 s), which
+      I18 (compression) would address.
+    - **An unattended CLK monitor,** `tools/la_clk_monitor.py` (unit tests in
+      `tools/test_la_clk_monitor.py`, 4; 60 in all): each cycle runs CLCapture (`--json`,
+      `--timeout`) on the board named by its serial number, found again every cycle; measures
+      the clock on one channel (frequency and ppm, duty cycle, period minimum, maximum and
+      spread, worst period error); logs one JSON line; and carries on past failures, stopping
+      after `--count`, `--minutes` or `--max-failures` in a row. `--signal` restarts the test
+      Teensy's timed clock before each capture; Breadbox's CLK would need none.
+    - **First run,** 10 blasts at 400 MS/s of the Teensy's 4 MHz CLK: 10 of 10 within limits;
+      4,000,000.000 Hz in nine, -10.0 ppm in one (one sample in the 250 µs captured); periods
+      245-255 ns. The duty cycle reads 0.498-0.515 from capture to capture, not within one:
+      the clock's period is exactly 100 samples, so every edge in a capture falls at the same
+      phase of the sample grid and each high time rounds the same way. That is I15's case for
+      a walking grid, seen.
+    - **Ten minutes unattended** (`--minutes 10`, log `%TEMP%\la-harness\clk_10min.jsonl`): 279
+      captures, 242 within limits. Every capture that delivered its samples passed: CRC
+      matching, 4,000,000.000 Hz in 195 and -10.0 ppm (one sample) in 47, periods 245-255 ns,
+      duty 0.496-0.515, 28.5-29.3 °C. **The 37 failures are all the same transfer stall:** "The
+      operation has timed out." after 7.5 s, where a capture takes 1.34. That is the driver's
+      I11 deadline (5 s plus 100 KB at 50 KB/s) expiring after the reply had begun, so the
+      board stopped sending, or bytes were lost, partway through. The driver gave up as it
+      should and the monitor carried on (never more than three failures in a row), but about
+      one capture in eight failing is a defect, and it grew more frequent towards the end of
+      the run. Not yet diagnosed: next, a scratch script on the raw protocol, to count the
+      bytes that arrive before the stall. The serial port's own message, which hides that
+      count, should also become the driver's "Timed out waiting for N of M bytes".
 
 **Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
 repository must not build with files from the Breadbox repository. Today it does, in three
@@ -1345,8 +1420,9 @@ places:
 - **Done when** captures per minute have been measured before and after, and a script
   captures and analyses the Teensy's CLK unattended.
 - **Progress** is recorded with Phase 1's, under "Progress": I10 (step 8), I12 (step 9) and I9
-  (step 10) came with Phase 1; I11 is steps 14 and 18; I13 is steps 19 and 20. Next: I13's VCD
-  output.
+  (step 10) came with Phase 1; I11 is steps 14 and 18; I13 is steps 19-21. Left for the "Done
+  when": captures per minute, before and after, and a script that captures and analyses the
+  Teensy's CLK unattended.
 
 ### Phase 3: capability (I14-I22)
 

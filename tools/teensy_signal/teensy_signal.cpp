@@ -37,6 +37,11 @@
 //                            step, so there is never a value between steps
 //   toggle <ns> <ms>         all 24 bits toggle together every <ns> ns, from low, for <ms> ms
 //                            (a square wave of period 2 x <ns> on every channel); then held
+//   clock <hz> <ms> [<hex>]  a clock: the signal bits in <hex> (default 1, CH1 alone) toggle
+//                            together every half period of <hz>, from low, for <ms> ms, then are
+//                            held; the others stay low. The half period is a whole number of CPU
+//                            cycles, F_CPU / (2 x <hz>) rounded, so the clock made can differ from
+//                            <hz>; the reply gives it. 4000000 (Breadbox's CLK) is exact: 75 cycles
 //   pulses <n> <high_ns> <low_ns>
 //                            <n> pulses on pin 2, each high for <high_ns> ns and low for
 //                            <low_ns> ns after it; pin 2 then held low
@@ -45,7 +50,7 @@
 
 #include <Arduino.h>
 
-static const char* VERSION = "1";
+static const char* VERSION = "2";      // 2: the clock command
 static const uint32_t MAX_RUN_MS = 5000;
 static const uint32_t MIN_STEP_NS = 50;
 
@@ -137,6 +142,34 @@ static void runSteps(StepMode mode, uint32_t stepNs, uint32_t ms)
     __enable_irq();
 }
 
+// Clock run, interrupts off: the signal bits in mask toggle together every halfCycles CPU cycles, from low;
+// cycle-scheduled from one start, so the clock does not drift
+static void runClock(uint32_t halfCycles, uint32_t ms, uint32_t mask)
+{
+    uint64_t total = (uint64_t)ms * (F_CPU / 1000);
+    uint32_t halves = (uint32_t)(total / halfCycles);
+    uint32_t toggle6 = gpio6Bits(mask);
+    uint32_t toggle7 = gpio7Bits(mask);
+
+    setSignal(0);
+
+    __disable_irq();
+
+    uint32_t next = ARM_DWT_CYCCNT + halfCycles;
+
+    for(uint32_t i = 0; i < halves; i++)
+    {
+        while((int32_t)(ARM_DWT_CYCCNT - next) < 0)
+            ;
+
+        GPIO6_DR_TOGGLE = toggle6;
+        GPIO7_DR_TOGGLE = toggle7;
+        next += halfCycles;
+    }
+
+    __enable_irq();
+}
+
 static void runPulses(uint32_t n, uint32_t highNs, uint32_t lowNs)
 {
     uint32_t high = nsToCycles(highNs);
@@ -211,6 +244,26 @@ static void handle(char* line)
             Serial.flush();
             runSteps(mode, ns, ms);
             Serial.printf("OK %s %lu cycles per step\n", cmd, (unsigned long)nsToCycles(ns));
+        }
+    }
+    else if(!strcmp(cmd, "clock") && a1 && a2)
+    {
+        uint32_t hz = strtoul(a1, NULL, 10);
+        uint32_t ms = strtoul(a2, NULL, 10);
+        uint32_t mask = (a3 ? strtoul(a3, NULL, 16) : 1u) & SIGNAL_BITS_MASK;
+        uint32_t halfCycles = hz ? (uint32_t)(((uint64_t)F_CPU + hz) / (2ull * hz)) : 0;
+
+        if(hz == 0 || halfCycles < nsToCycles(MIN_STEP_NS) || ms == 0 || ms > MAX_RUN_MS || mask == 0)
+            Serial.printf("ERR clock: half period at least %lu ns, run 1 to %lu ms, a mask of at least one bit\n",
+                          (unsigned long)MIN_STEP_NS, (unsigned long)MAX_RUN_MS);
+        else
+        {
+            Serial.flush();
+            runClock(halfCycles, ms, mask);
+            // The clock made: F_CPU / (2 x halfCycles), to a thousandth of a hertz
+            uint64_t milliHz = ((uint64_t)F_CPU * 1000ull + halfCycles) / (2ull * halfCycles);
+            Serial.printf("OK clock %lu.%03lu Hz, %lu cycles per half period, mask %06lX\n", (unsigned long)(milliHz / 1000),
+                          (unsigned long)(milliHz % 1000), (unsigned long)halfCycles, (unsigned long)mask);
         }
     }
     else if(!strcmp(cmd, "pulses") && a1 && a2 && a3)

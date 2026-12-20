@@ -32,7 +32,7 @@ namespace CLCapture
         // with a bad format" (F73)
         [Value(6, Required = true, HelpText = "Trigger definition in the form of \"TriggerType:(Edge, Blast, Fast or Complex),Channel:(base trigger channel),Value:(string containing 1's and 0's indicating each trigger channel's state; for Edge and Blast, 1 for a rising edge or 0 for a falling one)\".")]
         public string? Trigger { get; set; }
-        [Value(7, Required = true, HelpText = "Name of the output file.")]
+        [Value(7, Required = true, HelpText = "Name of the output file: .csv, .lac, or .vcd (a Value Change Dump on the device's real time scale).")]
         public string? OutputFile { get; set; }
         [Option('b', "Bursts", Default = 0, HelpText = "Number of bursts to capture (0 or 1 to disable burst mode).")]
         public int BurstCount { get; set; }
