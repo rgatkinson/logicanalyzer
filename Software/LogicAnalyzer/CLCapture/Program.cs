@@ -218,6 +218,7 @@ async Task<int> Capture(CLCaptureOptions opts)
     session.MeasureBursts = opts.MeasureBurst;
     session.TriggerType = trigger.TriggerType;
     session.TriggerChannel = trigger.Channel - 1;
+    session.History = opts.History;
 
     if (session.TriggerType == TriggerType.Edge || session.TriggerType == TriggerType.Blast)
     {
@@ -273,9 +274,59 @@ async Task<int> Capture(CLCaptureOptions opts)
         driver.CaptureTimeoutMs = opts.TimeoutMs;
     }
 
-    var limits = driver.GetLimits(session.CaptureChannels.Select(c => c.ChannelNumber).ToArray());
+    // A system clock other than the nominal (I15): set before the rates are checked, since they follow it
+    if (opts.SystemClockHz > 0)
+    {
+        if (breadboxInfo == null || breadboxInfo.Protocol < 3)
+        {
+            driver.Dispose();
+            Console.WriteLine("Setting the system clock needs the device's Breadbox extensions at protocol 3 or later, which are not in use.");
+            return -1;
+        }
 
-    if (session.TriggerType == TriggerType.Blast)
+        if (!driver.SetSystemClock(opts.SystemClockHz))
+        {
+            driver.Dispose();
+            Console.WriteLine($"The device did not set its system clock to {opts.SystemClockHz} Hz: it takes {breadboxInfo.SystemClockMinHz}-{breadboxInfo.SystemClockMaxHz} Hz, in whole kHz its PLL makes exactly.");
+            return -1;
+        }
+
+        Console.WriteLine($"System clock set to {breadboxInfo.SystemClockHz} Hz: blast rate {driver.BlastFrequency}, highest other rate {driver.MaxFrequency}");
+    }
+
+    int[] channelNumbers = session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
+    var limits = opts.History ? driver.GetHistoryLimits(channelNumbers) : driver.GetLimits(channelNumbers);
+
+    if (opts.History)
+    {
+        // A history capture (I16): the driver's conditions (LogicAnalyzerDriver.ValidateSettings), each with its message
+        string? problem = null;
+        int maxPost = driver.GetHistoryMaxPostSamples(opts.SamplingFrequency);
+
+        if (!driver.SupportsHistory)
+            problem = "History captures need the device's Breadbox extensions at protocol 3 or later, over USB, which are not in use.";
+        else if (session.TriggerType == TriggerType.Blast)
+            problem = "A history capture takes an Edge, Complex or Fast trigger, not Blast.";
+        else if (session.TriggerType == TriggerType.Edge && session.TriggerChannel > driver.ChannelCount - 1)
+            problem = $"A history capture's Edge trigger must be on a channel (1-{driver.ChannelCount}), not the external trigger.";
+        else if (session.LoopCount != 0)
+            problem = "History captures cannot be taken in bursts.";
+        else if (opts.SamplingFrequency > driver.GetHistoryMaxFrequency(channelNumbers) || opts.SamplingFrequency < driver.MinFrequency)
+            problem = $"Requested sampling frequency out of the device's history capture range for these channels " +
+                      $"({driver.MinFrequency}-{driver.GetHistoryMaxFrequency(channelNumbers)}; above {driver.MaxFrequency}, channels 1-14 only).";
+        else if (session.PostTriggerSamples < limits.MinPostSamples || session.TotalSamples > limits.MaxTotalSamples)
+            problem = $"A history capture of these channels takes at least {limits.MinPostSamples} post-trigger samples and at most {limits.MaxTotalSamples} in all.";
+        else if (session.PostTriggerSamples > maxPost)
+            problem = $"At {opts.SamplingFrequency} samples/s a history capture takes at most {Math.Max(0, maxPost)} post-trigger samples (the device waits up to 5 ms for them).";
+
+        if (problem != null)
+        {
+            driver.Dispose();
+            Console.WriteLine(problem);
+            return -1;
+        }
+    }
+    else if (session.TriggerType == TriggerType.Blast)
     {
         // Blast mode samples at one rate only, the device's blast frequency, and only after the trigger: no pre-trigger
         // samples and no bursts. These are the driver's own conditions (LogicAnalyzerDriver.ValidateSettings).

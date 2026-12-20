@@ -308,8 +308,9 @@ def abandon_test(port, trigger_channel, attempts):
 
 CMD_BREADBOX_INFO = 0x40
 CMD_BREADBOX_CAPTURE = 0x41
+CMD_BREADBOX_SET_CLOCK = 0x42   # Protocol 3 (I15): u32 kHz, little-endian; replies CLOCK:<Hz> or ERR_CLOCK
 
-BREADBOX_PROTOCOL_VERSION = 2
+BREADBOX_PROTOCOL_VERSION = 3
 
 # STATUS_BLOCK: natural alignment, little-endian. Version 1 has these fields (36 bytes); version 2
 # appends `flags` (40 bytes). A later version may only append fields, so a block is read by its

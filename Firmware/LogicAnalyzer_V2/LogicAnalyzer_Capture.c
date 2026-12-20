@@ -12,6 +12,7 @@
 #include "hardware/structs/systick.h"
 #include "hardware/structs/scb.h"
 #include "hardware/structs/bus_ctrl.h"
+#include "hardware/watchdog.h"
 #include "LogicAnalyzer.pio.h"
 
 //Static variables for the PIO programs
@@ -97,6 +98,64 @@ static uint8_t captureBuffer[CAPTURE_BUFFER_SIZE] __attribute__((aligned(4)));
 #define CAPTURE_TYPE_COMPLEX 1
 #define CAPTURE_TYPE_FAST 2
 #define CAPTURE_TYPE_BLAST 3
+#define CAPTURE_TYPE_HISTORY 4
+
+#ifdef SUPPORTS_COMPLEX_TRIGGER
+
+//A history capture (I16). After the trigger interrupt the CPU lets the ring run on for the post-trigger
+//samples and HISTORY_STOP_MARGIN more, counted from when the interrupt runs; the samples written between
+//the trigger and the interrupt (its latency, a microsecond or two) come on top. The ring keeps
+//HISTORY_RESERVE samples beyond pre + post for both, so that the pre-trigger samples are not overwritten
+#define HISTORY_STOP_MARGIN 1024
+#define HISTORY_RESERVE 4096
+//The CPU waits for the post-trigger samples in the interrupt, so their time is bounded
+#define HISTORY_MAX_POST_US 5000
+//While a history capture runs, the watchdog restarts the board if the main loop stops looking after it
+//(CaptureKeepAlive) for this long: a hang in the new capture type must not need the board unplugged
+#define HISTORY_WATCHDOG_MS 1000
+//How far before the trigger input's first set sample the trigger's own edge or pattern is looked for
+#define HISTORY_REFINE_WINDOW 32
+
+static void history_capture_completed();
+
+//Edge trigger for a history capture, in RAM: the polarity of its two WAITs is set per capture. Its in
+//base is the trigger channel's pin, its set pin the trigger output (GPIO0)
+uint16_t HISTORY_EDGE_TRIGGER_program_instructions[] = {
+    0xe000, //  0: set    pins, 0             trigger output low
+    0x2020, //  1: wait   0 pin, 0            the line inactive first, so one already active does not trigger (I2)
+    0x20a0, //  2: wait   1 pin, 0            then the edge
+    0xe001, //  3: set    pins, 1             trigger output high
+    0x0004, //  4: jmp    4                   and held
+};
+
+struct pio_program HISTORY_EDGE_TRIGGER_program = {
+    .instructions = HISTORY_EDGE_TRIGGER_program_instructions,
+    .length = 5,
+    .origin = -1,
+};
+
+//Capture program for a history capture, in RAM: one IN from the pins, shifting right into 32-bit autopushes.
+//Its bit count is set per capture to the mode's width, so that 8- and 16-channel samples are packed 4 or 2 to
+//a push, in memory in the order taken, and the ring's DMA moves a word every 4 or 2 samples instead of every
+//one (I17)
+uint16_t HISTORY_CAPTURE_program_instructions[] = {
+    0x4000, //  0: in     pins, 32            (the bit count, 0 for 32, set per capture)
+};
+
+struct pio_program HISTORY_CAPTURE_program = {
+    .instructions = HISTORY_CAPTURE_program_instructions,
+    .length = 1,
+    .origin = -1,
+};
+
+static HISTORY_TRIGGER lastHistoryTrigger;          //The trigger of the history capture
+static uint8_t lastHistoryTriggerPinCount;          //Its channel count (1 for an edge)
+static uint16_t lastHistoryTriggerValue;            //Its pattern, or 1 for a falling edge
+static const pio_program_t* historyTriggerProgram;  //The trigger program loaded, so that the cleanup removes that one
+static uint32_t historyValidPre;                    //Pre-trigger samples really captured, found by GetBuffer
+static uint32_t historySamplesPerWord;              //Samples in each word the ring's DMA moves: 4, 2 or 1 (I17)
+
+#endif
 
 //-----------------------------------------------------------------------------
 //--------------Complex trigger PIO program------------------------------------
@@ -205,6 +264,12 @@ uint32_t find_capture_tail()
             break;
     }
 
+    //A history capture's DMA moves 32-bit words in every mode, each holding historySamplesPerWord samples (I17)
+    #ifdef SUPPORTS_COMPLEX_TRIGGER
+    if(lastCaptureType == CAPTURE_TYPE_HISTORY)
+        transferCount = CAPTURE_BUFFER_SIZE / 4;
+    #endif
+
     //Add a delay in case the transfer is still in progress (just a safety measure, should not happen)
     //This is a massive delay in comparison to the needs of the DMA channel, but hey, 5ms is not going to be noticed anywhere :D
     busy_wait_ms(5);
@@ -214,8 +279,16 @@ uint32_t find_capture_tail()
     bool busy0 = dma_channel_is_busy(dmaPingPong0);
     bool busy1 = dma_channel_is_busy(dmaPingPong1);
 
-    return captureTailFromDMA(transferCount, busy0, dma_channel_hw_addr(dmaPingPong0)->transfer_count,
-                              busy1, dma_channel_hw_addr(dmaPingPong1)->transfer_count);
+    uint32_t tail = captureTailFromDMA(transferCount, busy0, dma_channel_hw_addr(dmaPingPong0)->transfer_count,
+                                       busy1, dma_channel_hw_addr(dmaPingPong1)->transfer_count);
+
+    //A history capture's tail is then a word: its last sample is the word's last (I17)
+    #ifdef SUPPORTS_COMPLEX_TRIGGER
+    if(lastCaptureType == CAPTURE_TYPE_HISTORY && tail != CAPTURE_TAIL_UNKNOWN)
+        tail = tail * historySamplesPerWord + historySamplesPerWord - 1;
+    #endif
+
+    return tail;
 }
 
 //Disable the trigger GPIOs to avoid triggering again a chained device
@@ -581,29 +654,13 @@ void configureBlastDMA(CHANNEL_MODE channelMode, uint32_t length)
 
 }
 
-//Configure the two DMA channels
-void configureCaptureDMAs(CHANNEL_MODE channelMode)
+//Configure the two DMA channels of the ring, each writing the whole buffer in count transfers of transferSize
+static void configureRingDMAs(enum dma_channel_transfer_size transferSize, uint32_t count)
 {
-
-    enum dma_channel_transfer_size transferSize;
     dma_channel_config dmaPingPong0Config;
     dma_channel_config dmaPingPong1Config;
 
-    switch(channelMode)
-    {
-        case MODE_8_CHANNEL:
-            transferSize = DMA_SIZE_8;
-            transferCount = CAPTURE_BUFFER_SIZE;
-            break;
-        case MODE_16_CHANNEL:
-            transferSize = DMA_SIZE_16;
-            transferCount = CAPTURE_BUFFER_SIZE / 2;
-            break;
-        case MODE_24_CHANNEL:
-            transferSize = DMA_SIZE_32;
-            transferCount = CAPTURE_BUFFER_SIZE / 4;
-            break;
-    }
+    transferCount = count;
 
     dmaPingPong0 = dma_claim_unused_channel(true);
     dmaPingPong1 = dma_claim_unused_channel(true);
@@ -647,6 +704,23 @@ void configureCaptureDMAs(CHANNEL_MODE channelMode)
 
 }
 
+//Configure the two DMA channels, one transfer per sample of the mode's width
+void configureCaptureDMAs(CHANNEL_MODE channelMode)
+{
+    switch(channelMode)
+    {
+        case MODE_8_CHANNEL:
+            configureRingDMAs(DMA_SIZE_8, CAPTURE_BUFFER_SIZE);
+            break;
+        case MODE_16_CHANNEL:
+            configureRingDMAs(DMA_SIZE_16, CAPTURE_BUFFER_SIZE / 2);
+            break;
+        case MODE_24_CHANNEL:
+            configureRingDMAs(DMA_SIZE_32, CAPTURE_BUFFER_SIZE / 4);
+            break;
+    }
+}
+
 //Stops the capture if it is still running. Returns true if it was, false if it had already finished,
 //so that its data can still be sent (the capture timeout, I12, needs to tell the two apart)
 bool StopCapture()
@@ -686,6 +760,8 @@ bool StopCapture()
             fast_capture_completed();
         else if(lastCaptureType == CAPTURE_TYPE_BLAST)
             blast_capture_completed();
+        else if(lastCaptureType == CAPTURE_TYPE_HISTORY)
+            history_capture_completed();
 
         #else
 
@@ -1066,6 +1142,421 @@ bool StartCaptureComplex(uint32_t freq, uint32_t preLength, uint32_t postLength,
     return true;
 }
 
+//-----------------------------------------------------------------------------
+//--------------History capture (I16)------------------------------------------
+//-----------------------------------------------------------------------------
+
+//Returned by historyWritePosition when neither ring channel is busy for longer than a hand-over takes
+#define HISTORY_NO_POSITION 0xFFFFFFFFu
+
+//The index of the next sample the ring's DMA writes. Exactly one of the ping-pong channels is busy while
+//the ring runs; at a hand-over neither is for a cycle or two, so it looks again, but not for ever
+static uint32_t __not_in_flash_func(historyWritePosition)(uint32_t bytesPerSample)
+{
+    for(int tries = 0; tries < 1000; tries++)
+    {
+        if(dma_channel_is_busy(dmaPingPong0))
+            return (dma_hw->ch[dmaPingPong0].write_addr - (uint32_t)captureBuffer) / bytesPerSample;
+
+        if(dma_channel_is_busy(dmaPingPong1))
+            return (dma_hw->ch[dmaPingPong1].write_addr - (uint32_t)captureBuffer) / bytesPerSample;
+    }
+
+    return HISTORY_NO_POSITION;
+}
+
+//Ends a history capture: once the trigger interrupt has let the post-trigger samples in, or when
+//StopCapture cancels it
+static void history_capture_completed()
+{
+    //Stop sampling before anything else, so that the overrun flag covers exactly the capture (I3)
+    pio_sm_set_enabled(capturePIO, sm_Capture, false);
+    recordCaptureEnd();
+
+    gpio_set_irq_enabled(COMPLEX_TRIGGER_IN_PIN, GPIO_IRQ_EDGE_RISE, false);
+    gpio_acknowledge_irq(COMPLEX_TRIGGER_IN_PIN, GPIO_IRQ_EDGE_RISE);
+
+    //Disable the GPIO's
+    disable_gpios();
+
+    lastTail = find_capture_tail();
+
+    //Abort DMA channels, which also restores the bus priority
+    abort_DMAs();
+
+    //Stop the trigger program with its output low, and release both state machines and their programs
+    pio_sm_set_enabled(triggerPIO, sm_Trigger, false);
+    pio_sm_set_pins(triggerPIO, sm_Trigger, 0);
+    pio_sm_unclaim(triggerPIO, sm_Trigger);
+    pio_remove_program(triggerPIO, historyTriggerProgram, triggerOffset);
+
+    pio_sm_unclaim(capturePIO, sm_Capture);
+    pio_remove_program(capturePIO, &HISTORY_CAPTURE_program, captureOffset);
+
+    //The capture has ended normally: no watchdog
+    watchdog_disable();
+
+    //Mark the capture as finished
+    captureFinished = true;
+}
+
+//The trigger input (GPIO1) rose: the trigger program fired. The ring runs on for the post-trigger samples
+//and HISTORY_STOP_MARGIN more, then the capture ends; GetBuffer finds the trigger in the data. The wait is
+//bounded: StartCaptureHistory refuses a capture whose post-trigger samples take over HISTORY_MAX_POST_US
+static void __not_in_flash_func(history_trigger_callback)(uint gpio, uint32_t events)
+{
+    if(gpio != COMPLEX_TRIGGER_IN_PIN || lastCaptureType != CAPTURE_TYPE_HISTORY || captureFinished)
+        return;
+
+    //Only the trigger program raising its output counts: an edge on the input alone is ignored, and the
+    //interrupt stays enabled
+    if(!gpio_get(COMPLEX_TRIGGER_OUT_PIN))
+        return;
+
+    gpio_set_irq_enabled(COMPLEX_TRIGGER_IN_PIN, GPIO_IRQ_EDGE_RISE, false);
+
+    uint32_t bytesPerSample = lastCaptureMode == MODE_8_CHANNEL ? 1 : (lastCaptureMode == MODE_16_CHANNEL ? 2 : 4);
+    uint32_t ringSamples = CAPTURE_BUFFER_SIZE / bytesPerSample;
+    uint32_t start = historyWritePosition(bytesPerSample);
+    uint32_t needed = lastPostSize + HISTORY_STOP_MARGIN;
+    uint32_t began = time_us_32();
+
+    if(start != HISTORY_NO_POSITION)
+    {
+        while(true)
+        {
+            //Look at the DMA's registers only now and then: the DMA reads the PIO on every cycle at the blast
+            //rate, on the same bus
+            busy_wait_at_least_cycles(64);
+
+            uint32_t now = historyWritePosition(bytesPerSample);
+
+            if(now == HISTORY_NO_POSITION || (now + ringSamples - start) % ringSamples >= needed)
+                break;
+
+            //The ring has stopped, or is far slower than asked: end the capture rather than wait for ever, with
+            //interrupts of this priority and lower (USB's among them) held off. GetBuffer then finds what it can
+            if(time_us_32() - began > 2 * HISTORY_MAX_POST_US)
+                break;
+        }
+    }
+
+    history_capture_completed();
+}
+
+//Called by the main loop on every pass while a capture runs: keeps a history capture's watchdog from
+//restarting the board (HISTORY_WATCHDOG_MS)
+void CaptureKeepAlive()
+{
+    if(lastCaptureType == CAPTURE_TYPE_HISTORY && !captureFinished)
+        watchdog_update();
+}
+
+bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength, const uint8_t* capturePins, uint8_t capturePinCount, HISTORY_TRIGGER triggerKind, uint8_t triggerPinBase, uint8_t triggerPinCount, uint16_t triggerValue, CHANNEL_MODE captureMode)
+{
+    //ABOUT THE HISTORY CAPTURE (I16)
+    //
+    //Blast samples once per cycle, but only from its trigger on, and only on one channel's level. A history
+    //capture samples once per state machine cycle (at most half the system clock, see below) into the ring from
+    //the moment it is armed, like the two-cycle captures, with a one-instruction program whose inputs start at
+    //GPIO0. Every sample then holds the trigger output (GPIO0) and input (GPIO1) with the channels. The trigger
+    //is any of Edge, Complex or Fast, in a state machine of its own that raises GPIO0, as Complex and Fast do;
+    //the board loops GPIO0 to GPIO1, whose rising edge interrupts the CPU, which lets the ring run on for the
+    //post-trigger samples and then stops it. GetBuffer finds the trigger in the data: the first sample with GPIO1
+    //set, then back to where the trigger's own edge or pattern began, so its place does not depend on the
+    //trigger's delays (F62). The samples are GPIO0 upwards, so 8-channel mode holds channels 1-6 and 16-channel
+    //mode 1-14.
+
+    //Bad channel mode or channels?
+    uint32_t maxSamples = validateCaptureRequest(captureMode, capturePins, capturePinCount);
+
+    if(maxSamples == 0)
+        return false;
+
+    //A channel's pin must be within the mode's width, the samples starting at GPIO0
+    uint32_t modeBits = captureMode == MODE_8_CHANNEL ? 8 : (captureMode == MODE_16_CHANNEL ? 16 : 32);
+
+    for(uint8_t i = 0; i < capturePinCount; i++)
+        if(pinMap[capturePins[i]] >= modeBits)
+            return false;
+
+    //Too many or too few samples requested? The ring also holds what is written while the CPU stops it. Each
+    //length is checked on its own, so that a huge one cannot wrap the sum (F39)
+    uint32_t usable = maxSamples - HISTORY_RESERVE;
+
+    if(postLength < 1 || preLength > usable || postLength > usable || preLength + postLength > usable)
+        return false;
+
+    //The ring's DMA must write every word as it comes, with no slack to catch up after a stall, and at a word a
+    //cycle it fell behind on every capture (2026-12-20, 24 channels: 0 of 6 at 400 MS/s, 2 of 6 at 333 MS/s; 6 of
+    //6 at 266.7 MS/s and below). So at most a word every second cycle: 24-channel samples, a word each, at up to
+    //half the system clock; 8- and 16-channel ones, packed 4 or 2 to the word (I17), at up to the system clock.
+    //The trigger interrupt waits for the post-trigger samples, so they must come within HISTORY_MAX_POST_US
+    uint32_t maxFreq = captureMode == MODE_24_CHANNEL ? clock_get_hz(clk_sys) / 2 : clock_get_hz(clk_sys);
+
+    if(freq == 0 || freq > maxFreq || !clockDividerFits(captureClockDivider(freq, 1)))
+        return false;
+
+    if((uint64_t)(postLength + HISTORY_STOP_MARGIN) * 1000000u > (uint64_t)HISTORY_MAX_POST_US * freq)
+        return false;
+
+    //Bad trigger? An edge's channel must be a channel (not the trigger input, which the capture itself uses);
+    //a pattern must fit in its channels (F3)
+    if(triggerKind == HISTORY_TRIGGER_EDGE)
+    {
+        if(triggerPinBase >= MAX_CHANNELS || triggerValue > 1)
+            return false;
+    }
+    else
+    {
+        uint8_t maxCount = triggerKind == HISTORY_TRIGGER_FAST ? 5 : 16;
+
+        if(triggerPinBase > 15 || triggerPinCount > maxCount || triggerPinCount < 1 || triggerPinCount + triggerPinBase > 16 ||
+           triggerValue >= (1u << triggerPinCount))
+            return false;
+    }
+
+    //Clear capture buffer (to avoid sending bad data if the trigger happens before the presamples are filled)
+    memset(captureBuffer, 0, sizeof(captureBuffer));
+
+    //Store info about the capture
+    lastPreSize = preLength;
+    lastPostSize = postLength;
+    lastLoopCount = 0;
+    lastCapturePinCount = capturePinCount;
+    lastCaptureComplexFast = true;
+    lastTriggerPinInverted = false;
+    lastCaptureMode = captureMode;
+    lastHistoryTrigger = triggerKind;
+    lastHistoryTriggerPinCount = triggerKind == HISTORY_TRIGGER_EDGE ? 1 : triggerPinCount;
+    lastHistoryTriggerValue = triggerValue;
+    historyValidPre = 0;
+
+    //A history capture takes no timestamps; without this a previous measured capture's would be sent (F7)
+    timestampIndex = 0;
+
+    //Clear capture status and process flags, and set the capture type, before the hardware starts: a
+    //capture that completes within a few cycles would otherwise have its completion overwritten (F15)
+    captureFinished = false;
+    captureProcessed = false;
+    lastStartMicros = time_us_32();
+    lastCaptureType = CAPTURE_TYPE_HISTORY;
+
+    //Map channels to pins
+    for(uint8_t i = 0; i < capturePinCount; i++)
+        lastCapturePins[i] = pinMap[capturePins[i]];
+
+    //Store trigger info. Its pin is not inverted (the edge program waits for either level), but disable_gpios
+    //clears the inversion of lastTriggerPin, so it must be a real pin
+    triggerPinBase = pinMap[triggerPinBase];
+    lastTriggerPinBase = triggerPinBase;
+    lastTriggerPin = triggerPinBase;
+
+    //One state machine cycle per sample
+    float clockDiv = captureClockDivider(freq, 1);
+
+    //The PIO units: the Fast trigger's jump table fills a whole PIO, so its capture runs in the other, as
+    //StartCaptureFast's does
+    triggerPIO = pio0;
+    capturePIO = triggerKind == HISTORY_TRIGGER_FAST ? pio1 : pio0;
+
+    pio_clear_instruction_memory(pio0);
+
+    //Configure 24 + 2 IO's to be used by the PIO (24 channels + 2 trigger pins)
+    pio_gpio_init(triggerPIO, COMPLEX_TRIGGER_OUT_PIN);
+    pio_gpio_init(capturePIO, COMPLEX_TRIGGER_IN_PIN);
+
+    for(uint8_t i = 0; i < 24; i++)
+        pio_gpio_init(capturePIO, pinMap[i]);
+
+    //Capture state machine: inputs from GPIO0, the mode's width a sample, shifted right into 32-bit pushes so
+    //that the first sample of each push is its lowest bits, the first in memory (I17); the RX FIFO joined to its
+    //8 entries to ride over the DMA's hand-overs between the ring's channels
+    historySamplesPerWord = 32 / modeBits;
+    HISTORY_CAPTURE_program_instructions[0] = 0x4000 | (modeBits & 0x1f);
+
+    sm_Capture = pio_claim_unused_sm(capturePIO, true);
+    pio_sm_clear_fifos(capturePIO, sm_Capture);
+    pio_sm_restart(capturePIO, sm_Capture);
+    captureOffset = pio_add_program(capturePIO, &HISTORY_CAPTURE_program);
+
+    for(int i = 0; i < 24; i++)
+        pio_sm_set_consecutive_pindirs(capturePIO, sm_Capture, pinMap[i], 1, false);
+
+    pio_sm_config smConfig = pio_get_default_sm_config();
+    sm_config_set_wrap(&smConfig, captureOffset, captureOffset);
+    sm_config_set_in_pins(&smConfig, 0);
+    sm_config_set_clkdiv(&smConfig, clockDiv);
+    sm_config_set_in_shift(&smConfig, true, true, 32);
+    sm_config_set_fifo_join(&smConfig, PIO_FIFO_JOIN_RX);
+    pio_sm_init(capturePIO, sm_Capture, captureOffset, &smConfig);
+
+    //Trigger state machine, at full speed, driving the trigger output
+    sm_Trigger = pio_claim_unused_sm(triggerPIO, true);
+    pio_sm_clear_fifos(triggerPIO, sm_Trigger);
+    pio_sm_restart(triggerPIO, sm_Trigger);
+
+    uint triggerStart;
+
+    if(triggerKind == HISTORY_TRIGGER_EDGE)
+    {
+        //Rising: the line low, then high; falling (a value of 1): high, then low
+        HISTORY_EDGE_TRIGGER_program_instructions[1] = triggerValue ? 0x20a0 : 0x2020;
+        HISTORY_EDGE_TRIGGER_program_instructions[2] = triggerValue ? 0x2020 : 0x20a0;
+        historyTriggerProgram = &HISTORY_EDGE_TRIGGER_program;
+        triggerOffset = pio_add_program(triggerPIO, historyTriggerProgram);
+        smConfig = pio_get_default_sm_config();
+        sm_config_set_wrap(&smConfig, triggerOffset, triggerOffset + HISTORY_EDGE_TRIGGER_program.length - 1);
+        triggerStart = triggerOffset;
+    }
+    else if(triggerKind == HISTORY_TRIGGER_COMPLEX)
+    {
+        //Modify trigger program to use the correct pins
+        COMPLEX_TRIGGER_program_instructions[5] = 0x6040 | triggerPinCount;
+        historyTriggerProgram = &COMPLEX_TRIGGER_program;
+        triggerOffset = pio_add_program(triggerPIO, historyTriggerProgram);
+        smConfig = COMPLEX_TRIGGER_program_get_default_config(triggerOffset);
+        sm_config_set_in_shift(&smConfig, false, false, 0); //Trigger shifts left to right
+        triggerStart = triggerOffset;
+    }
+    else
+    {
+        //Started at an instruction that does not match the pattern (F9)
+        uint8_t first = create_fast_trigger_program(triggerValue, triggerPinCount);
+        historyTriggerProgram = &FAST_TRIGGER_program;
+        triggerOffset = pio_add_program(triggerPIO, historyTriggerProgram);
+        smConfig = FAST_TRIGGER_program_get_default_config(triggerOffset);
+        sm_config_set_sideset_pins(&smConfig, COMPLEX_TRIGGER_OUT_PIN); //Trigger output is a side pin
+        triggerStart = triggerOffset + first;
+    }
+
+    pio_sm_set_consecutive_pindirs(triggerPIO, sm_Trigger, triggerPinBase, lastHistoryTriggerPinCount, false);
+    pio_sm_set_consecutive_pindirs(triggerPIO, sm_Trigger, COMPLEX_TRIGGER_OUT_PIN, 1, true);
+    sm_config_set_in_pins(&smConfig, triggerPinBase); //Trigger input starts at pin base
+    sm_config_set_set_pins(&smConfig, COMPLEX_TRIGGER_OUT_PIN, 1); //Trigger output is a set pin
+    sm_config_set_clkdiv(&smConfig, 1); //Trigger always runs at max speed
+    pio_sm_init(triggerPIO, sm_Trigger, triggerStart, &smConfig);
+
+    //The trigger output low before anything watches the trigger input, which follows it through the board
+    pio_sm_set_pins_with_mask(triggerPIO, sm_Trigger, 0, 1u << COMPLEX_TRIGGER_OUT_PIN);
+    busy_wait_us(1);
+
+    //Configure DMA's: a 32-bit word per transfer in every mode, the samples packed (I17)
+    configureRingDMAs(DMA_SIZE_32, CAPTURE_BUFFER_SIZE / 4);
+
+    //No priority for the DMA: at the blast rate the ring reads the PIO and writes memory on every cycle for as long
+    //as the capture is armed, and the CPU must still reach the USB controller and the timer, and the PIO to stop
+    //the capture, which a drain channel reading it at full priority held off for 0.67 s (see configureBlastDMA).
+    //A ring that then falls behind stalls the state machine, which the overrun flag reports (I3). abort_DMAs
+    //restores the priority
+    bus_ctrl_hw->priority = 0;
+
+    //Sampling starts
+    pio_sm_set_enabled(capturePIO, sm_Capture, true);
+
+    //Then the trigger interrupt, the trigger input rising: only once the ring runs, since the interrupt waits for
+    //it. An edge latched while the pins were set up is cleared as it is enabled
+    gpio_set_irq_enabled_with_callback(COMPLEX_TRIGGER_IN_PIN, GPIO_IRQ_EDGE_RISE, true, history_trigger_callback);
+
+    //A hang from here until the capture ends restarts the board rather than needing it unplugged
+    watchdog_enable(HISTORY_WATCHDOG_MS, true);
+
+    //Then the trigger
+    pio_sm_set_enabled(triggerPIO, sm_Trigger, true);
+
+    //The Complex trigger program waits for its value
+    if(triggerKind == HISTORY_TRIGGER_COMPLEX)
+        pio_sm_put_blocking(triggerPIO, sm_Trigger, triggerValue);
+
+    //We're done
+    return true;
+}
+
+//A raw sample of a history capture's ring, in the capture's width: GPIO0 upwards (I16)
+static inline uint32_t historyRaw(uint32_t index)
+{
+    if(lastCaptureMode == MODE_8_CHANNEL)
+        return captureBuffer[index];
+    else if(lastCaptureMode == MODE_16_CHANNEL)
+        return ((uint16_t*)captureBuffer)[index];
+    else
+        return ((uint32_t*)captureBuffer)[index];
+}
+
+//Does a raw sample show the history capture's trigger condition: an edge's active level, or the pattern?
+static inline bool historyTriggerSeen(uint32_t sample)
+{
+    uint32_t mask = (1u << lastHistoryTriggerPinCount) - 1;
+    uint32_t value = lastHistoryTrigger == HISTORY_TRIGGER_EDGE ? (lastHistoryTriggerValue ? 0 : 1) : lastHistoryTriggerValue;
+
+    return ((sample >> lastTriggerPinBase) & mask) == value;
+}
+
+//Finds a history capture's trigger in its raw samples, ending at tail in a ring of maxSize (I16), and
+//returns the index of the last sample to send, the post-trigger samples after it; or CAPTURE_TAIL_UNKNOWN if
+//there is no trigger to be found (F2). Sets historyValidPre.
+static uint32_t historyPlaceTrigger(uint32_t tail, uint32_t maxSize)
+{
+    uint32_t inputBit = 1u << COMPLEX_TRIGGER_IN_PIN;
+    uint32_t written = ringWrapped ? maxSize : tail + 1;
+
+    //The trigger input is set from when the trigger program fired to the end: walk back along that run
+    if(!(historyRaw(tail) & inputBit))
+        return CAPTURE_TAIL_UNKNOWN;
+
+    uint32_t trigger = tail;
+    uint32_t run = 1;
+
+    while(run < written && (historyRaw(trigger == 0 ? maxSize - 1 : trigger - 1) & inputBit))
+    {
+        trigger = trigger == 0 ? maxSize - 1 : trigger - 1;
+        run++;
+    }
+
+    //Set throughout a ring that has wrapped: where it began was overwritten
+    if(run == maxSize)
+        return CAPTURE_TAIL_UNKNOWN;
+
+    //The trigger's own edge or pattern came a few samples before its program raised the output. If its channels
+    //are in the samples, look back for the latest sample showing it, then back to where that began
+    uint32_t modeBits = lastCaptureMode == MODE_8_CHANNEL ? 8 : (lastCaptureMode == MODE_16_CHANNEL ? 16 : 32);
+
+    if(lastTriggerPinBase + lastHistoryTriggerPinCount <= modeBits)
+    {
+        uint32_t before = written - run;
+        uint32_t limit = before < HISTORY_REFINE_WINDOW ? before : HISTORY_REFINE_WINDOW;
+        uint32_t sample = trigger;
+        uint32_t back = 0;
+
+        while(back < limit && !historyTriggerSeen(historyRaw(sample)))
+        {
+            sample = sample == 0 ? maxSize - 1 : sample - 1;
+            back++;
+        }
+
+        if(historyTriggerSeen(historyRaw(sample)))
+        {
+            while(back < limit && historyTriggerSeen(historyRaw(sample == 0 ? maxSize - 1 : sample - 1)))
+            {
+                sample = sample == 0 ? maxSize - 1 : sample - 1;
+                back++;
+            }
+
+            trigger = sample;
+            run += back;
+        }
+    }
+
+    //The post-trigger samples must all have been written; the pre-trigger ones are those before the trigger
+    if(run < lastPostSize)
+        return CAPTURE_TAIL_UNKNOWN;
+
+    uint32_t before = written - run;
+    historyValidPre = before < lastPreSize ? before : lastPreSize;
+
+    return (trigger + lastPostSize - 1) % maxSize;
+}
+
 #endif
 
 void __not_in_flash_func(sysTickRoll)()
@@ -1407,8 +1898,8 @@ void GetCaptureStatus(CAPTURE_STATUS* status)
 {
     status->overrun = lastCaptureOverrun;
 
-    //Blast's program takes a sample every state machine cycle, the others every other cycle
-    status->samplePeriod256 = lastClkDiv256 * (lastCaptureType == CAPTURE_TYPE_BLAST ? 1 : 2);
+    //Blast's and history's programs take a sample every state machine cycle, the others every other cycle
+    status->samplePeriod256 = lastClkDiv256 * (lastCaptureType == CAPTURE_TYPE_BLAST || lastCaptureType == CAPTURE_TYPE_HISTORY ? 1 : 2);
 
     status->triggerIndex = lastPreSize;
     status->armedMicros = lastEndMicros - lastStartMicros;
@@ -1420,6 +1911,12 @@ void GetCaptureStatus(CAPTURE_STATUS* status)
     //written before the trigger are, and the rest still hold the fill memset put there. lastTail is
     //the index of the last sample written, and a burst capture samples only before its first trigger
     //and during each burst
+    //A history capture's are counted back from the trigger GetBuffer found in its data (I16)
+    #ifdef SUPPORTS_COMPLEX_TRIGGER
+    if(lastCaptureType == CAPTURE_TYPE_HISTORY)
+        status->validPreSamples = historyValidPre;
+    else
+    #endif
     if(lastCaptureType == CAPTURE_TYPE_BLAST || ringWrapped)
         status->validPreSamples = lastPreSize;
     else
@@ -1453,6 +1950,21 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
                 maxSize = CAPTURE_BUFFER_SIZE / 4;
                 break;
         }
+
+        //The pin at bit 0 of the raw samples: GPIO0 for a history capture, whose trigger is in its data and places
+        //its samples (I16); INPUT_PIN_BASE for the others
+        uint8_t inputBase = INPUT_PIN_BASE;
+
+        #ifdef SUPPORTS_COMPLEX_TRIGGER
+        if(lastCaptureType == CAPTURE_TYPE_HISTORY)
+        {
+            inputBase = 0;
+
+            if(lastTail < maxSize)
+                lastTail = historyPlaceTrigger(lastTail, maxSize);
+        }
+        #endif
+
         //Calculate start position. A tail find_capture_tail could not find (CAPTURE_TAIL_UNKNOWN), or any outside
         //the buffer, places nothing: then no samples are processed or sent, rather than memory indexed with it (F2)
         lastTailUnknown = lastTail >= maxSize;
@@ -1479,8 +1991,8 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
 
                     //If the trigger pin's input was inverted (a rising-edge blast or a falling-edge simple capture), invert
                     //its samples back (not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
-                    if(lastTriggerPinInverted && lastTriggerPin >= INPUT_PIN_BASE)
-                        invertMask = 1 << (lastTriggerPin - INPUT_PIN_BASE);
+                    if(lastTriggerPinInverted && lastTriggerPin >= inputBase)
+                        invertMask = 1 << (lastTriggerPin - inputBase);
 
                     //Sort channels
                     //(reorder captured bits based on the channels requested)
@@ -1494,7 +2006,7 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
 
                         for(int pin = 0; pin < lastCapturePinCount; pin++) //For each captured channel...
                         {
-                            lastPin = lastCapturePins[pin] - INPUT_PIN_BASE;
+                            lastPin = lastCapturePins[pin] - inputBase;
                             newValue |= (((oldValue & (1 << lastPin))) >> lastPin) << pin; //Place channel data in the correct bit
                         }
 
@@ -1516,8 +2028,8 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
 
                     //If the trigger pin's input was inverted (a rising-edge blast or a falling-edge simple capture), invert
                     //its samples back (not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
-                    if(lastTriggerPinInverted && lastTriggerPin >= INPUT_PIN_BASE)
-                        invertMask = 1 << (lastTriggerPin - INPUT_PIN_BASE);
+                    if(lastTriggerPinInverted && lastTriggerPin >= inputBase)
+                        invertMask = 1 << (lastTriggerPin - inputBase);
 
                     //Sort channels
                     //(reorder captured bits based on the channels requested)
@@ -1531,7 +2043,7 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
 
                         for(int pin = 0; pin < lastCapturePinCount; pin++) //For each captured channel...
                         {
-                            lastPin = lastCapturePins[pin] - INPUT_PIN_BASE;
+                            lastPin = lastCapturePins[pin] - inputBase;
                             newValue |= (((oldValue & (1 << lastPin))) >> lastPin) << pin; //Place channel data in the correct bit
                         }
 
@@ -1553,8 +2065,8 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
 
                     //If the trigger pin's input was inverted (a rising-edge blast or a falling-edge simple capture), invert
                     //its samples back (not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
-                    if(lastTriggerPinInverted && lastTriggerPin >= INPUT_PIN_BASE)
-                        invertMask = 1 << (lastTriggerPin - INPUT_PIN_BASE);
+                    if(lastTriggerPinInverted && lastTriggerPin >= inputBase)
+                        invertMask = 1 << (lastTriggerPin - inputBase);
 
                     //Sort channels
                     //(reorder captured bits based on the channels requested)
@@ -1569,7 +2081,7 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
 
                         for(int pin = 0; pin < lastCapturePinCount; pin++) //For each captured channel...
                         {
-                            lastPin = lastCapturePins[pin] - INPUT_PIN_BASE;
+                            lastPin = lastCapturePins[pin] - inputBase;
                             newValue |= (((oldValue & (1 << lastPin))) >> lastPin) << pin; //Place channel data in the correct bit
                         }
 

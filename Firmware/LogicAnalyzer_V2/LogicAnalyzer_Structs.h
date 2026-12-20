@@ -46,23 +46,33 @@
     //the stock protocol unchanged
     #define CMD_BREADBOX_INFO 0x40              //Replies KEY:VALUE lines, then END
     #define CMD_BREADBOX_CAPTURE 0x41           //A CAPTURE_REQUEST and optionally CAPTURE_OPTIONS, answered as command 1, plus a STATUS_BLOCK at the end
+    #define CMD_BREADBOX_SET_CLOCK 0x42         //A u32 system clock in kHz (0: nominal), little-endian; replies CLOCK:<Hz> or ERR_CLOCK
 
     //Version 1: the info reply and the status block (I10). Version 2: CAPTURE_OPTIONS with a capture
     //timeout, and the status block's flags (I12, and F2's); captures polled continuously, and a cancel
-    //answered with CAPTURE_CANCELLED (I9)
-    #define BREADBOX_PROTOCOL_VERSION 2
+    //answered with CAPTURE_CANCELLED (I9). Version 3: CMD_BREADBOX_SET_CLOCK, and SYSCLK_MIN and
+    //SYSCLK_MAX in the info reply (I15); CAPTURE_OPTIONS' flags, and history captures (I16)
+    #define BREADBOX_PROTOCOL_VERSION 3
 
     //May follow the CAPTURE_REQUEST of CMD_BREADBOX_CAPTURE, little-endian as laid out here. A later
     //version may only append fields, so the firmware takes `length` bytes and uses those it knows
     typedef struct _CAPTURE_OPTIONS
     {
-        uint16_t length;                //Of the whole options, this field included: at least 8
+        uint16_t length;                //Of the whole options, this field included: at least CAPTURE_OPTIONS_MIN_LENGTH
         uint16_t reserved;
         uint32_t timeoutMs;             //If not 0, a capture still running this long after it starts, triggered or not, is stopped and ends without samples (I12)
+        uint32_t flags;                 //Version 3: CAPTURE_FLAG_*; 0 when the options are the 8 bytes of version 2
 
     } CAPTURE_OPTIONS;
 
-    _Static_assert(sizeof(CAPTURE_OPTIONS) == 8, "CAPTURE_OPTIONS is received as laid out");
+    _Static_assert(sizeof(CAPTURE_OPTIONS) == 12, "CAPTURE_OPTIONS is received as laid out");
+
+    //Version 2's options end after timeoutMs; fields after that are 0 when a host sends fewer bytes
+    #define CAPTURE_OPTIONS_MIN_LENGTH 8
+
+    //The request's trigger (Edge, Complex or Fast) taken in a history capture (I16): every sample from
+    //arming, one per state machine cycle (up to the system clock), with the trigger found in the data
+    #define CAPTURE_FLAG_HISTORY 0x00000001
 
     #define STATUS_FLAG_TIMEOUT 0x00000001      //The capture's timeout expired before it finished: no samples were sent
     #define STATUS_FLAG_TAIL_UNKNOWN 0x00000002 //The capture finished, but the DMA's state placed none of its samples: none were sent (F2)

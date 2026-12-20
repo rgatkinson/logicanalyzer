@@ -40,6 +40,18 @@ bool StartCaptureBlast(uint32_t freq, uint32_t length, const uint8_t* capturePin
 #ifdef SUPPORTS_COMPLEX_TRIGGER
 bool StartCaptureComplex(uint32_t freq, uint32_t preLength, uint32_t postLength, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPinBase, uint8_t triggerPinCount, uint16_t triggerValue, CHANNEL_MODE captureMode);
 bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPinBase, uint8_t triggerPinCount, uint16_t triggerValue, CHANNEL_MODE captureMode);
+
+//The trigger of a history capture (I16)
+typedef enum
+{
+    HISTORY_TRIGGER_EDGE,       //An edge of one channel: triggerPinBase, its value 1 for a falling edge
+    HISTORY_TRIGGER_COMPLEX,    //A pattern of up to 16 channels, as StartCaptureComplex's
+    HISTORY_TRIGGER_FAST        //A pattern of up to 5 channels, as StartCaptureFast's
+
+} HISTORY_TRIGGER;
+
+bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength, const uint8_t* capturePins, uint8_t capturePinCount, HISTORY_TRIGGER triggerKind, uint8_t triggerPinBase, uint8_t triggerPinCount, uint16_t triggerValue, CHANNEL_MODE captureMode);
+void CaptureKeepAlive();
 #endif
 bool StopCapture();
 bool IsCapturing();

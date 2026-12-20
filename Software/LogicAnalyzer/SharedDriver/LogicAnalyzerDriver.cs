@@ -31,6 +31,8 @@ namespace SharedDriver
         const int MinBytesPerSecond = 50_000;
         const int DataTimeoutMarginMs = 5000;
         const int ReplyPollIntervalMs = 10;
+        // How long each read that waits for a capture's reply over USB lasts, between looks at whether it was stopped
+        const int ReplyWaitSliceMs = 100;
         #endregion
 
         #region Properties
@@ -86,7 +88,17 @@ namespace SharedDriver
 
         const byte CmdBreadboxInfo = 0x40;
         const byte CmdBreadboxCapture = 0x41;
+        const byte CmdBreadboxSetClock = 0x42;
         const int BreadboxMinProtocol = 2;      //Version 2: the capture timeout and the status block's flags
+        const int BreadboxSetClockProtocol = 3; //Version 3: CMD_BREADBOX_SET_CLOCK (I15), CAPTURE_OPTIONS' flags and history captures (I16)
+
+        //History captures (I16), as the firmware's StartCaptureHistory checks them (LogicAnalyzer_Capture.c): the ring
+        //keeps HistoryReserve samples spare, and the post-trigger samples, with HistoryStopMargin more, must come within
+        //HistoryMaxPostMicros, which the firmware's trigger interrupt waits for
+        const int HistoryReserve = 4096;
+        const int HistoryStopMargin = 1024;
+        const int HistoryMaxPostMicros = 5000;
+        const uint CaptureFlagHistory = 0x1;
 
         #endregion
 
@@ -137,6 +149,8 @@ namespace SharedDriver
                     {
                         case "PROTOCOL": info.Protocol = int.Parse(value); break;
                         case "SYSCLK": info.SystemClockHz = uint.Parse(value); break;
+                        case "SYSCLK_MIN": info.SystemClockMinHz = uint.Parse(value); break;
+                        case "SYSCLK_MAX": info.SystemClockMaxHz = uint.Parse(value); break;
                         case "SERIAL": info.Serial = value; break;
                         case "TEMP": info.TemperatureC = double.Parse(value, System.Globalization.CultureInfo.InvariantCulture); break;
                     }
@@ -152,6 +166,92 @@ namespace SharedDriver
             {
                 return false;
             }
+        }
+
+        //Sets the board's system clock, which every sample rate divides (I15): with the extensions at protocol 3 or later,
+        //over USB, while no capture runs. hz must be a whole number of kHz from Breadbox.SystemClockMinHz to
+        //SystemClockMaxHz that the board's PLL makes exactly (399 MHz, a 4 MHz clock's period then 99.75 samples, can; 398
+        //cannot); 0 sets the nominal. Afterwards Breadbox.SystemClockHz, MaxFrequency and BlastFrequency are those of the
+        //new clock. The board puts its nominal clock back when the port closes. Returns false if the board refused the
+        //clock, which is then unchanged, or if the connection failed.
+        public bool SetSystemClock(uint hz)
+        {
+            if (breadbox == null || breadbox.Protocol < BreadboxSetClockProtocol || isNetwork || capturing || baseStream == null || hz % 1000 != 0)
+                return false;
+
+            try
+            {
+                OutputPacket pack = new OutputPacket();
+                pack.AddByte(CmdBreadboxSetClock);
+                byte[] khz = new byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(khz, hz / 1000);
+                pack.AddBytes(khz);
+                baseStream.Write(pack.Serialize());
+                baseStream.Flush();
+
+                string reply = ReadLine(ReplyTimeoutMs);
+
+                if (!reply.StartsWith("CLOCK:"))
+                    return false;
+
+                breadbox.SystemClockHz = uint.Parse(reply.Substring(6));
+                return ReadRates();
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        //Whether history captures (CaptureSession.History, I16) can be taken: the extensions at protocol 3 or later, over USB
+        public bool SupportsHistory { get { return breadbox != null && breadbox.Protocol >= BreadboxSetClockProtocol && !isNetwork; } }
+
+        //A history capture's channel mode: its samples run from GPIO0, two pins below the first channel, so 8-channel mode
+        //holds channels 1-6 (numbers 0-5) and 16-channel mode 1-14 (0-13)
+        public CaptureMode GetHistoryCaptureMode(int[] Channels)
+        {
+            var maxChannel = Channels.DefaultIfEmpty(0).Max();
+            return maxChannel < 6 ? CaptureMode.Channels_8 : (maxChannel < 14 ? CaptureMode.Channels_16 : CaptureMode.Channels_24);
+        }
+
+        //A history capture's sample limits: any split of the ring less HistoryReserve between pre- and post-trigger samples
+        public CaptureLimits GetHistoryLimits(int[] Channels)
+        {
+            var mode = GetHistoryCaptureMode(Channels);
+            int usable = BufferSize / (mode == CaptureMode.Channels_8 ? 1 : (mode == CaptureMode.Channels_16 ? 2 : 4)) - HistoryReserve;
+
+            return new CaptureLimits { MinPreSamples = 0, MaxPreSamples = usable, MinPostSamples = 1, MaxPostSamples = usable };
+        }
+
+        //A history capture's highest rate, as the firmware's StartCaptureHistory sets it: its ring's DMA keeps up with a
+        //32-bit word every second cycle, so 24-channel samples, a word each, go up to MaxFrequency (half the system clock),
+        //and 8- and 16-channel ones, packed 4 or 2 to the word (I17), up to BlastFrequency (the system clock)
+        public int GetHistoryMaxFrequency(int[] Channels)
+        {
+            return GetHistoryCaptureMode(Channels) == CaptureMode.Channels_24 ? MaxFrequency : BlastFrequency;
+        }
+
+        //The most post-trigger samples a history capture at this rate may have: the firmware waits for them in an interrupt
+        public int GetHistoryMaxPostSamples(int Frequency)
+        {
+            return (int)Math.Max(0, (long)Frequency * HistoryMaxPostMicros / 1000000 - HistoryStopMargin);
+        }
+
+        //Asks for the ID again and takes the rates from it, which follow the system clock (I15)
+        private bool ReadRates()
+        {
+            if (baseStream == null)
+                return false;
+
+            OutputPacket pack = new OutputPacket();
+            pack.AddByte(0);
+            baseStream.Write(pack.Serialize());
+            baseStream.Flush();
+
+            ReadLine(ReplyTimeoutMs);
+            bool ok = GetFrequency(ReadLine(ReplyTimeoutMs)) & GetBlastFrequency(ReadLine(ReplyTimeoutMs));
+            ok &= GetBufferSize(ReadLine(ReplyTimeoutMs)) & GetChannelCount(ReadLine(ReplyTimeoutMs));
+            return ok;
         }
 
         #endregion
@@ -382,23 +482,29 @@ namespace SharedDriver
                 if (!ValidateSettings(Session, requestedSamples))
                     return CaptureError.BadParams;
 
-                var mode = GetCaptureMode(Session.CaptureChannels.Select(c => c.ChannelNumber).ToArray());
+                int[] channelNumbers = Session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
+                var mode = Session.History ? GetHistoryCaptureMode(channelNumbers) : GetCaptureMode(channelNumbers);
 
                 var request = ComposeRequest(Session, requestedSamples, mode);
 
                 // With the Breadbox extensions, the same request as CMD_BREADBOX_CAPTURE, and a CAPTURE_OPTIONS after it
-                // when there is a timeout: u16 length (8), u16 reserved, u32 timeoutMs (LogicAnalyzer_Structs.h)
+                // when there is a timeout or a flag: u16 length, u16 reserved, u32 timeoutMs, then (protocol 3, 12 bytes)
+                // u32 flags (LogicAnalyzer_Structs.h)
                 bool withStatus = breadbox != null;
 
                 OutputPacket pack = new OutputPacket();
                 pack.AddByte(withStatus ? CmdBreadboxCapture : (byte)1);
                 pack.AddStruct(request);
 
-                if (withStatus && CaptureTimeoutMs > 0)
+                if (withStatus && (CaptureTimeoutMs > 0 || Session.History))
                 {
-                    byte[] options = new byte[8];
-                    BinaryPrimitives.WriteUInt16LittleEndian(options, 8);
+                    byte[] options = new byte[Session.History ? 12 : 8];
+                    BinaryPrimitives.WriteUInt16LittleEndian(options, (ushort)options.Length);
                     BinaryPrimitives.WriteUInt32LittleEndian(options.AsSpan(4), CaptureTimeoutMs);
+
+                    if (Session.History)
+                        BinaryPrimitives.WriteUInt32LittleEndian(options.AsSpan(8), CaptureFlagHistory);
+
                     pack.AddBytes(options);
                 }
 
@@ -429,7 +535,8 @@ namespace SharedDriver
                 SerialPort? port = isNetwork ? null : sp;
                 TcpClient? client = isNetwork ? tcpClient : null;
 
-                WaitForReply(port, client, Generation);
+                // Over USB the wait reads the reply's first byte, -1 otherwise
+                int firstByte = WaitForReply(stream, port, client, Generation);
 
                 int expectedStamps = Session.LoopCount == 0 || !Session.MeasureBursts ? 0 : Session.LoopCount + 2;
                 int bytesPerSample = Mode == CaptureMode.Channels_8 ? 1 : (Mode == CaptureMode.Channels_16 ? 2 : 4);
@@ -440,7 +547,17 @@ namespace SharedDriver
                 long replyBytes = 4 + (long)Samples * bytesPerSample + 1 + expectedStamps * 4 + (WithStatus ? CaptureStatus.Version2Length : 0);
                 long deadline = Environment.TickCount64 + DataTimeoutMarginMs + replyBytes * 1000 / MinBytesPerSecond;
 
-                uint length = BinaryPrimitives.ReadUInt32LittleEndian(ReadExactly(stream, port, 4, deadline));
+                byte[] head = new byte[4];
+
+                if (firstByte >= 0)
+                {
+                    head[0] = (byte)firstByte;
+                    ReadExactly(stream, port, 3, deadline).CopyTo(head, 1);
+                }
+                else
+                    head = ReadExactly(stream, port, 4, deadline);
+
+                uint length = BinaryPrimitives.ReadUInt32LittleEndian(head);
 
                 // With the extensions, a capture stopped by its timeout (I12), or whose samples the device could not place
                 // (F2), is sent with no samples and no stamps, and its status block says which
@@ -652,8 +769,17 @@ namespace SharedDriver
         // Waits for a capture's reply to begin. The device sends nothing until its trigger fires, which may be never, so
         // this wait has no limit. It ends when a byte arrives, when the connection is lost (a board unplugged, a socket
         // closed), or when StopCapture moves captureGeneration on, so that the read task does not outlive its capture
-        // (F61). It looks without reading, so that no byte of the reply is taken before ReadExactly reads it.
-        private void WaitForReply(SerialPort? port, TcpClient? client, int Generation)
+        // (F61). Over USB it returns the reply's first byte, which it has read; over the network it returns -1, having
+        // only looked, and the reply is all still to be read.
+        //
+        // Over USB the wait is a read, in slices of ReplyWaitSliceMs, not a poll of BytesToRead: a read must already be
+        // waiting when the reply comes. Polled, with no read waiting, the reply's first part gathers in Windows' USB
+        // serial driver, and then the reply's last USB packet or two (64 or 128 bytes) are sometimes lost for good: on
+        // board 1, a 100,000-byte reply that began at once (a blast on a running clock) lost them in 15 of 150 captures
+        // polled, and in none of 150 read (System.IO.Ports both, in a scratch program; plan, Phase 2 step 24). Python's
+        // pyserial, which reads, never lost any. A byte read after StopCapture's stop is still returned: the reply has
+        // begun, and is read to its end, which keeps the connection in step.
+        private int WaitForReply(Stream stream, SerialPort? port, TcpClient? client, int Generation)
         {
             while (true)
             {
@@ -665,13 +791,27 @@ namespace SharedDriver
                     if (!port.IsOpen)
                         throw new IOException("The serial port closed");
 
-                    if (port.BytesToRead > 0)
-                        return;
+                    int b;
+                    stream.ReadTimeout = ReplyWaitSliceMs;
+
+                    try
+                    {
+                        b = stream.ReadByte();
+                    }
+                    catch (TimeoutException)
+                    {
+                        continue;
+                    }
+
+                    if (b < 0)
+                        throw new EndOfStreamException("The connection closed before the reply");
+
+                    return b;
                 }
                 else if (client != null)
                 {
                     if (client.Available > 0)
-                        return;
+                        return -1;
 
                     // Readable with nothing to read: the device closed the connection
                     if (client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0)
@@ -698,7 +838,19 @@ namespace SharedDriver
                     throw new IOException($"The serial port closed after {pos} of {Count} bytes");
 
                 stream.ReadTimeout = RemainingMs(deadline, $"{pos} of {Count} bytes");
-                int read = stream.Read(buffer, pos, Count - pos);
+                int read;
+
+                // The stream's own timeout says only "The operation has timed out."; say how far the transfer got, and
+                // what the port holds that the stream did not give (bytes SerialPort buffered itself, F60)
+                try
+                {
+                    read = stream.Read(buffer, pos, Count - pos);
+                }
+                catch (TimeoutException ex)
+                {
+                    string waiting = port != null && port.IsOpen ? $", {port.BytesToRead} waiting at the port" : "";
+                    throw new TimeoutException($"Timed out after {pos} of {Count} bytes{waiting}", ex);
+                }
 
                 if (read == 0)
                     throw new EndOfStreamException($"The connection closed after {pos} of {Count} bytes");
@@ -764,6 +916,32 @@ namespace SharedDriver
 
         private CaptureRequest ComposeRequest(CaptureSession session, int requestedSamples, CaptureMode mode)
         {
+            // A history capture's trigger is found in its data (I16): its samples are asked for as they are, with no
+            // allowance for the trigger's delay (F62)
+            if (session.History)
+            {
+                bool edge = session.TriggerType == TriggerType.Edge;
+
+                CaptureRequest request = new CaptureRequest
+                {
+                    triggerType = (byte)(session.TriggerType),
+                    trigger = (byte)session.TriggerChannel,
+                    invertedOrCount = edge ? (session.TriggerInverted ? (byte)1 : (byte)0) : (byte)session.TriggerBitCount,
+                    triggerValue = edge ? (UInt16)0 : (UInt16)session.TriggerPattern,
+                    channels = new byte[32],
+                    channelCount = (byte)session.CaptureChannels.Length,
+                    frequency = (uint)session.Frequency,
+                    preSamples = (uint)session.PreTriggerSamples,
+                    postSamples = (uint)session.PostTriggerSamples,
+                    captureMode = (byte)mode
+                };
+
+                for (int buc = 0; buc < session.CaptureChannels.Length; buc++)
+                    request.channels[buc] = (byte)session.CaptureChannels[buc].ChannelNumber;
+
+                return request;
+            }
+
             if (session.TriggerType == TriggerType.Edge || session.TriggerType == TriggerType.Blast)
             {
                 CaptureRequest request = new CaptureRequest
@@ -818,6 +996,33 @@ namespace SharedDriver
         {
             int[] numChan = session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
             var captureLimits = GetLimits(numChan);
+
+            // A history capture (I16), as the firmware's StartCaptureHistory checks it: an Edge trigger's channel a real
+            // channel (not the external trigger, which the capture itself uses), or a pattern as Complex and Fast take
+            // it; the ring less its reserve; up to GetHistoryMaxFrequency; and the post-trigger samples within the firmware's
+            // wait
+            if (session.History)
+            {
+                var historyLimits = GetHistoryLimits(numChan);
+                bool edge = session.TriggerType == TriggerType.Edge;
+
+                return SupportsHistory &&
+                    numChan.Min() >= 0 &&
+                    numChan.Max() <= ChannelCount - 1 &&
+                    session.TriggerType != TriggerType.Blast &&
+                    (edge ? session.TriggerChannel >= 0 && session.TriggerChannel <= ChannelCount - 1 :
+                            session.TriggerBitCount >= 1 &&
+                            session.TriggerBitCount <= (session.TriggerType == TriggerType.Complex ? 16 : 5) &&
+                            session.TriggerChannel >= 0 &&
+                            session.TriggerChannel + session.TriggerBitCount <= 16) &&
+                    session.LoopCount == 0 &&
+                    session.PreTriggerSamples >= historyLimits.MinPreSamples &&
+                    session.PostTriggerSamples >= historyLimits.MinPostSamples &&
+                    requestedSamples <= historyLimits.MaxTotalSamples &&
+                    session.PostTriggerSamples <= GetHistoryMaxPostSamples(session.Frequency) &&
+                    session.Frequency >= MinFrequency &&
+                    session.Frequency <= GetHistoryMaxFrequency(numChan);
+            }
 
             if (session.TriggerType == TriggerType.Edge)
             {
@@ -896,16 +1101,18 @@ namespace SharedDriver
             Interlocked.Increment(ref captureGeneration);
 
             // With the extensions the device answers a cancel at once with CAPTURE_CANCELLED (I9), so the connection need
-            // not be reopened. The read task is let finish first: waiting, it ends at its next look; if the capture
-            // finished as it was cancelled, it reads that reply to its end, and the device, idle, ignores the cancel byte.
-            // Anything other than CAPTURE_CANCELLED falls back to the reopening below, which leaves the stream clean
+            // not be reopened. The read task is let finish first: waiting, it ends at the end of its read's slice; if the
+            // capture finished as it was cancelled, it reads that reply to its end, and the device, idle, ignores the cancel
+            // byte. It must have finished before the cancel byte is sent, or its waiting read would take the first byte of
+            // CAPTURE_CANCELLED. Anything other than CAPTURE_CANCELLED falls back to the reopening below, which leaves the
+            // stream clean
             if (breadbox != null && !isNetwork && sp != null)
             {
                 try
                 {
+                    readTask?.Wait(ReplyTimeoutMs);
                     sp.Write(new byte[] { 0xFF }, 0, 1);
                     sp.BaseStream.Flush();
-                    readTask?.Wait(ReplyTimeoutMs);
 
                     if (ReadLine(3000) == "CAPTURE_CANCELLED")
                         return true;

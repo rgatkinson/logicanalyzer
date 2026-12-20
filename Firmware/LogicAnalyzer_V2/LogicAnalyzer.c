@@ -98,6 +98,20 @@ bool captureFromUSB = false;
 volatile bool usbDtr = false;
 volatile bool usbHostLeft = false;
 
+//The system clock the build runs at, and the lowest CMD_BREADBOX_SET_CLOCK may set (I15). The
+//highest is the nominal: the core voltage and the flash timing are set for it, and no faster
+#if defined (TURBO_MODE)
+    #define NOMINAL_SYS_CLOCK_KHZ 400000
+#else
+    #define NOMINAL_SYS_CLOCK_KHZ 200000
+#endif
+#define MIN_SYS_CLOCK_KHZ (NOMINAL_SYS_CLOCK_KHZ * 3 / 4)
+
+//Set when the USB host drops DTR, as it does when it closes the port: the idle loop then puts the
+//system clock back to nominal, so that the next host, which may be upstream's software, finds the
+//board as it starts (I15)
+volatile bool clockRevertPending = false;
+
 //True if the capture running was started with CMD_BREADBOX_CAPTURE, so a STATUS_BLOCK follows its data (I10)
 bool captureWithStatus = false;
 
@@ -193,9 +207,46 @@ void sendResponse(const char* response, bool toWiFi)
 void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
 {
     if(usbDtr && !dtr)
+    {
         usbHostLeft = true;
+        clockRevertPending = true;
+    }
 
     usbDtr = dtr;
+}
+
+/// @brief Sets the system clock, which the PIO divides for every sample rate (I15). The SDK runs the
+/// system clock from the USB PLL while it relocks the system PLL, and keeps the peripheral clock on
+/// the USB PLL, so USB, the timer and the UART carry on; the PIO's dividers are computed from
+/// clock_get_hz(clk_sys) at each capture. Not called while a capture runs.
+/// @param khz The clock in kHz, 0 for the nominal; from MIN_SYS_CLOCK_KHZ to NOMINAL_SYS_CLOCK_KHZ
+/// @return False if the clock is out of that range or the PLL cannot make it exactly; the clock is
+/// then unchanged
+static bool setSystemClockKhz(uint32_t khz)
+{
+    if(khz == 0)
+        khz = NOMINAL_SYS_CLOCK_KHZ;
+
+    if(khz < MIN_SYS_CLOCK_KHZ || khz > NOMINAL_SYS_CLOCK_KHZ)
+        return false;
+
+    if(clock_get_hz(clk_sys) == khz * 1000)
+        return true;
+
+    uint vco, postdiv1, postdiv2;
+
+    if(!check_sys_clock_khz(khz, &vco, &postdiv1, &postdiv2))
+        return false;
+
+    set_sys_clock_pll(vco, postdiv1, postdiv2);
+    return true;
+}
+
+/// @brief A maximum rate of the build (MAX_FREQ, MAX_BLAST_FREQ) at the system clock now running:
+/// the same at the nominal clock, and lower after CMD_BREADBOX_SET_CLOCK has set a slower one (I15)
+static uint32_t scaledRate(uint32_t nominalRate)
+{
+    return (uint32_t)((uint64_t)nominalRate * clock_get_hz(clk_sys) / ((uint64_t)NOMINAL_SYS_CLOCK_KHZ * 1000));
 }
 
 /// @brief Transfer a buffer of data through USB using the TinyUSB CDC functions
@@ -479,10 +530,11 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             sendResponse("LOGIC_ANALYZER_"BOARD_NAME"_"FIRMWARE_NAME"_"FIRMWARE_VERSION"\n", fromWiFi);
 
                             char msg[64];
-                            
-                            sprintf(msg, "FREQ:%d\n", MAX_FREQ);
+
+                            //At the system clock now running: upstream's constants at the nominal clock (I15)
+                            sprintf(msg, "FREQ:%lu\n", (unsigned long)scaledRate(MAX_FREQ));
                             sendResponse(msg, fromWiFi);
-                            sprintf(msg, "BLASTFREQ:%d\n", MAX_BLAST_FREQ);
+                            sprintf(msg, "BLASTFREQ:%lu\n", (unsigned long)scaledRate(MAX_BLAST_FREQ));
                             sendResponse(msg, fromWiFi);
                             sprintf(msg, "BUFFER:%d\n", CAPTURE_BUFFER_SIZE);
                             sendResponse(msg, fromWiFi);
@@ -505,6 +557,10 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             sendResponse(msg, fromWiFi);
                             sprintf(msg, "SYSCLK:%lu\n", (unsigned long)clock_get_hz(clk_sys));
                             sendResponse(msg, fromWiFi);
+                            sprintf(msg, "SYSCLK_MIN:%lu\n", (unsigned long)MIN_SYS_CLOCK_KHZ * 1000);
+                            sendResponse(msg, fromWiFi);
+                            sprintf(msg, "SYSCLK_MAX:%lu\n", (unsigned long)NOMINAL_SYS_CLOCK_KHZ * 1000);
+                            sendResponse(msg, fromWiFi);
                             sprintf(msg, "SERIAL:%s\n", serial);
                             sendResponse(msg, fromWiFi);
 
@@ -521,11 +577,36 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                         }
                         break;
 
+                    case CMD_BREADBOX_SET_CLOCK: //Breadbox extension: the system clock, so that the sample grid can walk (I15)
+
+                        if(frameLength != 5 + 4) //Malformed message?
+                            sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
+                        else
+                        {
+                            //Boards with the CYW43 clock its SPI from the system clock, divided once at start
+                            #if defined (BUILD_PICO_W) || defined (BUILD_PICO_W_WIFI) || defined (USE_CYGW_WIFI)
+                                sendResponse("ERR_CLOCK\n", fromWiFi);
+                            #else
+                                uint32_t khz = messageBuffer[3] | (messageBuffer[4] << 8) | (messageBuffer[5] << 16) | ((uint32_t)messageBuffer[6] << 24);
+
+                                if(setSystemClockKhz(khz))
+                                {
+                                    char msg[32];
+                                    sprintf(msg, "CLOCK:%lu\n", (unsigned long)clock_get_hz(clk_sys));
+                                    sendResponse(msg, fromWiFi);
+                                }
+                                else
+                                    sendResponse("ERR_CLOCK\n", fromWiFi);
+                            #endif
+                        }
+                        break;
+
                     case CMD_BREADBOX_CAPTURE: //Breadbox extension: a capture whose data ends with a STATUS_BLOCK (I10)
                     case 1: //Capture request
                     {
                         bool withStatus = messageBuffer[2] == CMD_BREADBOX_CAPTURE;
                         uint32_t requestTimeoutMs = 0;
+                        uint32_t requestFlags = 0;
 
                         //The request must be exactly one CAPTURE_REQUEST (F31): a shorter frame would
                         //take its missing fields from the previous message. CMD_BREADBOX_CAPTURE's may be
@@ -536,15 +617,18 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             uint8_t* optionsData = &messageBuffer[3 + sizeof(CAPTURE_REQUEST)];
                             uint16_t declaredLength = optionsData[0] | (optionsData[1] << 8);
 
-                            if(optionsLength < sizeof(CAPTURE_OPTIONS) || declaredLength != optionsLength)
+                            if(optionsLength < CAPTURE_OPTIONS_MIN_LENGTH || declaredLength != optionsLength)
                             {
                                 sendResponse("CAPTURE_ERROR\n", fromWiFi);
                                 break;
                             }
 
+                            //Version 2's 8 bytes leave the later fields 0; a later version's extra bytes are not read
                             CAPTURE_OPTIONS options;
-                            memcpy(&options, optionsData, sizeof(options));
+                            memset(&options, 0, sizeof(options));
+                            memcpy(&options, optionsData, optionsLength < sizeof(options) ? optionsLength : sizeof(options));
                             requestTimeoutMs = options.timeoutMs;
+                            requestFlags = options.flags;
                         }
                         else if(frameLength != 5 + sizeof(CAPTURE_REQUEST))
                         {
@@ -569,7 +653,15 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 
                         #ifdef SUPPORTS_COMPLEX_TRIGGER
 
-                            if(req->triggerType == 1) //Start complex trigger capture
+                            //A history capture (I16): the request's Edge, Complex or Fast trigger, every sample from arming
+                            if(requestFlags & CAPTURE_FLAG_HISTORY)
+                            {
+                                if(req->triggerType == 0)
+                                    started = StartCaptureHistory(req->frequency, req->preSamples, req->postSamples, (uint8_t*)&req->channels, req->channelCount, HISTORY_TRIGGER_EDGE, req->trigger, 1, req->inverted, req->captureMode);
+                                else if(req->triggerType == 1 || req->triggerType == 2)
+                                    started = StartCaptureHistory(req->frequency, req->preSamples, req->postSamples, (uint8_t*)&req->channels, req->channelCount, req->triggerType == 1 ? HISTORY_TRIGGER_COMPLEX : HISTORY_TRIGGER_FAST, req->trigger, req->count, req->triggerValue, req->captureMode);
+                            }
+                            else if(req->triggerType == 1) //Start complex trigger capture
                                 started = StartCaptureComplex(req->frequency, req->preSamples, req->postSamples, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->count, req->triggerValue, req->captureMode);
                             else if(req->triggerType == 2) //start fast trigger capture
                                 started = StartCaptureFast(req->frequency, req->preSamples, req->postSamples, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->count, req->triggerValue, req->captureMode);
@@ -580,7 +672,8 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 
                         #else
 
-                            if(req->triggerType == 1 || req->triggerType == 2)
+                            //History captures need the trigger pins GPIO0 and GPIO1, as Complex and Fast do (I16)
+                            if((requestFlags & CAPTURE_FLAG_HISTORY) || req->triggerType == 1 || req->triggerType == 2)
                             {
                                 sendResponse("CAPTURE_ERROR\n", fromWiFi);
                                 break;
@@ -880,11 +973,11 @@ int main()
         sleep_ms(1);
         
         //Overclock Powerrrr!
-        set_sys_clock_khz(400000, true);
-    
+        set_sys_clock_khz(NOMINAL_SYS_CLOCK_KHZ, true);
+
     #else
 
-        set_sys_clock_khz(200000, true);
+        set_sys_clock_khz(NOMINAL_SYS_CLOCK_KHZ, true);
 
     #endif
 
@@ -930,6 +1023,11 @@ int main()
         //Are we capturing?
         if(capturing)
         {
+            #ifdef SUPPORTS_COMPLEX_TRIGGER
+            //A history capture's watchdog (I16)
+            CaptureKeepAlive();
+            #endif
+
             //Is the PIO units still working?
             if(!IsCapturing())
             {
@@ -1144,6 +1242,13 @@ int main()
                     LED_ON();
                     blinkCount = 0;
                 }
+            }
+
+            //The USB host has closed the port: the next one finds the nominal clock (I15)
+            if(clockRevertPending)
+            {
+                clockRevertPending = false;
+                setSystemClockKhz(0);
             }
 
             processInput(); //Read incomming data

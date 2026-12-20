@@ -45,12 +45,19 @@
 //   pulses <n> <high_ns> <low_ns>
 //                            <n> pulses on pin 2, each high for <high_ns> ns and low for
 //                            <low_ns> ns after it; pin 2 then held low
+//   phase <half> <ms> <d1> <d2> <d3>
+//                            four square waves of one frequency on CH1-CH4, from hardware
+//                            timers, not the CPU: no jitter, and delays known exactly. Each
+//                            toggles every <half> counts of the bus clock (F_BUS_ACTUAL, 150 MHz:
+//                            6.667 ns a count), from low, for <ms> ms; CH2, CH3 and CH4 start
+//                            <d1>, <d2> and <d3> counts after CH1 (each less than 2 x <half>).
+//                            Then all 24 bits are low. For the walking sample grid (plan, I15)
 // Times are rounded to whole CPU cycles (1/F_CPU). A step shorter than MIN_STEP_NS is refused:
 // the loop cannot keep up.
 
 #include <Arduino.h>
 
-static const char* VERSION = "2";      // 2: the clock command
+static const char* VERSION = "3";      // 2: the clock command; 3: the phase command
 static const uint32_t MAX_RUN_MS = 5000;
 static const uint32_t MIN_STEP_NS = 50;
 
@@ -200,12 +207,57 @@ static void runPulses(uint32_t n, uint32_t highNs, uint32_t lowNs)
     __enable_irq();
 }
 
+// CH1-CH4's pins (19, 18, 14, 15) are QuadTimer 3's channels 0-3 at mux 1 (the core's pwm.c)
+static const uint8_t PHASE_PINS[4] = { 19, 18, 14, 15 };
+
+// Phase run: QuadTimer 3's channels count the bus clock and toggle their outputs each <half> counts,
+// all started together by ENBL; channel i starts delays[i] counts behind channel 0. Interrupts stay
+// on: the timers keep the time. The pins are GPIO again, low, afterwards
+static void runPhase(uint16_t half, uint32_t ms, const uint16_t delays[4])
+{
+    IMXRT_TMR_t* qt = &IMXRT_TMR3;
+    qt->ENBL = 0;
+
+    for(int i = 0; i < 4; i++)
+    {
+        qt->CH[i].CTRL = 0;
+        qt->CH[i].SCTRL = TMR_SCTRL_OEN | TMR_SCTRL_FORCE;      // Output enabled, forced low (VAL 0)
+        qt->CH[i].CSCTRL = 0;
+        qt->CH[i].LOAD = 0;
+        qt->CH[i].COMP1 = half - 1;
+        qt->CH[i].CMPLD1 = half - 1;
+        // Counting up from -delay, it reaches half - 1 delay counts after channel 0 does
+        qt->CH[i].CNTR = (uint16_t)(0u - delays[i]);
+        // Primary source the bus clock (PCS 8), count rising edges, reinitialise from LOAD at the
+        // compare (LENGTH), toggle the output at each compare (OUTMODE 3)
+        qt->CH[i].CTRL = TMR_CTRL_CM(1) | TMR_CTRL_PCS(8) | TMR_CTRL_LENGTH | TMR_CTRL_OUTMODE(3);
+        *(portConfigRegister(PHASE_PINS[i])) = 1;
+    }
+
+    qt->ENBL = 0xF;
+    delay(ms);
+    qt->ENBL = 0;
+
+    for(int i = 0; i < 4; i++)
+    {
+        qt->CH[i].CTRL = 0;
+        qt->CH[i].SCTRL = TMR_SCTRL_OEN | TMR_SCTRL_FORCE;
+        pinMode(PHASE_PINS[i], OUTPUT);
+        digitalWriteFast(PHASE_PINS[i], LOW);
+    }
+
+    qt->ENBL = 0xF;
+    setSignal(0);
+}
+
 static void handle(char* line)
 {
     char* cmd = strtok(line, " \t");
     char* a1 = strtok(NULL, " \t");
     char* a2 = strtok(NULL, " \t");
     char* a3 = strtok(NULL, " \t");
+    char* a4 = strtok(NULL, " \t");
+    char* a5 = strtok(NULL, " \t");
 
     if(!cmd)
         return;
@@ -281,6 +333,27 @@ static void handle(char* line)
             Serial.flush();
             runPulses(n, highNs, lowNs);
             Serial.printf("OK pulses %lu\n", (unsigned long)n);
+        }
+    }
+    else if(!strcmp(cmd, "phase") && a1 && a2 && a3 && a4 && a5)
+    {
+        uint32_t half = strtoul(a1, NULL, 10);
+        uint32_t ms = strtoul(a2, NULL, 10);
+        uint32_t d[3] = { strtoul(a3, NULL, 10), strtoul(a4, NULL, 10), strtoul(a5, NULL, 10) };
+
+        if(half < 2 || half > 32768 || ms == 0 || ms > MAX_RUN_MS || d[0] >= 2 * half || d[1] >= 2 * half || d[2] >= 2 * half)
+            Serial.printf("ERR phase: half period 2 to 32768 counts, run 1 to %lu ms, delays less than 2 x half\n",
+                          (unsigned long)MAX_RUN_MS);
+        else
+        {
+            uint16_t delays[4] = { 0, (uint16_t)d[0], (uint16_t)d[1], (uint16_t)d[2] };
+            Serial.flush();
+            runPhase((uint16_t)half, ms, delays);
+            // The clock made: F_BUS_ACTUAL / (2 x half), to a thousandth of a hertz
+            uint64_t milliHz = ((uint64_t)F_BUS_ACTUAL * 1000ull + half) / (2ull * half);
+            Serial.printf("OK phase %lu.%03lu Hz, %lu bus counts per half period at %lu Hz, delays %lu %lu %lu counts\n",
+                          (unsigned long)(milliHz / 1000), (unsigned long)(milliHz % 1000), (unsigned long)half,
+                          (unsigned long)F_BUS_ACTUAL, (unsigned long)d[0], (unsigned long)d[1], (unsigned long)d[2]);
         }
     }
     else

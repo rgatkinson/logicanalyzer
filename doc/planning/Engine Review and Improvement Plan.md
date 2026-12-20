@@ -2,12 +2,14 @@
 
 # Engine Review and Improvement Plan
 
-**Status, 2026-12-19:** under way. Phases 0 and 1 are done: Phase 1's "Done when" was met by a
+**Status, 2026-12-20:** under way. Phases 0 and 1 are done: Phase 1's "Done when" was met by a
 soak of 3,000 captures of the Teensy test signal (Phase 1, "Progress", step 17). In Phase 2, I9,
-I10 and I12 came with Phase 1, and I11 and I13 are done (steps 14, 18-21); its "Done when"
-(step 23) found a transfer stall in about one capture in eight, which is next.
-Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is open, and Bob has yet
-to agree I8's "no change" (step 13).
+I10 and I12 came with Phase 1, and I11 and I13 are done (steps 14, 18-21). Phase 2's "Done
+when" is met (steps 23 and 24, the second the fix of a transfer stall the first found). Phase
+3 is under way: I15 is done (step 25); I16 works on board 1 (step 26), and with I17's packing
+at 400 MS/s with channels 1-14; 24 channels stay at half the system clock (step 27).
+Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is open. I8 is closed
+with no change (step 13; Bob agreed, 2026-12-19).
 
 **Why:** Breadbox, Bob's Z80 emulator project, is to use five of these analysers (V6.0 boards
 with a Raspberry Pi Pico 2) to measure the timing of a Teensy 4.1's pins to within a few
@@ -1001,6 +1003,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       floating input mean anything; a reference must be connected when J1 is on external.
     - **Not checked:** which stepping board 1's RP2350 is, and the board's actual
       assembly against the design file.
+    - **Agreed by Bob, 2026-12-19:** no change; I8 is closed.
 14. **I11, part 1, 2026-12-19: the driver's reads and checks** (F38, F43, F44, F45, F52, F55,
     F61), in `SharedDriver/LogicAnalyzerDriver.cs` and `MultiAnalyzerDriver.cs`. Built
     (SharedDriver and CLCapture, no new warnings); run through CLCapture on board 1, below.
@@ -1404,6 +1407,244 @@ matter for blast captures. For the other modes, measure them with the test sourc
       the run. Not yet diagnosed: next, a scratch script on the raw protocol, to count the
       bytes that arrive before the stall. The serial port's own message, which hides that
       count, should also become the driver's "Timed out waiting for N of M bytes".
+24. **The transfer stall, found and fixed, 2026-12-19** (`SharedDriver/LogicAnalyzerDriver.cs`;
+    scratch tools in `%TEMP%\la-tools`: `stall_probe.py`, `pysub.py`, and the C# programs
+    `stallnet` and `stoptest`).
+    - **What is lost:** `ReadExactly` now says how far a stalled transfer got ("Timed out
+      after N of M bytes, K waiting at the port"). In a five-minute monitor run, 19 of 139
+      failed: 15 stopped 24 bytes short of the 100,001 of samples and stamp count, 4 stopped
+      88 short, nothing was waiting, and the 40-byte status block never came. So the reply's
+      last 64 or 128 bytes, one or two full-speed USB packets, were missing. They are lost for
+      good: after a stall, an ID request is answered at once with nothing before its reply.
+      The firmware's `cdc_transfer` cannot drop data (it waits for room in TinyUSB's FIFO).
+    - **Not the board, not the Teensy:** the same capture on the raw protocol from Python
+      (pyserial) never lost a byte. That held with the port opened before or during the
+      Teensy's timed run; the capture 0.0-1.0 s into the run; CLCapture's ID and INFO first;
+      .NET's 1 MB buffers, read timeouts, event mask and a WaitCommEvent thread copied in; and
+      run as a separate process. In all, more than 1,000 captures.
+    - **The cause:** the wait for the reply to begin. The driver polled `BytesToRead` every 10
+      ms with no read waiting; a blast on a running clock begins its reply at once, and it
+      piles up in Windows' USB serial driver until the first read. Measured interleaved in a
+      scratch C# program, the driver's reads with System.IO.Ports lost the tail in 15 of 150
+      captures when polled first, and in none of 150 with the first read already waiting.
+      With a Win32 reader of its own, polled first: 4 of 100 (small reads) and 3 of 100
+      (pyserial-style batch reads); not polled: 0 of 100 and 0 of 310. System.IO.Ports with
+      one read for the whole reply, polled first: 10 of 100. pyserial waits by reading, which
+      is why it never lost any. Where exactly the packets go below the read was not found;
+      no USB capture tool is installed here.
+    - **The fix:** over USB, `WaitForReply` waits by reading the reply's first byte, in reads
+      of `ReplyWaitSliceMs` (100 ms) between looks at whether the capture was stopped, and
+      `ReadCapture` takes the sample count as that byte and three more. The network path
+      still looks without reading. A byte read after a stop is still returned and the reply
+      read to its end, as before. `StopCapture` with the extensions now lets the read task
+      finish before it sends the cancel byte, since a waiting read would otherwise take the
+      first byte of CAPTURE_CANCELLED.
+    - **Checked on board 1:** the same ten-minute monitor run, 449 of 449 within limits, no
+      failures (before: 242 of 279); clock 3,999,994.198 Hz mean, worst period 5.00 ns from
+      nominal. `stoptest` (the driver itself, Teensy idle): 40 rounds of an Edge capture
+      stopped 0-1,000 ms after starting and then a capture that fires at once, all passed,
+      `StopCapture` 5-115 ms (median 53), so always the CAPTURE_CANCELLED path, never the
+      fallback; on the stock protocol, 8 rounds, all passed, 2.02 s each (the reopening).
+      The earlier scratch suites, rerun: `driver_test.py` 8 of 8, `driver_test_stamps.py` 5
+      of 5, `clcapture_fixes.py` 14 of 14, `clcapture_breadbox.py` 5 of 5, `vcd_test.py` 4 of
+      4, `clock_test.py` 2 of 2. Not covered: Linux and macOS, whose System.IO.Ports is
+      different code; the network path, unchanged; the GUI, which uses the same driver.
+    - **Phase 2's "Done when" is met:** captures per minute measured before and after (step
+      23), and the unattended CLK monitor ran ten minutes with every capture within limits.
+25. **I15, 2026-12-20: the walking sample grid** (Phase 3). The system clock is set at run time
+    by a new command, not chosen at build time, so that a script picks it per board without
+    flashing.
+    - **The firmware** (`LogicAnalyzer.c`, `LogicAnalyzer_Structs.h`), protocol version 3:
+      - **0x42, set clock:** a u32 clock in kHz, little-endian (0: nominal), answered
+        `CLOCK:<Hz>` or `ERR_CLOCK`. It takes 3/4 of the nominal to the nominal (300-400 MHz
+        on the Turbo build): never faster, since the core voltage and flash timing are set for
+        the nominal. The PLL must make it exactly: 399 MHz is 12 MHz × 133 / 4 (VCO 1,596 MHz);
+        398 MHz cannot be made. Builds with the CYW43 (Pico W) refuse it: their SPI clock is
+        divided from the system clock once, at start. The SDK runs the system clock from the
+        USB PLL while it relocks, and keeps the peripheral clock on the USB PLL, so USB and the
+        timer carry on; the PIO's dividers already come from `clock_get_hz(clk_sys)`.
+      - **Back to nominal when the host leaves:** DTR dropping (the port closed) sets a flag,
+        and the idle loop restores the nominal clock, so the next host, upstream's software
+        perhaps, finds the board as it starts (Decision 2).
+      - **The ID reply's rates follow the clock:** `FREQ` and `BLASTFREQ` are upstream's
+        constants scaled by the clock now running, the same at the nominal clock (199,500,000
+        and 399,000,000 at 399 MHz). INFO adds `SYSCLK_MIN` and `SYSCLK_MAX`.
+    - **The driver** (`SetSystemClock(hz)`, protocol 3, over USB, not while capturing): sends
+      0x42, then asks for the ID again, so that `MaxFrequency` and `BlastFrequency`, which
+      `ValidateSettings` checks, are the new clock's. `BreadboxInfo` gains the range.
+      **CLCapture** `--sysclk HZ` sets it before the rates are checked (the blast rate is then
+      the clock itself); `tools/la_clk_monitor.py --sysclk` passes it on. The harness knows
+      protocol 3.
+    - **A source of known delays:** `tools/teensy_signal` version 3 adds `phase <half> <ms> <d1>
+      <d2> <d3>`: CH1-CH4's pins are QuadTimer 3's four channels (the core's `pwm.c`), which
+      count the 150 MHz bus clock, toggle every `half` counts and start together; CH2-CH4 start
+      d1-d3 counts (6.667 ns each) after CH1. No CPU timing, so no jitter. Flashed to Teensy
+      2130948.
+    - **Checked on board 1** (scratch firmware built from this source):
+      - `i15_clock.py` (raw protocol): 17 of 17, among them INFO's range, 399 MHz set, the ID
+        rates following, a 399 MS/s blast whose status block says 399 MHz and one cycle per
+        sample, 400 MS/s refused at 399 MHz, 401, 299 and 398 MHz refused with the clock left
+        as it was, a malformed frame refused, 0 for nominal, and 400 MHz again once the port
+        had closed. CLCapture `--sysclk`: 398 and 401 MHz refused with the range, `--stock`
+        refused, a 9.975 MS/s capture (399 / 40) made. The clock monitor at 399 MHz: 30 of 30.
+      - **The ladder** (`i15_phase.py`): `phase 18` is 4,166,666.7 Hz, a period of exactly 96
+        samples at 400 MS/s and 95.76 at 399 MS/s, measured as 96.0000 and 95.7601. 20 blasts
+        of 50,000 samples at each clock, interleaved, per setting; each value a capture's mean
+        delay after CH1 over its ~500 edges:
+
+        | Delay set | 400 MHz: mean, sd, range (ns) | 399 MHz: mean, sd (ns) | 399, less the 0 offset |
+        |---|---|---|---|
+        | CH2 0 | -0.17, 0.36, -1.24 to 0 | -0.11, 0.018 | (offset) |
+        | CH3 0 | -0.36, 0.72, -2.43 to 0 | -0.71, 0.023 | (offset) |
+        | CH4 0 | 0.19, 0.41, 0 to 1.28 | 0.11, 0.022 | (offset) |
+        | CH2 6.667 | 6.58, 1.04, 5.0 to 7.5 | 6.87, 0.016 | 6.98 |
+        | CH3 13.333 | 12.61, 0.26, 12.5 to 13.42 | 12.58, 0.013 | 13.29 |
+        | CH4 20.000 | 20.17, 0.44, 20.0 to 21.85 | 20.23, 0.018 | 20.11 |
+        | CH2 26.667 | 26.30, 1.10, 25.0 to 27.5 | 26.62, 0.016 | 26.73 |
+        | CH3 33.333 | 32.62, 0.35, 32.5 to 34.07 | 32.66, 0.020 | 33.37 |
+        | CH4 40.000 | 40.20, 0.45, 40.0 to 41.75 | 40.21, 0.021 | 40.10 |
+
+        (rising edges; falling edges alike, their corrected delays 6.63, 13.38, 20.05, 26.72,
+        33.38 and 40.01 ns.) At 400 MHz a capture's delay is a whole number of 2.5 ns samples,
+        or nearly, and which one changes from capture to capture: an error of up to 1.25 ns
+        in any one capture. At 399 MHz a capture's delay repeats to 0.02 ns, and less each
+        channel's own offset (its pin's and its input's delay, up to 1 ns, which 400 MHz
+        cannot see) is within 0.11 ns of the true delay, but for the first, 0.31 ns.
+      - **Why finer than the quarter sample foreseen:** the resolution is set by the clock
+        measured, not by the analyser alone. A period of 95.76 samples walks the phase through
+        25 positions; Breadbox's 4 MHz CLK at 399 MHz (99.75 samples) walks through only 4, a
+        quarter sample (0.63 ns), unless its own jitter dithers it. No other clock near 400 MHz
+        does better for 4 MHz: with the SDK's PLL settings the nearest are 396 (99 samples,
+        no walk) and 393 MHz (98.25, again quarters).
+      - **The Teensy's CPU-timed clock** (`i15_measure.py`, 30 captures at each clock) could
+        not show this: its duty cycle and its CH21 delay change from run to run by whole CPU
+        cycles (1.67 ns), so the spread over captures was the source's at both clocks. At 400
+        MHz the duty readings sat on half-sample steps (0.495, 0.500, 0.510, 0.515); at 399 MHz
+        they fell between, in clusters a CPU cycle apart.
+    - **Board 1 afterwards:** see step 26. The driver uses 0x42 only at protocol 3, and its
+      stall fix (step 24) works with either protocol.
+26. **I16, 2026-12-20: history captures, working on the board, capped at half the system
+    clock** (Phase 3).
+    - **The design** (`LogicAnalyzer_Capture.c`, `StartCaptureHistory`; `LogicAnalyzer.pio`,
+      `HISTORY_CAPTURE`): a one-instruction program, `in pins 32` from GPIO0, samples every
+      state machine cycle (up to half the system clock, below) into the ping-pong ring from
+      arming, so every sample also holds GPIO0 (trigger output) and GPIO1 (trigger input). The
+      trigger is the request's Edge (a new five-instruction program in RAM that waits for the
+      line inactive, then active, then raises GPIO0), Complex or Fast (their programs, which
+      already raise GPIO0; Fast's fills PIO0, so its capture runs in PIO1, as
+      `StartCaptureFast`'s does).
+      GPIO1's rising edge interrupts the CPU, which watches the DMA's write address until the
+      post-trigger samples and 1,024 more are written, then stops the state machine (bounded:
+      post-trigger samples must take at most 5 ms). `GetBuffer` finds the trigger in the data:
+      the start of GPIO1's run of set samples, then back up to 32 samples to where the edge or
+      pattern itself began (so F62's delay constants play no part), and places pre + post
+      around it; `validPreSamples` counts back from it. The ring keeps 4,096 samples spare for
+      the interrupt's latency. The samples run from GPIO0, so 8-channel mode holds channels
+      1-6 and 16-channel mode 1-14; 24-channel mode, all.
+    - **Requested by** a `flags` word appended to `CAPTURE_OPTIONS` (12 bytes; version 2's 8
+      are still taken, the later fields 0): `CAPTURE_FLAG_HISTORY` with trigger type 0, 1 or 2.
+      Refused: other trigger types, channels beyond the mode's width, pre + post beyond the
+      ring less 4,096, a rate above half the system clock, post-trigger samples over 5 ms, an
+      edge on the trigger input.
+    - **On board 1, the first build hung it** (2026-12-20, about 00:20): the first history
+      request (Edge on CH11, 24 channels, 400 MS/s) left the board enumerated but answering no
+      USB request ("Cannot configure port ... semaphore timeout"), before the Teensy's counter
+      had been started. It needs unplugging; nothing here can reset it (the J-Link on COM7 is
+      not to be used). Two causes are possible, and the build now guards against both, but
+      neither is confirmed:
+      - the trigger interrupt, enabled before sampling started, firing at once (GPIO1 rising as
+        the pins were set up): its handler waits for DMA progress that could not come, with
+        USB's interrupt held off. Now the interrupt is enabled only once the ring runs, ignored
+        unless the trigger output itself is high, and its wait bounded at 10 ms;
+      - the ring at one transfer per cycle, for as long as the capture is armed, starving the
+        CPU's access to USB and the timer (no other capture type runs the DMA at that rate for
+        long). Now the DMA keeps no bus priority in this mode, and a ring that falls behind
+        shows as an overrun.
+      And while a history capture runs, the watchdog is armed (1 s, fed by the main loop on
+      every pass, `CaptureKeepAlive`), so a hang restarts the board instead.
+    - **The driver and CLCapture side:** `CaptureSession.History`; the driver's
+      `SupportsHistory`, `GetHistoryCaptureMode`, `GetHistoryLimits` and
+      `GetHistoryMaxPostSamples`; the 12-byte options with `CAPTURE_FLAG_HISTORY`; a history
+      branch in `ValidateSettings`; and CLCapture's `--history`, which checks the same
+      conditions and gives a message for each.
+    - **On board 1, after Bob replugged it (2026-12-20),** with the guarded build flashed:
+      - **No hang.** `%TEMP%\la-tools\i16_test.py`: cancel, timeout, all seven refusals and
+        8-byte options passed. Its data cases asked the Teensy for 50 ns Gray steps, its floor,
+        which it actually makes every 66.67 ns (40 of its cycles), so they failed at both rates
+        by a factor of 4/3. The `soak --signal` steps (500 ns) are right: 40 of 40 ordinary
+        captures, blast at 400 MS/s among them. At 500 ns (`i16_test_500.py`) the 100 MS/s case
+        passed (1,199 edges, 50.0001 samples a step, every edge within 0.9 samples, trigger
+        exact).
+      - **The rate it keeps up with** (`i16_rates.py`, Edge on CH11 in 24 channels and on CH6
+        in 8, 3 captures each): 400 MS/s, 0 of 6, every one an overrun; 333.3 MS/s, 2 of 6;
+        266.7, 200 and 133.3 MS/s, 6 of 6 each, every edge within 1.4 samples of its schedule.
+        At one sample per cycle the ring's DMA has no slack to catch up after any stall (the
+        hand-overs between its channels, the CPU on the bus at no DMA priority), so 400 MS/s,
+        I16's headline gain, is not reached. See I17, and the "For I16" note in I3's progress.
+      - **Bob's call (2026-12-20): cap now, then I17.** The firmware (`StartCaptureHistory`),
+        the driver (`ValidateSettings`) and CLCapture refuse a history capture above half the
+        system clock, the device's FREQ (200 MS/s at 400 MHz), which leaves the DMA a free
+        cycle per sample. Then I17's packing is to try for 400 MS/s with 14 channels or fewer;
+        24 channels stay capped.
+      - **Found and fixed:** `StartCaptureHistory` did not clear `timestampIndex`, so a history
+        capture sent the previous measured capture's burst stamps, and the driver rejected it
+        ("The device sent 5 burst stamps; 0 were expected"), as blast once did (F7).
+      - **CLCapture `--history`** (`%TEMP%\la-tools\clcapture_history.py`, through the driver,
+        200 MS/s, the CSV checked sample by sample): 9 of 9. Edge rising and falling on CH11 in
+        24 channels, on CH11 with 14 channels (16-channel mode) and on CH6 with 6 (8-channel
+        mode), each trigger at sample `pre`, every edge within 0.9 samples; and refusals of a
+        Blast trigger, `--stock`, 10,000 post-trigger samples at 1 MS/s, 400,000,001 samples/s
+        and 95,000 samples, each with its message. With the cap: 10 of 10, 200,000,001 and
+        400,000,000 samples/s refused in place of 400,000,001.
+      - **`i16_test_500.py` with the cap,** its data cases moved to 200 MS/s and its refusal to
+        200,000,001: 30 of 30 over 3 rounds (Edge rising and falling, Complex and Fast in 24
+        channels; Edge in 16- and 8-channel modes; 100 MS/s; cancel; timeout; seven refusals;
+        8-byte options). Its first run gave 27: the falling Edge failed each time because the
+        test left the Teensy's lines at its previous run's last count (CH11 high), so the
+        counter's restart from 0 was itself a falling edge, which the capture found exactly;
+        the test now idles the Teensy before each case.
+      - **A soak at 200 MS/s** (`i16_test_500.py`, 40 rounds): 252 of 252, 240 of them data
+        captures, none with an overrun, every edge within 1.34 samples.
+      - **Steps 24 and 25 rerun on this build:** `driver_test` 8/8, `driver_test_stamps` 5/5,
+        `clcapture_fixes` 14/14, `clcapture_breadbox` 5/5 (once its check accepted protocol 3),
+        `vcd_test` 4/4, `clock_test` 2/2, `i15_clock.py` 17/17, `stoptest` 40 Breadbox rounds
+        and 8 stock, 0 failures.
+      - Board 1 runs this build (`%TEMP%\la-tools\fw-i16\build\LogicAnalyzer.uf2`, the working
+        tree's firmware, with the cap), Bob agreeing to keep it (2026-12-20);
+        `%TEMP%\la-tools\fw-prod-current.uf2` is the production image of before.
+27. **I17 for history captures, 2026-12-20: 8- and 16-channel samples packed, 400 MS/s with
+    channels 1-14** (Phase 3).
+    - **The change** (`LogicAnalyzer_Capture.c`): the history capture program moves to RAM, as
+      its Edge trigger is (`HISTORY_CAPTURE_program_instructions`; the I16 program in
+      `LogicAnalyzer.pio` is gone again), its IN's bit count set per capture to the mode's
+      width (8, 16 or 32), shifting right into 32-bit autopushes, so that each word holds 4, 2
+      or 1 samples, the first in its lowest bits and so first in memory: the buffer's layout is
+      the unpacked one, and `GetBuffer`, `historyRaw` and `historyPlaceTrigger` are unchanged.
+      The ring's DMA moves 32-bit words in every mode: `configureCaptureDMAs` is split, its
+      channel set-up now `configureRingDMAs(size, count)`, which history calls with words.
+      `find_capture_tail` counts a history ring in words and turns the last word into its last
+      sample (`historySamplesPerWord`); the trigger interrupt counts the ring in samples rather
+      than in `transferCount`. Samples still in the shift register when the capture stops are
+      lost, as samples still in the FIFO always were; they come after the tail.
+    - **The limit:** a word every second cycle at most, as measured in step 26. So 24-channel
+      history captures stay at up to half the system clock, and 8- and 16-channel ones go up to
+      the system clock, in the firmware (`StartCaptureHistory`), the driver
+      (`GetHistoryMaxFrequency`, used by `ValidateSettings`) and CLCapture, whose message says
+      "above 200000000, channels 1-14 only". I17's other half, packing the ordinary 8- and
+      16-channel captures, is not done: they run at up to half the system clock already.
+    - **On board 1** (`%TEMP%\la-tools\i17_test.py`, raw protocol, 500 ns Gray steps, 3
+      rounds): 66 of 66. At 400, 333.3, 200 and 100 MS/s, with 14 channels: Edge rising and
+      falling on CH11, Complex and Fast on CH9-CH12 = 6; with 6 channels: Edge on CH6. None
+      with an overrun, every trigger at `pre`, every edge within 2.07 samples (at 400 MS/s,
+      5.2 ns). And 24 channels at 200 MS/s; refusals of 24 channels at 200,000,001 samples/s
+      and of 14 and 6 at 400,000,001.
+    - **CLCapture `--history`** (`clcapture_history.py`, refusals moved to 24 channels): 13 of
+      13, with 400 MS/s captures of 14 and of 6 channels added.
+    - **Then, since every ring capture now goes through `configureRingDMAs`**
+      (`%TEMP%\la-tools\regress_i17.sh`): the checks of steps 24 and 25 as in step 26, all
+      passing again; `soak --signal`, 100 of 100 ordinary captures; `i16_test_500.py`, 30 of
+      30; and `i17_test.py` over 15 rounds, 318 of 318 (300 packed captures at 400, 333.3, 200
+      and 100 MS/s, 15 of 24 channels at 200 MS/s, and the refusals), none with an overrun.
 
 **Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
 repository must not build with files from the Breadbox repository. Today it does, in three
@@ -1420,9 +1661,8 @@ places:
 - **Done when** captures per minute have been measured before and after, and a script
   captures and analyses the Teensy's CLK unattended.
 - **Progress** is recorded with Phase 1's, under "Progress": I10 (step 8), I12 (step 9) and I9
-  (step 10) came with Phase 1; I11 is steps 14 and 18; I13 is steps 19-21. Left for the "Done
-  when": captures per minute, before and after, and a script that captures and analyses the
-  Teensy's CLK unattended.
+  (step 10) came with Phase 1; I11 is steps 14 and 18; I13 is steps 19-21. The "Done when" is
+  met: steps 23 and 24.
 
 ### Phase 3: capability (I14-I22)
 

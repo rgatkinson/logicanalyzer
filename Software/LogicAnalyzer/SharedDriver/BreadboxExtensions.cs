@@ -11,6 +11,11 @@ namespace SharedDriver
     {
         public int Protocol { get; set; }
         public uint SystemClockHz { get; set; }
+
+        // The range LogicAnalyzerDriver.SetSystemClock may set (protocol 3, I15); 0 when the board does not say
+        public uint SystemClockMinHz { get; set; }
+        public uint SystemClockMaxHz { get; set; }
+
         public string? Serial { get; set; }
         public double? TemperatureC { get; set; }
     }

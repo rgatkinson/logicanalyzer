@@ -22,6 +22,10 @@
 # in timed runs, so each capture starts a run of `clock <nominal> 1000` first. Breadbox's own
 # CLK runs all the time and needs no --signal.
 #
+# --sysclk HZ: CLCapture sets the board's system clock (plan, I15) for each capture, e.g.
+# 399000000 with --rate 399000000, so that the sample grid walks against a 4 MHz clock; the
+# blast rate is then the system clock itself.
+#
 # A capture passes if the clock is within --max-ppm of nominal and every period within
 # --max-period-error-ns of nominal; the log says which failed. Exit status: 0 if every capture
 # was made and passed, 1 otherwise, 2 if the monitor itself could not start.
@@ -81,6 +85,8 @@ def one_capture(args, out_csv):
     trigger = f"TriggerType:{'Blast' if blast else 'Edge'},Channel:{args.channel},Value:1"
     cmd = [str(h.CLCAPTURE_EXE), "capture", port, str(args.rate), f"{args.channel}:CLK", "0" if blast else str(args.pre),
            str(args.samples), trigger, out_csv, "--json", "--timeout", str(args.timeout_ms)]
+    if args.sysclk:
+        cmd += ["--sysclk", str(args.sysclk)]
     signal = None
     if args.signal:
         signal = h.SignalSource(args.signal)
@@ -139,7 +145,12 @@ def main(argv=None):
     p.add_argument("--max-period-error-ns", type=float, default=10, help="allowed error of any one period, ns (default 10)")
     p.add_argument("--log", help="append one JSON line per capture here (default: only print)")
     p.add_argument("--signal", metavar="SERIAL", help="the test Teensy's USB serial number (see the header)")
+    p.add_argument("--sysclk", type=int, default=0, help="the board's system clock for each capture, Hz (see the header; 0: leave it)")
     args = p.parse_args(argv)
+    if args.sysclk:
+        if args.rate > args.sysclk:
+            p.error("--rate cannot be above --sysclk")
+        args.blast_rate = args.sysclk
     if not args.count and not args.minutes:
         p.error("give --count or --minutes")
     if not h.CLCAPTURE_EXE.exists():
