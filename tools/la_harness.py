@@ -310,8 +310,11 @@ CMD_BREADBOX_INFO = 0x40
 CMD_BREADBOX_CAPTURE = 0x41
 CMD_BREADBOX_SET_CLOCK = 0x42   # Protocol 3 (I15): u32 kHz, little-endian; replies CLOCK:<Hz> or ERR_CLOCK
 
-BREADBOX_PROTOCOL_VERSION = 4
+BREADBOX_PROTOCOL_VERSION = 5
 CAPTURE_FLAG_FIND_TRIGGER = 0x00000002  # Protocol 4 (I21): CAPTURE_OPTIONS' flags, the trigger found in the samples
+CAPTURE_FLAG_RLE = 0x00000004           # Protocol 5 (I18): the samples may be sent as runs (decode_runs)
+SAMPLE_ENCODING_RAW = 0
+SAMPLE_ENCODING_RLE = 1
 
 # STATUS_BLOCK: natural alignment, little-endian. Version 1 has these fields (36 bytes); version 2
 # appends `flags` (40 bytes). A later version may only append fields, so a block is read by its
@@ -323,7 +326,7 @@ STATUS_FLAG_TIMEOUT = 0x00000001
 STATUS_FLAG_TAIL_UNKNOWN = 0x00000002
 STATUS_FLAG_TRIGGER_NOT_FOUND = 0x00000004  # Protocol 4 (I21)
 OVERRUN_STATES = {0: "none", 1: "detected", 2: "unknown"}
-BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256 = 256 + 16  # As in LogicAnalyzer_Capture.c
+BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256 = 256 + 64  # As in LogicAnalyzer_Capture.c
 TEMPERATURE_NOT_READ = -32768
 
 
@@ -332,6 +335,36 @@ def capture_options(timeout_ms=0, length=8):
     the length the options declare; a wrong one is for the fuzz test."""
     import struct
     return struct.pack("<HHI", length, 0, timeout_ms)
+
+
+def decode_runs(data, count, bytes_per_sample):
+    """The samples' bytes from CAPTURE_FLAG_RLE's runs (LogicAnalyzer_Structs.h, I18): each run is a
+    sample of bytes_per_sample bytes, then the run's length less one as a LEB128 varint. The runs
+    must give exactly `count` samples and use every byte."""
+    out = bytearray()
+    i, samples = 0, 0
+    while i < len(data):
+        if i + bytes_per_sample > len(data):
+            raise HarnessError(f"runs end inside a sample, at byte {i} of {len(data)}")
+        value = data[i:i + bytes_per_sample]
+        i += bytes_per_sample
+        more, shift = 0, 0
+        while True:
+            if i >= len(data) or shift > 28:
+                raise HarnessError(f"a run's length is cut off or too long, at byte {i} of {len(data)}")
+            b = data[i]
+            i += 1
+            more |= (b & 0x7F) << shift
+            shift += 7
+            if not b & 0x80:
+                break
+        samples += more + 1
+        if samples > count:
+            raise HarnessError(f"runs give more than the {count} samples announced")
+        out += value * (more + 1)
+    if samples != count:
+        raise HarnessError(f"runs give {samples} samples; {count} were announced")
+    return bytes(out)
 
 
 def parse_status_block(raw):
@@ -421,9 +454,11 @@ def direct_capture(port, payload, timeout, with_status, options=b""):
         return capture_on(sp, payload, timeout, with_status, options)
 
 
-def capture_on(sp, payload, timeout, with_status, options=b"", trailing_wait=0.5):
+def capture_on(sp, payload, timeout, with_status, options=b"", trailing_wait=0.5, rle=False):
     """direct_capture on a port already open. trailing_wait is how long to wait for bytes after
-    the reply's end: 0 takes only those already received."""
+    the reply's end: 0 takes only those already received. rle: the options ask CAPTURE_FLAG_RLE, so
+    samples come after an encoding byte, perhaps as runs (decoded here; `encoding` and
+    `encoded_bytes` in the result say how they came)."""
     import struct
     bytes_per_sample = {0: 1, 1: 2, 2: 4}[payload[47]]
     command = bytes([CMD_BREADBOX_CAPTURE]) + payload[1:] + options if with_status else payload
@@ -441,7 +476,19 @@ def capture_on(sp, payload, timeout, with_status, options=b"", trailing_wait=0.5
         raise HarnessError(f"no data within {timeout} s; cancelled")
     sp.timeout = 3
     count = struct.unpack("<I", head)[0]
-    samples = read_exact(sp, count * bytes_per_sample)
+    encoding, encoded_bytes = None, None
+    if rle and count:
+        encoding = read_exact(sp, 1)
+        encoding = encoding[0] if encoding else None
+        if encoding == SAMPLE_ENCODING_RLE:
+            encoded_bytes = struct.unpack("<I", read_exact(sp, 4))[0]
+            samples = decode_runs(read_exact(sp, encoded_bytes), count, bytes_per_sample)
+        elif encoding == SAMPLE_ENCODING_RAW:
+            samples = read_exact(sp, count * bytes_per_sample)
+        else:
+            raise HarnessError(f"sample encoding {encoding}")
+    else:
+        samples = read_exact(sp, count * bytes_per_sample)
     stamp_count = read_exact(sp, 1)
     if len(samples) != count * bytes_per_sample or not stamp_count:
         raise HarnessError(f"{count} samples announced; {len(samples)} bytes of samples and "
@@ -463,7 +510,7 @@ def capture_on(sp, payload, timeout, with_status, options=b"", trailing_wait=0.5
     trailing = sp.read(65536) if trailing_wait else sp.read(sp.in_waiting)
     sp.timeout = 3  # Not left at trailing_wait: 0 would make the caller's next reads return at once
     return dict(count=count, samples=samples, bytes_per_sample=bytes_per_sample, stamp_count=stamp_count, stamps=stamps,
-                status=status, trailing=trailing, seconds=seconds)
+                status=status, trailing=trailing, seconds=seconds, encoding=encoding, encoded_bytes=encoded_bytes)
 
 
 def cancel_armed(sp, breadbox):

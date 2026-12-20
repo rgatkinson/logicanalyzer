@@ -60,9 +60,15 @@ static uint32_t blastDrainSink;
 //this (I3). Near one sample per clock the FIFO's 8 entries barely cover the hand-over to the drain
 //channel, so the state machine can stall after the last sample. Measured on a Pico 2 at 400 MHz: the
 //flag was set on every capture at a divider of 1, where cycle counting showed the capture itself never
-//stalled, and sporadically at 1 + 1/256 and 1 + 2/256. It never was at 380 MS/s (1 + 13/256) or
-//below. 1 + 16/256 (about 376 MS/s at 400 MHz) leaves a margin over the steps where it was.
-#define BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256 (256 + 16)
+//stalled, and sporadically at 1 + 1/256 and 1 + 2/256. 1 + 16/256 was chosen first; then, 2026-12-20,
+//thousands of short 8-channel blasts of a 4 MHz clock showed the false flag, the samples intact, in
+//about 0.3 % of captures at 1 + 17/256 and 1 + 20/256, 0.13 % at 1 + 24/256, 0.07 % at 1 + 28/256,
+//none at 1 + 32/256 (8,000 captures), but 2 in 7,500 at 1 + 36/256: the rate falls with the divider
+//but is not zero where a few thousand captures happen to show none. None at 1 + 40/256 (4,000),
+//1 + 44/256 or 1 + 52/256 (3,000 each), nor at 1 + 64/256 (43,000). 1 + 64/256 (320 MS/s at
+//400 MHz) keeps well clear of the last divider where it was seen; between it and 1 a blast's flag
+//is reported unknown.
+#define BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256 (256 + 64)
 
 //Static information of the current capture
 static bool captureFinished;
@@ -2021,6 +2027,88 @@ void GetCaptureStatus(CAPTURE_STATUS* status)
     }
 }
 
+//Tables that reorder a raw sample's bits into the order of the channels asked for, a byte of the sample at a time: the
+//reordered sample is the OR of reorderTable[b][byte b of the raw sample] over its bytes (I18)
+static uint32_t reorderTable[4][256];
+
+//Reorders count raw samples, from index start in a ring of maxSize, into channel order in place: the request's channel
+//i to bit i, and the trigger pin's inversion undone. Looking each byte up in tables built for the capture takes a few
+//cycles a sample, where moving each channel's bit in turn took about a microsecond a sample for 24 channels (I18)
+static void reorderSamples(uint32_t start, uint32_t count, uint32_t maxSize, uint8_t inputBase)
+{
+    uint32_t bytesPerSample = lastCaptureMode == MODE_8_CHANNEL ? 1 : (lastCaptureMode == MODE_16_CHANNEL ? 2 : 4);
+
+    //If the trigger pin's input was inverted (a rising-edge blast or a falling-edge simple capture), invert its samples
+    //back (not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
+    uint32_t invertMask = 0;
+
+    if(lastTriggerPinInverted && lastTriggerPin >= inputBase)
+        invertMask = 1u << (lastTriggerPin - inputBase);
+
+    //Raw bit r is the pin inputBase + r. A channel whose pin is beyond the sample's width reads 0, as before
+    memset(reorderTable, 0, bytesPerSample * sizeof(reorderTable[0]));
+
+    for(uint8_t pin = 0; pin < lastCapturePinCount; pin++)
+    {
+        uint32_t raw = (uint32_t)(lastCapturePins[pin] - inputBase);
+
+        if(raw >= bytesPerSample * 8)
+            continue;
+
+        for(uint32_t value = 0; value < 256; value++)
+            if(value & (1u << (raw & 7)))
+                reorderTable[raw >> 3][value] |= 1u << pin;
+    }
+
+    uint32_t pos = start;
+
+    switch(lastCaptureMode)
+    {
+        case MODE_24_CHANNEL:
+            {
+                uint32_t* buffer = (uint32_t*)captureBuffer;
+
+                for(uint32_t i = 0; i < count; i++)
+                {
+                    uint32_t v = buffer[pos] ^ invertMask;
+                    buffer[pos] = reorderTable[0][v & 0xFF] | reorderTable[1][(v >> 8) & 0xFF] | reorderTable[2][(v >> 16) & 0xFF] | reorderTable[3][v >> 24];
+
+                    if(++pos >= maxSize)
+                        pos = 0;
+                }
+            }
+            break;
+        case MODE_16_CHANNEL:
+            {
+                uint16_t* buffer = (uint16_t*)captureBuffer;
+
+                for(uint32_t i = 0; i < count; i++)
+                {
+                    uint32_t v = buffer[pos] ^ invertMask;
+                    buffer[pos] = (uint16_t)(reorderTable[0][v & 0xFF] | reorderTable[1][(v >> 8) & 0xFF]);
+
+                    if(++pos >= maxSize)
+                        pos = 0;
+                }
+            }
+            break;
+        case MODE_8_CHANNEL:
+            {
+                uint8_t* buffer = (uint8_t*)captureBuffer;
+
+                for(uint32_t i = 0; i < count; i++)
+                {
+                    uint32_t v = buffer[pos] ^ invertMask;
+                    buffer[pos] = (uint8_t)reorderTable[0][v & 0xFF];
+
+                    if(++pos >= maxSize)
+                        pos = 0;
+                }
+            }
+            break;
+    }
+}
+
 uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* captureMode)
 {
     //Compute total sample count
@@ -2076,123 +2164,9 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
         else
             lastStartPosition = captureStartPosition(lastTail, totalSamples, maxSize);
 
-        uint32_t currentPos = lastStartPosition;
+        //Sort channels (reorder captured bits based on the channels requested)
+        reorderSamples(lastStartPosition, totalSamples, maxSize, inputBase);
 
-        switch(lastCaptureMode)
-        {
-            case MODE_24_CHANNEL:
-                {
-                    uint32_t oldValue;
-                    uint32_t newValue;
-                    uint32_t* buffer = (uint32_t*)captureBuffer;
-                    uint8_t lastPin = 0;
-                    uint32_t invertMask = 0;
-
-                    //If the trigger pin's input was inverted (a rising-edge blast or a falling-edge simple capture), invert
-                    //its samples back (not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
-                    if(lastTriggerPinInverted && lastTriggerPin >= inputBase)
-                        invertMask = 1 << (lastTriggerPin - inputBase);
-
-                    //Sort channels
-                    //(reorder captured bits based on the channels requested)
-                    for(uint32_t buc = 0; buc < totalSamples; buc++)
-                    {
-                        oldValue = buffer[currentPos]; //Store current value
-                        newValue = 0; //New value
-                        
-                        //Invert the trigger pin's samples back if its input was inverted (the mask is 0 otherwise)
-                        oldValue ^= invertMask;
-
-                        for(int pin = 0; pin < lastCapturePinCount; pin++) //For each captured channel...
-                        {
-                            lastPin = lastCapturePins[pin] - inputBase;
-                            newValue |= (((oldValue & (1 << lastPin))) >> lastPin) << pin; //Place channel data in the correct bit
-                        }
-
-                        //Update value in the buffer
-                        buffer[currentPos++] = newValue;
-                        //If we reached the end of the buffer, wrap around
-                        if(currentPos >= maxSize)
-                            currentPos = 0;
-                    }
-                }
-                break;
-            case MODE_16_CHANNEL:
-                {
-                    uint16_t oldValue;
-                    uint16_t newValue;
-                    uint16_t* buffer = (uint16_t*)captureBuffer;
-                    uint8_t lastPin = 0;
-                    uint16_t invertMask = 0;
-
-                    //If the trigger pin's input was inverted (a rising-edge blast or a falling-edge simple capture), invert
-                    //its samples back (not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
-                    if(lastTriggerPinInverted && lastTriggerPin >= inputBase)
-                        invertMask = 1 << (lastTriggerPin - inputBase);
-
-                    //Sort channels
-                    //(reorder captured bits based on the channels requested)
-                    for(uint32_t buc = 0; buc < totalSamples; buc++)
-                    {
-                        oldValue = buffer[currentPos]; //Store current value
-                        newValue = 0; //New value
-                        
-                        //Invert the trigger pin's samples back if its input was inverted (the mask is 0 otherwise)
-                        oldValue ^= invertMask;
-
-                        for(int pin = 0; pin < lastCapturePinCount; pin++) //For each captured channel...
-                        {
-                            lastPin = lastCapturePins[pin] - inputBase;
-                            newValue |= (((oldValue & (1 << lastPin))) >> lastPin) << pin; //Place channel data in the correct bit
-                        }
-
-                        //Update value in the buffer
-                        buffer[currentPos++] = newValue;
-                        //If we reached the end of the buffer, wrap around
-                        if(currentPos >= maxSize)
-                            currentPos = 0;
-                    }
-                }
-                break;
-            case MODE_8_CHANNEL:
-                {
-                    uint8_t oldValue;
-                    uint8_t newValue;
-                    uint8_t* buffer = (uint8_t*)captureBuffer;
-                    uint8_t lastPin = 0;
-                    uint8_t invertMask = 0;
-
-                    //If the trigger pin's input was inverted (a rising-edge blast or a falling-edge simple capture), invert
-                    //its samples back (not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
-                    if(lastTriggerPinInverted && lastTriggerPin >= inputBase)
-                        invertMask = 1 << (lastTriggerPin - inputBase);
-
-                    //Sort channels
-                    //(reorder captured bits based on the channels requested)
-                    for(uint32_t buc = 0; buc < totalSamples; buc++)
-                    {
-                        oldValue = buffer[currentPos]; //Store current value
-
-                        //Invert the trigger pin's samples back if its input was inverted (the mask is 0 otherwise)
-                        oldValue ^= invertMask;
-
-                        newValue = 0; //New value
-
-                        for(int pin = 0; pin < lastCapturePinCount; pin++) //For each captured channel...
-                        {
-                            lastPin = lastCapturePins[pin] - inputBase;
-                            newValue |= (((oldValue & (1 << lastPin))) >> lastPin) << pin; //Place channel data in the correct bit
-                        }
-
-                        //Update value in the buffer
-                        buffer[currentPos++] = newValue;
-                        //If we reached the end of the buffer, wrap around
-                        if(currentPos >= maxSize)
-                            currentPos = 0;
-                    }
-                }
-                break;
-        }
         captureProcessed = true;
     }
     //Return data

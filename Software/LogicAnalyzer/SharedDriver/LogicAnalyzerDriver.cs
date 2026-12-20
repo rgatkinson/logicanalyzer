@@ -105,6 +105,19 @@ namespace SharedDriver
         const int BreadboxFindTriggerProtocol = 4;
         const uint CaptureFlagFindTrigger = 0x2;
 
+        //Version 5: CAPTURE_FLAG_RLE (I18), the samples sent as runs when that is shorter (BreadboxRunLength). Always asked
+        //for when the device has it: it sends whichever is smaller
+        const int BreadboxRunLengthProtocol = 5;
+        const uint CaptureFlagRunLength = 0x4;
+
+        //The Complex and Fast triggers' lag, as measured on board 1 (plan, Phase 1 "Progress", step 28), in periods of
+        //MaxFrequency (two system clock cycles, so that it follows the clock): Complex 23 ns, Fast 16 ns at 400 MHz. The
+        //trigger sample most often comes round(lag / sample period + 0.5) samples after the pattern's first, which this
+        //offset gives at every rate measured (200 to 10 MS/s): the capture loop tests the trigger once a sample. Used when
+        //the device does not find the trigger itself (FindsTrigger). MultiAnalyzerDriver still uses TriggerDelays (I20, F46)
+        const double ComplexTriggerLagPeriods = 4.6;
+        const double FastTriggerLagPeriods = 3.2;
+
         #endregion
 
         #region Breadbox extensions
@@ -227,6 +240,9 @@ namespace SharedDriver
 
             return new CaptureLimits { MinPreSamples = 0, MaxPreSamples = usable, MinPostSamples = 1, MaxPostSamples = usable };
         }
+
+        //Whether the device is asked to send the samples as runs (I18)
+        bool SendsRuns => breadbox != null && breadbox.Protocol >= BreadboxRunLengthProtocol;
 
         //Whether the device is asked to find this capture's trigger in its samples (I21): with the extensions at protocol 4 or
         //later, for an Edge, Complex or Fast trigger without bursts (the firmware refuses the flag with bursts or Blast), whose
@@ -516,7 +532,8 @@ namespace SharedDriver
                 // when there is a timeout or a flag: u16 length, u16 reserved, u32 timeoutMs, then (protocol 3, 12 bytes)
                 // u32 flags (LogicAnalyzer_Structs.h)
                 bool withStatus = breadbox != null;
-                uint flags = (Session.History ? CaptureFlagHistory : 0) | (FindsTrigger(Session) ? CaptureFlagFindTrigger : 0);
+                uint flags = (Session.History ? CaptureFlagHistory : 0) | (FindsTrigger(Session) ? CaptureFlagFindTrigger : 0) |
+                             (SendsRuns ? CaptureFlagRunLength : 0);
 
                 OutputPacket pack = new OutputPacket();
                 pack.AddByte(withStatus ? CmdBreadboxCapture : (byte)1);
@@ -543,7 +560,8 @@ namespace SharedDriver
                 {
                     capturing = true;
                     int generation = Interlocked.Increment(ref captureGeneration);
-                    readTask = Task.Run(() => ReadCapture(Session, requestedSamples, mode, withStatus, generation, CaptureCompletedHandler));
+                    bool runs = withStatus && (flags & CaptureFlagRunLength) != 0;
+                    readTask = Task.Run(() => ReadCapture(Session, requestedSamples, mode, withStatus, runs, generation, CaptureCompletedHandler));
                     return CaptureError.None;
                 }
                 return CaptureError.HardwareError;
@@ -551,7 +569,7 @@ namespace SharedDriver
             catch { return CaptureError.HardwareError; }
         }
 
-        private void ReadCapture(CaptureSession Session, int Samples, CaptureMode Mode, bool WithStatus, int Generation, Action<CaptureEventArgs>? CaptureCompletedHandler)
+        private void ReadCapture(CaptureSession Session, int Samples, CaptureMode Mode, bool WithStatus, bool Runs, int Generation, Action<CaptureEventArgs>? CaptureCompletedHandler)
         {
             CaptureStatus? status = null;
 
@@ -605,8 +623,28 @@ namespace SharedDriver
 
                 UInt32[] samples = new UInt32[length];
 
-                // The samples and the stamp count byte that follows them
-                byte[] sampleBytes = ReadExactly(stream, port, (int)length * bytesPerSample + 1, deadline);
+                // The samples and the stamp count byte that follows them. With CAPTURE_FLAG_RLE (I18) an encoding byte comes
+                // first, and the samples may come as runs, decoded here into the bytes they stand for
+                byte[] sampleBytes;
+                byte encoding = Runs ? ReadExactly(stream, port, 1, deadline)[0] : BreadboxRunLength.EncodingRaw;
+
+                if (encoding == BreadboxRunLength.EncodingRuns)
+                {
+                    int runBytes = (int)BinaryPrimitives.ReadUInt32LittleEndian(ReadExactly(stream, port, 4, deadline));
+
+                    if (runBytes < 0 || runBytes >= (long)length * bytesPerSample)
+                        throw new InvalidDataException($"The device sent {runBytes} bytes of sample runs for {length} samples");
+
+                    byte[] decoded = BreadboxRunLength.Decode(ReadExactly(stream, port, runBytes, deadline), (int)length, bytesPerSample);
+                    sampleBytes = new byte[decoded.Length + 1];
+                    decoded.CopyTo(sampleBytes, 0);
+                    sampleBytes[^1] = ReadExactly(stream, port, 1, deadline)[0];
+                }
+                else if (encoding == BreadboxRunLength.EncodingRaw)
+                    sampleBytes = ReadExactly(stream, port, (int)length * bytesPerSample + 1, deadline);
+                else
+                    throw new InvalidDataException($"The device sent its samples in encoding {encoding}");
+
                 using BinaryReader rdData = new BinaryReader(new MemoryStream(sampleBytes));
 
                 switch (Mode)
@@ -993,12 +1031,12 @@ namespace SharedDriver
             else
             {
                 double samplePeriod = 1000000000.0 / session.Frequency;
-                double delay = session.TriggerType == TriggerType.Fast ? TriggerDelays.FastTriggerDelay : TriggerDelays.ComplexTriggerDelay;
-                double delayPeriod = (1.0 / MaxFrequency) * 1000000000.0 * delay;
+                double lagPeriods = session.TriggerType == TriggerType.Fast ? FastTriggerLagPeriods : ComplexTriggerLagPeriods;
+                double lag = (1.0 / MaxFrequency) * 1000000000.0 * lagPeriods;
 
-                // The window is moved by the trigger's delay (F62), unless the device finds the trigger in its samples
-                // (I21), which places it exactly where no fixed offset can
-                int offset = FindsTrigger(session) ? 0 : (int)(Math.Round((delayPeriod / samplePeriod) + 0.3, 0));
+                // The window is moved by the trigger's lag (F62), unless the device finds the trigger in its samples (I21),
+                // which places it exactly where no fixed offset can
+                int offset = FindsTrigger(session) ? 0 : (int)Math.Round(lag / samplePeriod + 0.5, MidpointRounding.AwayFromZero);
 
                 CaptureRequest request = new CaptureRequest
                 {

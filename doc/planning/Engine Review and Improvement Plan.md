@@ -8,7 +8,10 @@ I10 and I12 came with Phase 1, and I11 and I13 are done (steps 14, 18-21). Phase
 when" is met (steps 23 and 24, the second the fix of a transfer stall the first found). Phase
 3 is under way: I15 is done (step 25); I16 works on board 1 (step 26), and with I17's packing
 at 400 MS/s with channels 1-14; 24 channels stay at half the system clock (step 27). I21: the
-delays measured (step 28), and the device now finds the trigger in the samples (step 29).
+delays measured (step 28), and the device now finds the trigger in the samples (step 29). I18:
+faster reordering and run-length encoding (protocol 5), about three times the captures a
+minute; I14 and I22 settled; I3's blast threshold reset from measurement (step 31). Left in
+Phase 3: I20 (chained boards), if they are chained.
 Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is open. I8 is closed
 with no change (step 13; Bob agreed, 2026-12-19).
 
@@ -106,8 +109,9 @@ A summary for planning; the code is the authority.
   computed as a float, so a rate that does not divide the clock evenly gets a fractional
   divider (I14).
 - **Input synchronizers are on.** The README's log entry of 2022-11-27 says they were bypassed;
-  that was undone in 2b587ad (2023-04-11). They delay every input by two system clocks, the
-  same on every channel.
+  that was undone: commented out in 2845ab2 (2023-01-31) and removed in 7233e2b (2023-02-04).
+  (An earlier reading named 2b587ad, 2023-04-11, which only changed a build listing.) They
+  delay every input by two system clocks, the same on every channel.
 
 ### Capture modes
 
@@ -1735,6 +1739,71 @@ matter for blast captures. For the other modes, measure them with the test sourc
       passes on the new; jitter up to 0.2 sample now passes 20 of 20.
     - **On board 1:** `edge3m_probe.py`, 20 of 20 with the extensions and 20 of 20 with
       `--stock` (8 and 10 of 20 before); `vcd_test.py` 4 of 4, three runs.
+31. **I18 and the small items, 2026-12-20** (Phase 3; Bob's choice after step 30).
+    - **Where a large capture's time went** (`%TEMP%\la-tools\i18_speed.py`, raw protocol): to
+      the reply's first byte 88 ms (24ch 200 MS/s, 92,000 samples), 173 ms (8ch 10 MS/s,
+      393,216, of which 39 ms is capturing) and 127 ms (16ch 100 MS/s, 196,608); then the
+      transfer, about 735 KB/s, 490-525 ms for 359-384 KB. So `GetBuffer`'s reordering took
+      90-135 ms, and the transfer most of the rest.
+    - **The transfer itself:** TinyUSB's CDC endpoint buffer raised from 64 to 256 bytes
+      (`CFG_TUD_CDC_EP_BUFSIZE`, a scratch build) made no difference, 738 KB/s. The transmit
+      FIFO (256 bytes) is fixed by the SDK's `tusb_config.h`; getting more would mean
+      replacing the SDK's USB layer. Not pursued: sending fewer bytes is the larger gain.
+    - **Reordering by table** (`LogicAnalyzer_Capture.c`, `reorderSamples`): a 256-entry
+      table per raw byte, built for each capture, maps that byte's bits to the channels asked
+      for; a sample is the OR of one lookup per byte, after the trigger pin's inversion is
+      undone. To the first byte: 12.6, 57 and 16.8 ms. Checked with channels asked out of
+      order (`%TEMP%\la-tools\reorder_check.py`): in the Gray counter bit k changes every
+      2^(k+1) steps, so each output bit's spacing names the channel it carries; 24-, 16- and
+      8-channel modes, a falling Edge on a reordered channel (the inversion undone), three
+      runs, all right.
+    - **Run-length encoding, protocol 5** (`CAPTURE_FLAG_RLE`, `LogicAnalyzer_Structs.h`): an
+      encoding byte after the sample count of a reply with samples; raw, or a u32 byte length
+      and runs (the sample, then the run's length less one as a LEB128 varint). The device
+      counts the runs first and sends whichever is smaller; the status block's CRC stays over
+      the decoded samples, so the host checks its decoding too. The driver always asks at
+      protocol 5 and decodes (`BreadboxRunLength`); the harness decodes (`decode_runs`, unit
+      tests 3, 64 in all; `capture_on(..., rle=True)`).
+      - On board 1 (`%TEMP%\la-tools\i18_rle.py`, raw protocol, CRC and Gray checked): idle
+        inputs, 24ch 200 MS/s, 7 bytes, 32 ms where raw took 507; the Teensy's 4 MHz CLK, 8ch
+        200 MS/s full buffer, 31,421 bytes, 96 ms (545); Gray counter (500 ns), 24ch, 4,516
+        bytes, 36 ms (506), and 16ch 100 MS/s, 11,773 bytes, 57 ms (545); a counter changing
+        every sample sent raw, as it should, 522 ms (514).
+      - Whole CLCapture runs (program start to CSV): with the 4 MHz CLK
+        (`%TEMP%\la-tools\i18_clk_rate.py`), 8ch 200 MS/s 393,216 samples 194.6/min, 24ch 200
+        MS/s 92,000 248.4/min, blast 1ch 400 MS/s 100,000 330.4/min; idle inputs
+        (`throughput.py`), 24ch 92,000 316.8/min and 8ch 393,216 212.8/min, where step 22 had
+        79.8 and 67.8.
+    - **I3's blast threshold** (`BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256`, step 17's one false
+      flag at 375 MS/s; `%TEMP%\la-tools\blast_threshold.py`, short 8-channel blasts of the
+      4 MHz CLK): false "detected" in 7 of 2,500 at 1 + 17/256, 8 of 3,500 at 1 + 20/256, 5
+      of 4,000 at 1 + 24/256, 2 of 3,000 at 1 + 28/256; none in 8,000 at 1 + 32/256 nor in
+      4,000 each at 1 + 36/256 and 1 + 40/256. Every flagged capture's samples were intact
+      (its CLK edges fitted with no step over 0.30 samples, where a lost sample gives 1).
+      With the threshold first set to 1 + 36/256, the regression's 500 blasts there gave 2
+      false flags, so the rate falls with the divider but a few thousand clean captures do
+      not show it is zero (none in a further 3,000 there: 2 of 7,500 in all). Then none in
+      3,000 each at 1 + 44/256, 1 + 52/256 and 1 + 64/256. The threshold is now 1 + 64/256,
+      320 MS/s (firmware and harness); faster blasts report the flag unknown. On the new
+      build: 1 + 60/256 unknown 300 of 300; 1 + 64/256 none in 300, then none in 40,000.
+    - **The fallback trigger offsets** (the driver, for stock firmware and triggers the device
+      cannot find): the measured lags of step 28, Complex 23 ns and Fast 16 ns, as 4.6 and 3.2
+      periods of `MaxFrequency`, with `round(lag / P + 0.5)`, which gives the most frequent d
+      of step 28 at every rate (Fast's lag must be 15-20 ns for that, Complex's 20-25).
+      `MultiAnalyzerDriver` keeps `TriggerDelays` (I20, F46). Checked through CLCapture
+      `--stock` (`%TEMP%\la-tools\offset_check.py`, 15 captures a case): the pattern on the
+      trigger sample most often at 9 of 10 settings; Fast at 200 MS/s is a coin toss (with
+      step 28's, 23 against 22 of 45), which no offset can beat. The gain is Fast at 10 MS/s,
+      where the old offset was right 9 of 30 times and this one 10 of 15.
+    - **I14:** done by I10's reporting rather than by restricting rates: the status block
+      gives the rate the divider makes (`samplePeriod256`), which CLCapture prints and puts in
+      its JSON, and its VCD output times samples by (step 21: 3 MS/s as 3,000,117.192).
+      Refusing other rates would refuse requests stock hosts make.
+    - **I22:** the README now notes that the synchronizer bypass was undone (and the history
+      above corrected: 2845ab2 and 7233e2b, not 2b587ad). A bypass option is not made: it
+      would save two system clocks (5 ns), the same on every channel, which matter only
+      against outside time; history captures and trigger finding make the trigger's lag
+      irrelevant; and the inputs, asynchronous to the analyser, would risk metastability.
 
 **Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
 repository must not build with files from the Breadbox repository. Today it does, in three
@@ -2058,6 +2127,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Fixed in the firmware, 2026-12-19* (Phase 1, "Progress", step 6): the FIFOs are joined and the
   stall is detected, except for blasts near one sample per clock, which report it as unknown.
   The host is not told until I10.
+
+  *Threshold set from measurement, 2026-12-20* (Phase 1, "Progress", step 31): "near one sample
+  per clock" is now a divider below 1 + 64/256, faster than 320 MS/s at 400 MHz; false flags
+  were seen up to 1 + 36/256 and none in 43,000 blasts at 1 + 64/256.
 
 - **F19** (bug; cross-checked)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:1121`
@@ -2618,6 +2691,11 @@ Numbered F1-F200, grouped by area, bugs before nits.
   sample, so no constant can be exact. With protocol 4 the device finds the trigger in the
   samples, and the driver then applies no offset; with stock firmware, `--stock`, or a
   trigger outside the samples, the constants remain.
+
+  *Fallback constants replaced, 2026-12-20* (Phase 1, "Progress", step 31): in those cases
+  `LogicAnalyzerDriver` now offsets by the measured lags, 4.6 periods of `MaxFrequency` for
+  Complex and 3.2 for Fast, which gives the most frequent trigger sample at every rate
+  measured. `MultiAnalyzerDriver` still uses `CaptureModes.cs`'s `TriggerDelays` (I20, F46).
 
 - **F63** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:655`

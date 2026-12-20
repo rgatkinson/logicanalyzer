@@ -301,6 +301,52 @@ def gray_samples(steps, per, mask, jitter=0.0, seed=1, start=0):
     return values
 
 
+def encode_runs(samples, bytes_per_sample):
+    """CAPTURE_FLAG_RLE's runs (LogicAnalyzer_Structs.h, I18), as the firmware makes them."""
+    out = bytearray()
+    i = 0
+    while i < len(samples):
+        run = 1
+        while i + run < len(samples) and samples[i + run] == samples[i]:
+            run += 1
+        out += samples[i].to_bytes(bytes_per_sample, "little")
+        more = run - 1
+        while more >= 0x80:
+            out.append(more & 0x7F | 0x80)
+            more >>= 7
+        out.append(more)
+        i += run
+    return bytes(out)
+
+
+class RunLengthTests(unittest.TestCase):
+    """I18's host side: decoding CAPTURE_FLAG_RLE's runs."""
+
+    def test_round_trip(self):
+        import random
+        rnd = random.Random(1)
+        for bps in (1, 2, 4):
+            samples = []
+            while len(samples) < 50_000:
+                # Runs of every length the varint's byte counts cover, 1 to 3 bytes
+                samples += [rnd.getrandbits(8 * bps)] * rnd.choice((1, 2, 127, 128, 129, 16383, 16384, 20000))
+            raw = b"".join(s.to_bytes(bps, "little") for s in samples)
+            self.assertEqual(h.decode_runs(encode_runs(samples, bps), len(samples), bps), raw)
+
+    def test_runs_must_give_the_count(self):
+        data = encode_runs([5] * 10, 1)
+        with self.assertRaises(h.HarnessError):
+            h.decode_runs(data, 9, 1)
+        with self.assertRaises(h.HarnessError):
+            h.decode_runs(data, 11, 1)
+
+    def test_cut_off_runs_fail(self):
+        data = encode_runs([7] * 300 + [8], 2)
+        for cut in (1, 2, 3, len(data) - 1):
+            with self.assertRaises(h.HarnessError):
+                h.decode_runs(data[:cut], 301, 2)
+
+
 class SignalCheckTests(unittest.TestCase):
     """`soak --signal`'s checks of the Teensy's Gray counter."""
 

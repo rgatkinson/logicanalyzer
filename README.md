@@ -550,6 +550,8 @@ For the new shifter the pinout is the same as the analyzer but the +5v pin is th
 
 Finally I also have updated the firmware to disable the GPIO synchronizers what reduces other 4ns of delay.
 
+*Note, 2026-12-20: this bypass was later undone. It was commented out in 2845ab2 (2023-01-31) and removed in 7233e2b (2023-02-04), so the current firmware runs with the synchronizers on: every input, the trigger input included, is delayed by two system clock cycles, the same on every channel.*
+
 Have fun!
 
 ----

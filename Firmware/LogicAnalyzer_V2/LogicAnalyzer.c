@@ -115,6 +115,9 @@ volatile bool clockRevertPending = false;
 //True if the capture running was started with CMD_BREADBOX_CAPTURE, so a STATUS_BLOCK follows its data (I10)
 bool captureWithStatus = false;
 
+//True if the host asked for the samples run-length encoded (CAPTURE_FLAG_RLE, I18)
+bool captureRunLength = false;
+
 //The timeout of the capture running (0: none), and when it expires (I12)
 uint32_t captureTimeoutMs = 0;
 absolute_time_t captureDeadline;
@@ -401,7 +404,7 @@ static void sendStatusBlock(uint8_t* buffer, uint32_t first, uint32_t length, ui
         block.validPreSamples = capture.validPreSamples;
     }
 
-    //Over the same bytes, in the same order, as the samples were sent
+    //Over the same bytes, in the same order, as the samples were sent: decoded, if they were sent as runs (I18)
     if(length == 0)
         block.crc32 = crc32Update(0, NULL, 0);
     else if(first + length > CAPTURE_BUFFER_SIZE)
@@ -413,6 +416,127 @@ static void sendStatusBlock(uint8_t* buffer, uint32_t first, uint32_t length, ui
         block.crc32 = crc32Update(0, buffer + first, length);
 
     cdc_transfer((unsigned char*)&block, sizeof(block));
+}
+
+/// @brief A sample of the ring, at byte index pos: samples are aligned to their size, so none straddles its end
+static inline uint32_t ringSample(const uint8_t* buffer, uint32_t pos, uint32_t bytesPerSample)
+{
+    if(bytesPerSample == 1)
+        return buffer[pos];
+    else if(bytesPerSample == 2)
+        return *(const uint16_t*)(buffer + pos);
+    else
+        return *(const uint32_t*)(buffer + pos);
+}
+
+/// @brief The bytes of a run's length less one as a LEB128 varint
+static inline uint32_t varintLength(uint32_t value)
+{
+    uint32_t bytes = 1;
+
+    while(value >= 0x80)
+    {
+        value >>= 7;
+        bytes++;
+    }
+
+    return bytes;
+}
+
+/// @brief The length of the run of equal samples starting at byte index pos, at most `left` samples
+static inline uint32_t runLength(const uint8_t* buffer, uint32_t pos, uint32_t left, uint32_t bytesPerSample)
+{
+    uint32_t value = ringSample(buffer, pos, bytesPerSample);
+    uint32_t run = 1;
+
+    for(pos += bytesPerSample; run < left; run++, pos += bytesPerSample)
+    {
+        if(pos >= CAPTURE_BUFFER_SIZE)
+            pos = 0;
+
+        if(ringSample(buffer, pos, bytesPerSample) != value)
+            break;
+    }
+
+    return run;
+}
+
+//Where the runs are put together before cdc_transfer sends them
+static uint8_t runStage[1024];
+
+/// @brief Sends a capture's samples after their count, with CAPTURE_FLAG_RLE (I18): an encoding byte, then the
+/// samples as runs if that is fewer bytes, otherwise as they are (LogicAnalyzer_Structs.h). The runs are counted
+/// first, so that their length can be sent before them, and then sent as they are found again
+/// @param buffer The capture buffer GetBuffer returned
+/// @param first Byte index of the first sample
+/// @param length Bytes of samples, from first, wrapping at the end of the buffer
+/// @param bytesPerSample 1, 2 or 4, as the capture mode's
+static void sendSamplesRunLength(uint8_t* buffer, uint32_t first, uint32_t length, uint32_t bytesPerSample)
+{
+    uint32_t count = length / bytesPerSample;
+    uint32_t encoded = 0;
+    uint32_t pos = first;
+
+    for(uint32_t done = 0; done < count && encoded < length; )
+    {
+        uint32_t run = runLength(buffer, pos, count - done, bytesPerSample);
+        encoded += bytesPerSample + varintLength(run - 1);
+        done += run;
+        pos = (pos + run * bytesPerSample) % CAPTURE_BUFFER_SIZE;
+    }
+
+    uint8_t encoding = encoded < length ? SAMPLE_ENCODING_RLE : SAMPLE_ENCODING_RAW;
+    cdc_transfer(&encoding, 1);
+
+    if(encoding == SAMPLE_ENCODING_RAW)
+    {
+        if(first + length > CAPTURE_BUFFER_SIZE)
+        {
+            cdc_transfer(buffer + first, CAPTURE_BUFFER_SIZE - first);
+            cdc_transfer(buffer, (first + length) - CAPTURE_BUFFER_SIZE);
+        }
+        else
+            cdc_transfer(buffer + first, length);
+
+        return;
+    }
+
+    cdc_transfer((unsigned char*)&encoded, 4);
+
+    uint32_t staged = 0;
+    pos = first;
+
+    for(uint32_t done = 0; done < count; )
+    {
+        uint32_t run = runLength(buffer, pos, count - done, bytesPerSample);
+        uint32_t value = ringSample(buffer, pos, bytesPerSample);
+
+        //A run takes at most 4 + 5 bytes
+        if(staged > sizeof(runStage) - 9)
+        {
+            cdc_transfer(runStage, staged);
+            staged = 0;
+        }
+
+        for(uint32_t b = 0; b < bytesPerSample; b++)
+            runStage[staged++] = (uint8_t)(value >> (8 * b));
+
+        uint32_t more = run - 1;
+
+        while(more >= 0x80)
+        {
+            runStage[staged++] = (uint8_t)(more | 0x80);
+            more >>= 7;
+        }
+
+        runStage[staged++] = (uint8_t)more;
+
+        done += run;
+        pos = (pos + run * bytesPerSample) % CAPTURE_BUFFER_SIZE;
+    }
+
+    if(staged)
+        cdc_transfer(runStage, staged);
 }
 
 /// @brief Blinks the LED while a CMD_BREADBOX_CAPTURE capture is armed, as upstream's loop does with
@@ -701,6 +825,7 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                         {
                             captureFromUSB = !fromWiFi;
                             captureWithStatus = withStatus;
+                            captureRunLength = withStatus && (requestFlags & CAPTURE_FLAG_RLE) != 0;
                             captureTimeoutMs = requestTimeoutMs;
                             captureDeadline = make_timeout_time_ms(requestTimeoutMs);
                             armStart = get_absolute_time();
@@ -1135,7 +1260,10 @@ int main()
                     }
                     else
                     {
-                        if(first + length > CAPTURE_BUFFER_SIZE)
+                        //Run-length encoded if the host asked, and there are samples (I18)
+                        if(captureRunLength && length)
+                            sendSamplesRunLength(buffer, first, length, length / sampleCount);
+                        else if(first + length > CAPTURE_BUFFER_SIZE)
                         {
                             cdc_transfer(buffer + first, CAPTURE_BUFFER_SIZE - first);
                             cdc_transfer(buffer, (first + length) - CAPTURE_BUFFER_SIZE);
@@ -1153,7 +1281,10 @@ int main()
                     }
                 #else
 
-                    if(first + length > CAPTURE_BUFFER_SIZE)
+                    //Run-length encoded if the host asked, and there are samples (I18)
+                    if(captureRunLength && length)
+                        sendSamplesRunLength(buffer, first, length, length / sampleCount);
+                    else if(first + length > CAPTURE_BUFFER_SIZE)
                     {
                         cdc_transfer(buffer + first, CAPTURE_BUFFER_SIZE - first);
                         cdc_transfer(buffer, (first + length) - CAPTURE_BUFFER_SIZE);

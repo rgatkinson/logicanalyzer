@@ -52,8 +52,8 @@
     //timeout, and the status block's flags (I12, and F2's); captures polled continuously, and a cancel
     //answered with CAPTURE_CANCELLED (I9). Version 3: CMD_BREADBOX_SET_CLOCK, and SYSCLK_MIN and
     //SYSCLK_MAX in the info reply (I15); CAPTURE_OPTIONS' flags, and history captures (I16). Version 4:
-    //CAPTURE_FLAG_FIND_TRIGGER and STATUS_FLAG_TRIGGER_NOT_FOUND (I21)
-    #define BREADBOX_PROTOCOL_VERSION 4
+    //CAPTURE_FLAG_FIND_TRIGGER and STATUS_FLAG_TRIGGER_NOT_FOUND (I21). Version 5: CAPTURE_FLAG_RLE (I18)
+    #define BREADBOX_PROTOCOL_VERSION 5
 
     //May follow the CAPTURE_REQUEST of CMD_BREADBOX_CAPTURE, little-endian as laid out here. A later
     //version may only append fields, so the firmware takes `length` bytes and uses those it knows
@@ -79,6 +79,16 @@
     //the samples, rather than where the capture loop saw it, a few samples later (I21). Not with bursts or a
     //Blast trigger, which are refused; a history capture always does this
     #define CAPTURE_FLAG_FIND_TRIGGER 0x00000002
+
+    //Version 5: the samples may be sent run-length encoded (I18). A reply with samples then has a u8 encoding after
+    //its sample count: SAMPLE_ENCODING_RAW, and the samples as without the flag; or SAMPLE_ENCODING_RLE, a u32 byte
+    //length, and that many bytes of runs, each the sample (1, 2 or 4 bytes, as the mode's) then the run's length less
+    //one as a LEB128 varint (7 bits a byte, least significant first, the top bit set on all but the last). The
+    //device sends whichever is smaller. A reply with no samples has no encoding byte. The status block's CRC is of
+    //the samples, decoded
+    #define CAPTURE_FLAG_RLE 0x00000004
+    #define SAMPLE_ENCODING_RAW 0
+    #define SAMPLE_ENCODING_RLE 1
 
     #define STATUS_FLAG_TIMEOUT 0x00000001      //The capture's timeout expired before it finished: no samples were sent
     #define STATUS_FLAG_TAIL_UNKNOWN 0x00000002 //The capture finished, but the DMA's state placed none of its samples: none were sent (F2)

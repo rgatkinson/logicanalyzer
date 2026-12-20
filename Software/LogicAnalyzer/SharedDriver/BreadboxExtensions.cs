@@ -135,4 +135,57 @@ namespace SharedDriver
             return crc ^ 0xFFFFFFFFu;
         }
     }
+
+    // CAPTURE_FLAG_RLE's sample encodings (protocol 5, I18; LogicAnalyzer_Structs.h): after the sample count, a byte
+    // saying whether the samples follow as they are or as runs, each run the sample's bytes, then the run's length less
+    // one as a LEB128 varint (7 bits a byte, least significant first, the top bit set on all but the last)
+    public static class BreadboxRunLength
+    {
+        public const byte EncodingRaw = 0;
+        public const byte EncodingRuns = 1;
+
+        // The samples' bytes from their runs, which must give exactly Samples samples and use every byte
+        public static byte[] Decode(ReadOnlySpan<byte> runs, int Samples, int BytesPerSample)
+        {
+            byte[] samples = new byte[(long)Samples * BytesPerSample];
+            int pos = 0;
+            int written = 0;
+
+            while (pos < runs.Length)
+            {
+                if (pos + BytesPerSample > runs.Length)
+                    throw new InvalidDataException($"The sample runs end inside a sample, at byte {pos} of {runs.Length}");
+
+                ReadOnlySpan<byte> value = runs.Slice(pos, BytesPerSample);
+                pos += BytesPerSample;
+
+                long more = 0;
+                int shift = 0;
+
+                while (true)
+                {
+                    if (pos >= runs.Length || shift > 28)
+                        throw new InvalidDataException($"A sample run's length is cut off or too long, at byte {pos} of {runs.Length}");
+
+                    byte b = runs[pos++];
+                    more |= (long)(b & 0x7F) << shift;
+                    shift += 7;
+
+                    if ((b & 0x80) == 0)
+                        break;
+                }
+
+                if (written + more + 1 > Samples)
+                    throw new InvalidDataException($"The sample runs give more than the {Samples} samples announced");
+
+                for (long i = 0; i <= more; i++, written++)
+                    value.CopyTo(samples.AsSpan(written * BytesPerSample));
+            }
+
+            if (written != Samples)
+                throw new InvalidDataException($"The sample runs give {written} samples; {Samples} were announced");
+
+            return samples;
+        }
+    }
 }
