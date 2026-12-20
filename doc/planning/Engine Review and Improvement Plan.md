@@ -1278,6 +1278,57 @@ matter for blast captures. For the other modes, measure them with the test sourc
       with `-b 3`, now refused by CLCapture with its reason rather than by the driver's
       BadParams, which that case looked for; `soak` through CLCapture 7 of 7. Built, no new
       warnings.
+20. **I13, part 2, 2026-12-19: `list`, the Breadbox extensions in the driver, and CLCapture's
+    JSON summary,** in `SharedDriver` (`LogicAnalyzerDriver.cs`, new `BreadboxExtensions.cs`,
+    `CaptureEventArgs`) and `CLCapture`.
+    - **`CLCapture list [--json]`:** each board DeviceDetector finds, with its port, USB serial
+      number, ID string and limits; a board that cannot be opened is listed with the reason.
+    - **The driver, opt-in (Decision 2):** `EnableBreadboxExtensions()` asks for INFO (0x40);
+      firmware without it answers `ERR_UNKNOWN_MSG` and nothing changes. With protocol 2 or
+      later, over USB, captures use 0x41, with CAPTURE_OPTIONS when `CaptureTimeoutMs` is set,
+      and the reply's status block is read, checked (the samples' CRC, its sample and stamp
+      counts) and handed over in `CaptureEventArgs.Status`, with `ErrorMessage` on failure. A
+      capture that timed out, or whose tail was unknown (F2), comes with no samples and its
+      status, and fails with the reason. `StopCapture` takes the device's prompt
+      `CAPTURE_CANCELLED` (I9) instead of reopening the port, falling back to reopening if it
+      does not come. Burst gaps use the board's system clock from INFO, which fixes F40 on this
+      path; the stock path keeps 5 ns ticks.
+    - **CLCapture** uses the extensions whenever the board has them (`--stock` not to), prints
+      the status (actual rate, the device's trigger index and real pre-trigger samples, overrun,
+      temperature, armed time, CRC), takes `--timeout ms` (refused without the extensions), and
+      with `--json` ends with a one-line summary: what was asked, what was captured, the status
+      block's fields, and the bursts. `trigger_index` is where the output puts the trigger (the
+      pre-trigger count); `device_trigger_index` is the device's, which for Complex and Fast is
+      later by the driver's delay offset.
+    - **Checked on board 1** (`clcapture_breadbox.py`, 5 of 5): an Edge capture of the Teensy's
+      counter gives `protocol: breadbox 2`, the board's serial, exactly 10 MS/s, trigger at
+      1000 with all 1,000 pre-trigger samples real, overrun none, the CRC matching; `--stock`
+      gives the stock summary; no trigger with `--timeout 200` fails in 0.35 s with
+      `timed_out: true`; `--timeout` with `--stock` is refused; four measured bursts give gaps of
+      2,000 ns, one period of CH1, where the stock path, with 5 ns ticks, gives about 54,000 ns
+      (F40). Regression: `soak` through CLCapture 7 of 7, its pattern captures now 0.1-0.9 s
+      each where they took 2.3 s (I9's completion reaching CLCapture), its cancels 6.8 s where
+      they took 8.8; the step-14 cases pass except two kinds: Complex with `-b 3` (step 19) and
+      Complex `11` on CH1-CH2 at 10 MS/s, below.
+    - **F62 seen on hardware:** Complex `11` on CH1-CH2 at 10 MS/s, 10 captures each way, CH1-CH2
+      at the output's trigger sample: binary counter, 6 of 10 read `11` with the extensions and
+      6 of 10 with `--stock`; Gray counter, 9 and 7 of 10. So the protocol makes no difference
+      (the stock path's earlier 5 of 5 was luck). With the Gray counter every miss reads `10`,
+      the value before the pattern: the pattern appeared one sample after the output's trigger
+      sample. The driver moves the window by round(25 ns / 100 ns + 0.3) = 1 sample, but the
+      trigger's real lag is under a sample at 10 MS/s (step 16), so its pattern sample is the
+      device's trigger sample about as often as the one before it. The binary counter adds
+      triggers on its 1-to-2 step, whose two bits change together (step 16's glitch). I21
+      (measure the delays) is the fix; until then a pattern trigger's position in the output
+      is good to one sample.
+    - **The harness's pattern check relaxed to match (Bob, 2026-12-19):** the pattern must be at
+      the trigger sample or the one after; two samples late still fails. Unit tests 56 (two
+      added). Glitch triggers still fail, as they should, the pattern then being in neither
+      sample: eight binary-counter captures gave 3 at the trigger sample, 2 one after, and 3
+      glitches (`01` at both, or `10` then `01`). So the scratch regression's Complex cases now
+      drive the Gray counter; with it the step-14 cases pass 8 of 8 (Complex 3 of 3 runs) and
+      the stamp cases 5 of 5.
+    - **Not yet:** VCD output.
 
 **Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
 repository must not build with files from the Breadbox repository. Today it does, in three
@@ -1294,8 +1345,8 @@ places:
 - **Done when** captures per minute have been measured before and after, and a script
   captures and analyses the Teensy's CLK unattended.
 - **Progress** is recorded with Phase 1's, under "Progress": I10 (step 8), I12 (step 9) and I9
-  (step 10) came with Phase 1; I11 is steps 14 and 18; I13's fixes are step 19. Next: the rest
-  of I13 (`--list`, VCD output, a JSON summary with the status block).
+  (step 10) came with Phase 1; I11 is steps 14 and 18; I13 is steps 19 and 20. Next: I13's VCD
+  output.
 
 ### Phase 3: capability (I14-I22)
 
@@ -1905,6 +1956,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Turbo Pico, measured bursts with a 1 ms gap: the GUI shows about 2 ms plus the
   burst length.
 
+  *Fixed for captures with the Breadbox extensions, 2026-12-19* (Phase 1 "Progress", step 20):
+  the tick comes from INFO's SYSCLK, and gaps of 2,000 ns read as such on board 1, where the
+  stock path reads about 54,000 ns. The stock path is unchanged (Decision 5).
+
 - **F41** (bug)
   `Software/LogicAnalyzer/SharedDriver/CaptureSession.cs:34`
 
@@ -2147,6 +2202,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   hardware and update the constants.
 
   *Failure:* Plausible, not measured: at 100 MHz, the Complex trigger point is 1-2 samples off.
+
+  *Seen on board 1, 2026-12-19* (Phase 1 "Progress", step 20): at 10 MS/s the driver's offset
+  of one sample puts the output's trigger sample one before the pattern in about 1 Complex
+  capture in 5 (Gray counter, 16 of 20 on the pattern), with either protocol. Not fixed: I21.
 
 - **F63** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:655`

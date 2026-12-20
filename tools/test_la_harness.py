@@ -145,6 +145,16 @@ class TriggerTests(unittest.TestCase):
         self.assertTrue(h.check_trigger(cap, h.Trigger("Complex", 3, "101"), 5).passed)
         self.assertFalse(h.check_trigger(cap, h.Trigger("Complex", 3, "111"), 5).passed)
 
+    def test_pattern_one_sample_late_passes(self):
+        # The pattern appears one sample after the trigger sample: the driver's delay offset (F62)
+        cap = capture({1: [0] * 6 + [1] * 4, 2: [0] * 6 + [1] * 4})
+        r = h.check_trigger(cap, h.Trigger("Complex", 1, "11"), 5)
+        self.assertTrue(r.passed, r.detail)
+
+    def test_pattern_two_samples_late_fails(self):
+        cap = capture({1: [0] * 7 + [1] * 3, 2: [0] * 7 + [1] * 3})
+        self.assertFalse(h.check_trigger(cap, h.Trigger("Complex", 1, "11"), 5).passed)
+
 
 class OtherTests(unittest.TestCase):
     def test_constant(self):

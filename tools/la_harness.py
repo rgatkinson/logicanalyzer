@@ -45,7 +45,8 @@
 #                                    channel is active there and inactive just before (F11),
 #                                    or one sample earlier than that (the edge loop's latency);
 #                                    a Blast trigger's must be exact; a pattern trigger's
-#                                    channels match the pattern there
+#                                    channels match the pattern there, or one sample later
+#                                    (the driver's delay offset, F62)
 # Always checked: CLCapture exits 0 and writes the number of samples asked for.
 #
 # Exit status: 0 every check passed, 1 a check failed, 2 the capture or the harness failed.
@@ -766,8 +767,16 @@ def check_trigger(cap, trigger, pre):
     if missing:
         return Result(name, False, f"pattern channels not captured: {missing}")
     seen = "".join(str(cap.samples[c][pre]) for c in chans)
-    ok = seen == trigger.value
-    return Result(name, ok, f"pattern at sample {pre} is {seen}, trigger {trigger.value}")
+    if seen == trigger.value:
+        return Result(name, True, f"pattern at sample {pre} is {seen}, trigger {trigger.value}")
+    # The driver moves a pattern capture's window by its estimate of the trigger path's delay, which at low rates is a
+    # sample more than the delay, so the pattern can appear one sample after the trigger sample (F62; plan, Phase 1,
+    # "Progress", step 20). Until I21 measures the delays, that is allowed
+    after = "".join(str(cap.samples[c][pre + 1]) for c in chans) if pre + 1 < cap.count else None
+    if after == trigger.value:
+        return Result(name, True, f"pattern at sample {pre} is {seen}, and {after} at {pre + 1}, one after the trigger "
+                                  f"sample (allowed: F62)")
+    return Result(name, False, f"pattern at sample {pre} is {seen}, at {pre + 1} {after}; trigger {trigger.value}")
 
 
 def parse_expect(text):

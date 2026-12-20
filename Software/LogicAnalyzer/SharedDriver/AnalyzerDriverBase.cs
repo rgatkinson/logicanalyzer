@@ -203,6 +203,13 @@ namespace SharedDriver
     {
         public bool Success { get; set; }
         public required CaptureSession Session { get; set; }
+
+        // The status block of a capture taken with the Breadbox extensions (LogicAnalyzerDriver.EnableBreadboxExtensions),
+        // whether it succeeded or not; null otherwise
+        public CaptureStatus? Status { get; set; }
+
+        // Why a capture failed, when the driver knows
+        public string? ErrorMessage { get; set; }
     }
     public enum AnalyzerDriverType
     {

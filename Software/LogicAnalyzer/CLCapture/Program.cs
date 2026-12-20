@@ -18,10 +18,11 @@ TaskCompletionSource<CaptureEventArgs> captureCompletedTask;
 
 Console.CancelKeyPress += Console_CancelKeyPress;
 
-return await Parser.Default.ParseArguments<CLCaptureOptions, CLNetworkOptions>(args)
+return await Parser.Default.ParseArguments<CLCaptureOptions, CLNetworkOptions, CLListOptions>(args)
         .MapResult(
             async (CLCaptureOptions opts) => await Capture(opts),
             async (CLNetworkOptions opts) => Configure(opts),
+            async (CLListOptions opts) => List(opts),
             // Help and version are not failures (F73)
             errs => Task.FromResult(errs.IsHelp() || errs.IsVersion() ? 0 : -1)
             );
@@ -252,6 +253,26 @@ async Task<int> Capture(CLCaptureOptions opts)
     Console.WriteLine($"Device max. channels: {driver.ChannelCount}");
     Console.WriteLine($"Device buffer size: {driver.BufferSize}");
 
+    // The Breadbox extensions, if the device has them (I13): the capture then ends with the device's status block, and can
+    // have a timeout. Over USB only; --stock keeps to the stock protocol
+    string deviceVersion = driver.DeviceVersion ?? "";
+    BreadboxInfo? breadboxInfo = !opts.Stock && !isNetworkAddress && driver.EnableBreadboxExtensions() ? driver.Breadbox : null;
+
+    if (breadboxInfo != null)
+        Console.WriteLine($"Breadbox extensions: protocol {breadboxInfo.Protocol}, system clock {breadboxInfo.SystemClockHz} Hz, serial {breadboxInfo.Serial}");
+
+    if (opts.TimeoutMs > 0)
+    {
+        if (breadboxInfo == null)
+        {
+            driver.Dispose();
+            Console.WriteLine("A capture timeout needs the device's Breadbox extensions, which are not in use.");
+            return -1;
+        }
+
+        driver.CaptureTimeoutMs = opts.TimeoutMs;
+    }
+
     var limits = driver.GetLimits(session.CaptureChannels.Select(c => c.ChannelNumber).ToArray());
 
     if (session.TriggerType == TriggerType.Blast)
@@ -353,9 +374,23 @@ async Task<int> Capture(CLCaptureOptions opts)
     driver?.Dispose();
     driver = null;
 
+    var status = result.Status;
+
+    // The device's trigger index can differ from the output's: for Complex and Fast triggers the driver asks for a few
+    // more pre-trigger samples, its estimate of the trigger path's delay, so that the output's trigger sample, at the
+    // pre-trigger count, is where the pattern appeared
+    if (status != null)
+        Console.WriteLine($"Status: {status.SampleRateHz:0.###} samples/s ({session.Frequency} requested), the device's trigger at its sample {status.TriggerIndex} " +
+                          $"with {status.ValidPreSamples} real samples before it, overrun {status.Overrun.ToString().ToLower()}, " +
+                          $"{(status.TemperatureC is double t ? $"{t:0.00} C, " : "")}armed {status.ArmedMicros} us, CRC {(status.CrcMatches ? "matches" : "does not match")}");
+
     if (!result.Success)
     {
-        Console.WriteLine("Error capturing data.");
+        Console.WriteLine($"Error capturing data{(result.ErrorMessage != null ? ": " + result.ErrorMessage : ".")}");
+
+        if (opts.Json)
+            Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, result, null));
+
         return -1;
     }
 
@@ -369,12 +404,65 @@ async Task<int> Capture(CLCaptureOptions opts)
     catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
     {
         Console.WriteLine($"Could not write the output: {ex.Message}");
+
+        if (opts.Json)
+            Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, result, $"Could not write the output: {ex.Message}"));
+
         return -1;
     }
 
     Console.WriteLine("Done.");
 
+    if (opts.Json)
+        Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, result, null));
+
     return 0;
+}
+
+// The one-line JSON summary of a capture (--json, I13): what was asked for, what was captured and, with the Breadbox
+// extensions, what the device's status block says. Always the last line of the output
+string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string deviceVersion, BreadboxInfo? info, CaptureEventArgs result, string? writeError)
+{
+    var status = result.Status;
+
+    var summary = new Dictionary<string, object?>
+    {
+        ["success"] = result.Success && writeError == null,
+        ["error"] = writeError ?? (result.Success ? null : result.ErrorMessage ?? "Error capturing data"),
+        ["port"] = opts.AddressPort,
+        ["device"] = deviceVersion,
+        ["protocol"] = info != null ? $"breadbox {info.Protocol}" : "stock",
+        ["serial"] = info?.Serial,
+        ["output"] = result.Success ? Path.GetFullPath(opts.OutputFile!) : null,
+        ["channels"] = session.CaptureChannels.Select(c => c.ChannelNumber + 1).ToArray(),
+        ["requested_rate_hz"] = session.Frequency,
+        ["pre_samples"] = session.PreTriggerSamples,
+        ["post_samples"] = session.PostTriggerSamples,
+        ["samples"] = result.Success ? session.TotalSamples : 0,
+        // Where the output puts the trigger: the pre-trigger count (see the status line in Capture)
+        ["trigger_index"] = result.Success ? session.PreTriggerSamples : null,
+    };
+
+    if (status != null)
+    {
+        summary["device_trigger_index"] = result.Success ? status.TriggerIndex : null;
+        summary["sample_rate_hz"] = status.SampleRateHz;
+        summary["system_clock_hz"] = status.SystemClockHz;
+        summary["sample_period_256"] = status.SamplePeriod256;
+        summary["valid_pre_samples"] = status.ValidPreSamples;
+        summary["overrun"] = status.Overrun.ToString().ToLower();
+        summary["temperature_c"] = status.TemperatureC;
+        summary["armed_us"] = status.ArmedMicros;
+        summary["crc32"] = status.Crc32.ToString("X8");
+        summary["crc_matches"] = status.CrcMatches;
+        summary["timed_out"] = status.TimedOut;
+        summary["tail_unknown"] = status.TailUnknown;
+    }
+
+    if (result.Success && session.Bursts != null && session.Bursts.Length > 0)
+        summary["bursts"] = session.Bursts.Select(b => new { start = b.BurstSampleStart, end = b.BurstSampleEnd, gap_samples = b.BurstSampleGap, gap_ns = b.BurstTimeGap }).ToArray();
+
+    return JsonConvert.SerializeObject(summary, Formatting.None);
 }
 
 async Task WriteOutput(CaptureSession session, string outputFile)
@@ -532,6 +620,44 @@ int Configure(CLNetworkOptions opts)
     return 0;
 }
 
+// The `list` verb (I13): each analyser DeviceDetector finds, with the ID it gives when opened. A board that cannot be
+// opened (in use by another program, or not answering) is listed with the reason instead of an ID
+int List(CLListOptions opts)
+{
+    var boards = new List<ListedBoard>();
+
+    foreach (var device in DeviceDetector.Detect().OrderBy(d => d.PortName))
+    {
+        var board = new ListedBoard { Port = device.PortName, SerialNumber = device.SerialNumber };
+
+        try
+        {
+            using var listed = new LogicAnalyzerDriver(device.PortName);
+            board.Version = listed.DeviceVersion;
+            board.Channels = listed.ChannelCount;
+            board.MaxFrequency = listed.MaxFrequency;
+            board.BlastFrequency = listed.BlastFrequency;
+            board.BufferSize = listed.BufferSize;
+        }
+        catch (Exception ex)
+        {
+            board.Error = ex.Message;
+        }
+
+        boards.Add(board);
+    }
+
+    if (opts.Json)
+        Console.WriteLine(JsonConvert.SerializeObject(boards, Formatting.Indented, new JsonSerializerSettings { NullValueHandling = NullValueHandling.Ignore }));
+    else if (boards.Count == 0)
+        Console.WriteLine("No logic analysers found.");
+    else
+        foreach (var board in boards)
+            Console.WriteLine($"{board.Port,-14} {board.SerialNumber,-18} {board.Version ?? "(" + board.Error + ")"}");
+
+    return 0;
+}
+
 void CaptureFinished(CaptureEventArgs e)
 {
     captureCompletedTask.TrySetResult(e);
@@ -554,4 +680,16 @@ void Console_CancelKeyPress(object? sender, ConsoleCancelEventArgs e)
 class ExportedCapture
 {
     public required CaptureSession Settings { get; set; }
+}
+
+class ListedBoard
+{
+    public string? Port { get; set; }
+    public string? SerialNumber { get; set; }
+    public string? Version { get; set; }
+    public int? Channels { get; set; }
+    public int? MaxFrequency { get; set; }
+    public int? BlastFrequency { get; set; }
+    public int? BufferSize { get; set; }
+    public string? Error { get; set; }
 }

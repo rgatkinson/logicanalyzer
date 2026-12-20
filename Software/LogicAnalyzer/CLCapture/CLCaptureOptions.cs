@@ -38,6 +38,14 @@ namespace CLCapture
         public int BurstCount { get; set; }
         [Option('m', "Measure", Default = false, HelpText = "Measure burst data.")]
         public bool MeasureBurst { get; set; }
+
+        // The Breadbox extensions (I10, I12, I13): used whenever the device has them, unless --stock
+        [Option('t', "timeout", Default = 0u, HelpText = "Stop a capture still running this many milliseconds after it starts, triggered or not, and fail it (needs the BREADBOX firmware's extensions). 0: no limit.")]
+        public uint TimeoutMs { get; set; }
+        [Option('j', "json", Default = false, HelpText = "End with a one-line JSON summary of the capture, with the device's status block when it has the Breadbox extensions.")]
+        public bool Json { get; set; }
+        [Option("stock", Default = false, HelpText = "Use the stock protocol only, even if the device has the Breadbox extensions.")]
+        public bool Stock { get; set; }
     }
 
     public class CLTrigger

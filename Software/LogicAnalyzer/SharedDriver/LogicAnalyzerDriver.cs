@@ -77,6 +77,83 @@ namespace SharedDriver
         //that was stopped ends, instead of reading from the port StopCapture reopened (F61)
         int captureGeneration;
 
+        //The task reading the current capture's reply, which StopCapture waits for before it reads the cancel's reply
+        Task? readTask;
+
+        //The Breadbox extensions (I10, I12), once EnableBreadboxExtensions has found them: captures are then taken with
+        //CMD_BREADBOX_CAPTURE, whose reply ends with a status block
+        BreadboxInfo? breadbox;
+
+        const byte CmdBreadboxInfo = 0x40;
+        const byte CmdBreadboxCapture = 0x41;
+        const int BreadboxMinProtocol = 2;      //Version 2: the capture timeout and the status block's flags
+
+        #endregion
+
+        #region Breadbox extensions
+
+        //What the board said of itself, if the extensions are in use; null if not
+        public BreadboxInfo? Breadbox { get { return breadbox; } }
+
+        //With the extensions in use: a capture still running this long after it starts, triggered or not, is stopped by
+        //the device and fails with Status.TimedOut set (I12). 0: no limit
+        public uint CaptureTimeoutMs { get; set; }
+
+        //Asks the board for the Breadbox extensions (CMD_BREADBOX_INFO), and uses them for captures from then on if it has
+        //them, at protocol version 2 or later. Firmware without them answers ERR_UNKNOWN_MSG, and nothing changes. Over USB
+        //only: the firmware sends the status block only there. Returns whether the extensions are now in use.
+        public bool EnableBreadboxExtensions()
+        {
+            if (isNetwork || capturing || baseStream == null)
+                return false;
+
+            try
+            {
+                OutputPacket pack = new OutputPacket();
+                pack.AddByte(CmdBreadboxInfo);
+                baseStream.Write(pack.Serialize());
+                baseStream.Flush();
+
+                var info = new BreadboxInfo();
+
+                while (true)
+                {
+                    string line = ReadLine(ReplyTimeoutMs);
+
+                    if (line == "END")
+                        break;
+
+                    if (line == "ERR_UNKNOWN_MSG")
+                        return false;
+
+                    int colon = line.IndexOf(':');
+
+                    if (colon < 0)
+                        return false;
+
+                    string key = line.Substring(0, colon), value = line.Substring(colon + 1);
+
+                    switch (key)
+                    {
+                        case "PROTOCOL": info.Protocol = int.Parse(value); break;
+                        case "SYSCLK": info.SystemClockHz = uint.Parse(value); break;
+                        case "SERIAL": info.Serial = value; break;
+                        case "TEMP": info.TemperatureC = double.Parse(value, System.Globalization.CultureInfo.InvariantCulture); break;
+                    }
+                }
+
+                if (info.Protocol < BreadboxMinProtocol || info.SystemClockHz == 0)
+                    return false;
+
+                breadbox = info;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         #endregion
 
         public LogicAnalyzerDriver(string ConnectionString)
@@ -309,9 +386,21 @@ namespace SharedDriver
 
                 var request = ComposeRequest(Session, requestedSamples, mode);
 
+                // With the Breadbox extensions, the same request as CMD_BREADBOX_CAPTURE, and a CAPTURE_OPTIONS after it
+                // when there is a timeout: u16 length (8), u16 reserved, u32 timeoutMs (LogicAnalyzer_Structs.h)
+                bool withStatus = breadbox != null;
+
                 OutputPacket pack = new OutputPacket();
-                pack.AddByte(1);
+                pack.AddByte(withStatus ? CmdBreadboxCapture : (byte)1);
                 pack.AddStruct(request);
+
+                if (withStatus && CaptureTimeoutMs > 0)
+                {
+                    byte[] options = new byte[8];
+                    BinaryPrimitives.WriteUInt16LittleEndian(options, 8);
+                    BinaryPrimitives.WriteUInt32LittleEndian(options.AsSpan(4), CaptureTimeoutMs);
+                    pack.AddBytes(options);
+                }
 
                 baseStream.Write(pack.Serialize());
                 baseStream.Flush();
@@ -322,7 +411,7 @@ namespace SharedDriver
                 {
                     capturing = true;
                     int generation = Interlocked.Increment(ref captureGeneration);
-                    Task.Run(() => ReadCapture(Session, requestedSamples, mode, generation, CaptureCompletedHandler));
+                    readTask = Task.Run(() => ReadCapture(Session, requestedSamples, mode, withStatus, generation, CaptureCompletedHandler));
                     return CaptureError.None;
                 }
                 return CaptureError.HardwareError;
@@ -330,8 +419,10 @@ namespace SharedDriver
             catch { return CaptureError.HardwareError; }
         }
 
-        private void ReadCapture(CaptureSession Session, int Samples, CaptureMode Mode, int Generation, Action<CaptureEventArgs>? CaptureCompletedHandler)
+        private void ReadCapture(CaptureSession Session, int Samples, CaptureMode Mode, bool WithStatus, int Generation, Action<CaptureEventArgs>? CaptureCompletedHandler)
         {
+            CaptureStatus? status = null;
+
             try
             {
                 Stream stream = baseStream ?? throw new IOException("The connection is closed");
@@ -344,11 +435,25 @@ namespace SharedDriver
                 int bytesPerSample = Mode == CaptureMode.Channels_8 ? 1 : (Mode == CaptureMode.Channels_16 ? 2 : 4);
 
                 // The reply has begun, and the rest of it comes straight after: the sample count, the samples, the stamp
-                // count and the stamps, read by one deadline sized from their length (I11)
-                long replyBytes = 4 + (long)Samples * bytesPerSample + 1 + expectedStamps * 4;
+                // count, the stamps and, with the extensions, the status block, read by one deadline sized from their
+                // length (I11)
+                long replyBytes = 4 + (long)Samples * bytesPerSample + 1 + expectedStamps * 4 + (WithStatus ? CaptureStatus.Version2Length : 0);
                 long deadline = Environment.TickCount64 + DataTimeoutMarginMs + replyBytes * 1000 / MinBytesPerSecond;
 
                 uint length = BinaryPrimitives.ReadUInt32LittleEndian(ReadExactly(stream, port, 4, deadline));
+
+                // With the extensions, a capture stopped by its timeout (I12), or whose samples the device could not place
+                // (F2), is sent with no samples and no stamps, and its status block says which
+                if (WithStatus && length == 0)
+                {
+                    ReadExactly(stream, port, 1, deadline);
+                    status = ReadStatus(stream, port, deadline);
+                    status.CrcMatches = BreadboxCrc32.Compute(ReadOnlySpan<byte>.Empty) == status.Crc32;
+
+                    throw new InvalidDataException(status.TimedOut ? $"The capture timed out ({CaptureTimeoutMs} ms) before it finished" :
+                                                   status.TailUnknown ? "The device could not tell where the samples ended (F2), and sent none" :
+                                                   "The device sent no samples");
+                }
 
                 // The device says how many samples and stamps it sends; read exactly those, so that a reply that differs
                 // from the request fails the capture instead of leaving the read waiting for bytes that never come (F38)
@@ -358,7 +463,8 @@ namespace SharedDriver
                 UInt32[] samples = new UInt32[length];
 
                 // The samples and the stamp count byte that follows them
-                using BinaryReader rdData = new BinaryReader(new MemoryStream(ReadExactly(stream, port, (int)length * bytesPerSample + 1, deadline)));
+                byte[] sampleBytes = ReadExactly(stream, port, (int)length * bytesPerSample + 1, deadline);
+                using BinaryReader rdData = new BinaryReader(new MemoryStream(sampleBytes));
 
                 switch (Mode)
                 {
@@ -391,6 +497,24 @@ namespace SharedDriver
                 if (stampsSent != expectedStamps)
                     throw new InvalidDataException($"The device sent {stampsSent} burst stamps; {expectedStamps} were expected");
 
+                // The status block: what was captured, as the device knows it (I10). The samples must give its CRC, and its
+                // counts must be what was sent
+                if (WithStatus)
+                {
+                    status = ReadStatus(stream, port, deadline);
+                    status.CrcMatches = BreadboxCrc32.Compute(sampleBytes.AsSpan(0, sampleBytes.Length - 1)) == status.Crc32;
+
+                    if (!status.CrcMatches)
+                        throw new InvalidDataException("The samples received do not give the CRC the device sent");
+
+                    if (status.SampleCount != length || status.StampCount != stampLength)
+                        throw new InvalidDataException($"The status block says {status.SampleCount} samples and {status.StampCount} stamps; {length} and {stampLength} were sent");
+                }
+
+                // SysTick, which the stamps count, runs at the system clock. Without the extensions the clock is not known,
+                // and is taken to be 200 MHz, 5 ns a tick, as before; on a 400 MHz board that doubles every gap (F40)
+                double nsPerTick = WithStatus && breadbox != null ? 1e9 / breadbox.SystemClockHz : 5;
+
                 List<BurstInfo> bursts = new List<BurstInfo>();
 
                 //If there are timestamps, we need to adjust them, there can be a jitter up to 1us caused
@@ -408,12 +532,12 @@ namespace SharedDriver
 
                     //Next we calculate the ns per sample and the ns per burst
                     double nsPerSample = 1000000000.0 / Session.Frequency;
-                    double ticksPerSample = nsPerSample / 5;
+                    double ticksPerSample = nsPerSample / nsPerTick;
                     double nsPerBurst = nsPerSample * Session.PostTriggerSamples;
 
-                    //We calculate the ticks per burst, as we know the device's CPU runs at 200Mhz we know that each
-                    //tick is 5ns, so we can determine how many ticks happen per burst
-                    double ticksPerBurst = nsPerBurst / 5;
+                    //We calculate the ticks per burst, from the ns per tick (see nsPerTick), so we can determine how many
+                    //ticks happen per burst
+                    double ticksPerBurst = nsPerBurst / nsPerTick;
 
                     for (int buc = 1; buc < timestamps.Length; buc++)
                     {
@@ -441,7 +565,7 @@ namespace SharedDriver
                     {
                         //In case of rollback, we need to adjust the timestamps
                         ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + 0xFFFFFFFF : timestamps[buc];
-                        delays[buc - 2] = (UInt64)((top - timestamps[buc - 1]) - ticksPerBurst) * 5;
+                        delays[buc - 2] = (UInt64)(((top - timestamps[buc - 1]) - ticksPerBurst) * nsPerTick);
                         Debug.WriteLine(delays[buc - 2]);
                     }
 
@@ -481,10 +605,14 @@ namespace SharedDriver
                 for (int buc = 0; buc < Session.CaptureChannels.Length; buc++)
                     ExtractSamples(Session.CaptureChannels[buc], buc, samples);
 
+                // Stopped while its reply was being read: StopCapture's captures are not reported
+                if (Generation != Volatile.Read(ref captureGeneration))
+                    return;
+
                 if (CaptureCompletedHandler != null)
-                    CaptureCompletedHandler(new CaptureEventArgs { Success = true, Session = Session });
+                    CaptureCompletedHandler(new CaptureEventArgs { Success = true, Session = Session, Status = status });
                 else if (CaptureCompleted != null)
-                    CaptureCompleted(this, new CaptureEventArgs { Success = true, Session = Session });
+                    CaptureCompleted(this, new CaptureEventArgs { Success = true, Session = Session, Status = status });
 
                 capturing = false;
             }
@@ -499,10 +627,26 @@ namespace SharedDriver
                 capturing = false;
 
                 if (CaptureCompletedHandler != null)
-                    CaptureCompletedHandler(new CaptureEventArgs { Success = false, Session = Session });
+                    CaptureCompletedHandler(new CaptureEventArgs { Success = false, Session = Session, Status = status, ErrorMessage = ex.Message });
                 else if (CaptureCompleted != null)
-                    CaptureCompleted(this, new CaptureEventArgs { Success = false, Session = Session });
+                    CaptureCompleted(this, new CaptureEventArgs { Success = false, Session = Session, Status = status, ErrorMessage = ex.Message });
             }
+        }
+
+        // Reads a capture's status block: its length first, then the rest, which a later version may have made longer
+        private static CaptureStatus ReadStatus(Stream stream, SerialPort? port, long deadline)
+        {
+            byte[] head = ReadExactly(stream, port, 2, deadline);
+            int length = BinaryPrimitives.ReadUInt16LittleEndian(head);
+
+            if (length < CaptureStatus.Version1Length || length > 4096)
+                throw new InvalidDataException($"A status block of {length} bytes");
+
+            byte[] block = new byte[length];
+            head.CopyTo(block, 0);
+            ReadExactly(stream, port, length - 2, deadline).CopyTo(block, 2);
+
+            return CaptureStatus.Parse(block);
         }
 
         // Waits for a capture's reply to begin. The device sends nothing until its trigger fires, which may be never, so
@@ -750,6 +894,24 @@ namespace SharedDriver
 
             // The read task stops at its next look, rather than waiting on the connection reopened below (F61)
             Interlocked.Increment(ref captureGeneration);
+
+            // With the extensions the device answers a cancel at once with CAPTURE_CANCELLED (I9), so the connection need
+            // not be reopened. The read task is let finish first: waiting, it ends at its next look; if the capture
+            // finished as it was cancelled, it reads that reply to its end, and the device, idle, ignores the cancel byte.
+            // Anything other than CAPTURE_CANCELLED falls back to the reopening below, which leaves the stream clean
+            if (breadbox != null && !isNetwork && sp != null)
+            {
+                try
+                {
+                    sp.Write(new byte[] { 0xFF }, 0, 1);
+                    sp.BaseStream.Flush();
+                    readTask?.Wait(ReplyTimeoutMs);
+
+                    if (ReadLine(3000) == "CAPTURE_CANCELLED")
+                        return true;
+                }
+                catch { }
+            }
 
             try
             {
