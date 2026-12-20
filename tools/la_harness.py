@@ -310,7 +310,8 @@ CMD_BREADBOX_INFO = 0x40
 CMD_BREADBOX_CAPTURE = 0x41
 CMD_BREADBOX_SET_CLOCK = 0x42   # Protocol 3 (I15): u32 kHz, little-endian; replies CLOCK:<Hz> or ERR_CLOCK
 
-BREADBOX_PROTOCOL_VERSION = 3
+BREADBOX_PROTOCOL_VERSION = 4
+CAPTURE_FLAG_FIND_TRIGGER = 0x00000002  # Protocol 4 (I21): CAPTURE_OPTIONS' flags, the trigger found in the samples
 
 # STATUS_BLOCK: natural alignment, little-endian. Version 1 has these fields (36 bytes); version 2
 # appends `flags` (40 bytes). A later version may only append fields, so a block is read by its
@@ -320,6 +321,7 @@ STATUS_BLOCK_FIELDS = ("length", "version", "overrun", "system_clock_hz", "sampl
                        "trigger_index", "valid_pre_samples", "armed_micros", "temperature_centi_c", "stamp_count", "crc32")
 STATUS_FLAG_TIMEOUT = 0x00000001
 STATUS_FLAG_TAIL_UNKNOWN = 0x00000002
+STATUS_FLAG_TRIGGER_NOT_FOUND = 0x00000004  # Protocol 4 (I21)
 OVERRUN_STATES = {0: "none", 1: "detected", 2: "unknown"}
 BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256 = 256 + 16  # As in LogicAnalyzer_Capture.c
 TEMPERATURE_NOT_READ = -32768
@@ -352,6 +354,7 @@ def parse_status_block(raw):
         block["flags"] = 0
     block["timed_out"] = bool(block["flags"] & STATUS_FLAG_TIMEOUT)
     block["tail_unknown"] = bool(block["flags"] & STATUS_FLAG_TAIL_UNKNOWN)
+    block["trigger_not_found"] = bool(block["flags"] & STATUS_FLAG_TRIGGER_NOT_FOUND)
     block["overrun"] = OVERRUN_STATES.get(block["overrun"], f"<{block['overrun']}>")
     period = block["sample_period_256"]
     block["sample_rate_hz"] = block["system_clock_hz"] * 256 / period if period else None
@@ -1278,9 +1281,23 @@ def gray_check(values, per_step, rate, full):
         if skipped:
             i = skipped[0]
             problems.append(f"{len(skipped)} changes not to the next count, first {values[i - 1]:X} -> {values[i]:X} at {i}")
+    # How many steps lie between two edges. In a Gray counter step n changes bit ctz(n): bit 0 on every odd step, and
+    # never on two steps in a row. So with CH1 (bit 0) captured, two bit-0 changes in a row are two steps apart, the
+    # step between them having changed only bits not captured, and any other two changes are consecutive steps.
+    # Counting by time instead misreads such a gap when a step is a few samples or less: at 3 MS/s, 1.5 samples, a
+    # two-step gap a little off the grid measures 2, 3 or 4 samples, and 2 or 4 round to the wrong count (plan step
+    # 30). Without bit 0 the steps are counted by time
+    def lowest_changed(i):
+        x = values[i] ^ values[i - 1]
+        return (x & -x).bit_length() - 1
+
+    bit0 = any(lowest_changed(i) == 0 for i in edges)
     steps = [0]
     for a, b in zip(edges, edges[1:]):
-        steps.append(steps[-1] + max(1, round((b - a) / per_step)))
+        if bit0:
+            steps.append(steps[-1] + (2 if lowest_changed(a) == 0 and lowest_changed(b) == 0 else 1))
+        else:
+            steps.append(steps[-1] + max(1, round((b - a) / per_step)))
     m = len(edges)
     ms, mp = sum(steps) / m, sum(edges) / m
     sxx = sum((s - ms) ** 2 for s in steps)

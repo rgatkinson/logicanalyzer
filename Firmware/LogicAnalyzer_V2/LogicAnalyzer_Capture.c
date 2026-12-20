@@ -100,6 +100,127 @@ static uint8_t captureBuffer[CAPTURE_BUFFER_SIZE] __attribute__((aligned(4)));
 #define CAPTURE_TYPE_BLAST 3
 #define CAPTURE_TYPE_HISTORY 4
 
+//The trigger's condition as the raw samples show it, so that GetBuffer can find where it began (I16, I21): a
+//sample shows it when ((sample >> triggerConditionShift) & triggerConditionMask) == triggerConditionValue.
+//Not known when the trigger's pins are not in the samples (below their first pin, or beyond the mode's width)
+static bool triggerConditionKnown;
+static uint8_t triggerConditionShift;
+static uint32_t triggerConditionMask;
+static uint32_t triggerConditionValue;
+
+//An Edge, Complex or Fast capture's trigger placed where its condition began in the samples (I21,
+//CAPTURE_FLAG_FIND_TRIGGER). The capture loop tests the trigger once per sample, after the trigger's own
+//delay (measured 2026-12-20: about 23 ns for Complex, 14 for Fast), so the trigger sample it gives comes 0 to
+//6 samples after the condition's first; GetBuffer looks back at most FIND_TRIGGER_WINDOW samples for it
+static bool findTrigger;                    //Set by SetFindTrigger for the next capture
+static bool lastTriggerNotFound;            //GetBuffer was asked to find the trigger, and could not
+#define FIND_TRIGGER_WINDOW 32
+
+//Returned by conditionStartBack when no sample it looked at shows the trigger's condition
+#define TRIGGER_NOT_SEEN 0xFFFFFFFFu
+
+//Sets the trigger's condition for a capture whose raw samples are modeBits wide from pin rawBase: pinCount
+//pins from pinBase reading value (bit 0 the first pin's)
+static void setTriggerCondition(uint8_t rawBase, uint32_t modeBits, uint8_t pinBase, uint8_t pinCount, uint32_t value)
+{
+    triggerConditionKnown = pinBase >= rawBase && (uint32_t)(pinBase - rawBase) + pinCount <= modeBits;
+    triggerConditionShift = pinBase - rawBase;
+    triggerConditionMask = (1u << pinCount) - 1;
+    triggerConditionValue = value;
+}
+
+//The width in bits of a raw sample in the buffer
+static inline uint32_t rawSampleBits(CHANNEL_MODE mode)
+{
+    return mode == MODE_8_CHANNEL ? 8 : (mode == MODE_16_CHANNEL ? 16 : 32);
+}
+
+//A raw sample of the ring, in the capture's width
+static inline uint32_t rawSample(uint32_t index)
+{
+    if(lastCaptureMode == MODE_8_CHANNEL)
+        return captureBuffer[index];
+    else if(lastCaptureMode == MODE_16_CHANNEL)
+        return ((uint16_t*)captureBuffer)[index];
+    else
+        return ((uint32_t*)captureBuffer)[index];
+}
+
+//Does a raw sample show the trigger's condition?
+static inline bool triggerConditionSeen(uint32_t sample)
+{
+    return ((sample >> triggerConditionShift) & triggerConditionMask) == triggerConditionValue;
+}
+
+//Looks back from the raw sample at index `sample`, at most `limit` samples, for the latest showing the trigger's
+//condition, then back to where that run of samples began. Returns how many samples back that is, or
+//TRIGGER_NOT_SEEN if none of them shows it; *cut is set if the run reached the limit, so that where it began was
+//not seen
+static uint32_t conditionStartBack(uint32_t sample, uint32_t limit, uint32_t maxSize, bool* cut)
+{
+    uint32_t back = 0;
+
+    while(back < limit && !triggerConditionSeen(rawSample(sample)))
+    {
+        sample = sample == 0 ? maxSize - 1 : sample - 1;
+        back++;
+    }
+
+    if(!triggerConditionSeen(rawSample(sample)))
+        return TRIGGER_NOT_SEEN;
+
+    while(back < limit && triggerConditionSeen(rawSample(sample == 0 ? maxSize - 1 : sample - 1)))
+    {
+        sample = sample == 0 ? maxSize - 1 : sample - 1;
+        back++;
+    }
+
+    *cut = back == limit && triggerConditionSeen(rawSample(sample == 0 ? maxSize - 1 : sample - 1));
+    return back;
+}
+
+void SetFindTrigger(bool find)
+{
+    findTrigger = find;
+    lastTriggerNotFound = false;
+}
+
+//Places an Edge, Complex or Fast capture's trigger where its condition began (I21), its samples ending at tail
+//in a ring of maxSize: returns the new tail, the window moved back by as many samples as the condition began
+//before the capture loop's trigger sample; or tail unchanged, with lastTriggerNotFound set, if the samples do
+//not show where it began
+static uint32_t placeFoundTrigger(uint32_t tail, uint32_t maxSize)
+{
+    lastTriggerNotFound = true;
+
+    uint32_t written = ringWrapped ? maxSize : tail + 1;
+
+    if(!triggerConditionKnown || written < lastPostSize)
+        return tail;
+
+    //The capture loop's trigger sample is the first of the post-trigger samples; the samples before it that
+    //were written are where the condition can have begun
+    uint32_t trigger = (tail + maxSize - (lastPostSize - 1)) % maxSize;
+    uint32_t before = written - lastPostSize;
+    uint32_t limit = before < FIND_TRIGGER_WINDOW ? before : FIND_TRIGGER_WINDOW;
+
+    //Once the ring has wrapped, the window can move back only as far as the ring holds samples beyond it: the
+    //sample before its oldest is its newest
+    uint32_t total = lastPreSize + lastPostSize;
+
+    if(ringWrapped && maxSize - total < limit)
+        limit = maxSize - total;
+
+    bool cut = false;
+    uint32_t back = conditionStartBack(trigger, limit, maxSize, &cut);
+
+    if(back == TRIGGER_NOT_SEEN || cut)
+        return tail;
+
+    lastTriggerNotFound = false;
+    return (tail + maxSize - back) % maxSize;
+}
+
 #ifdef SUPPORTS_COMPLEX_TRIGGER
 
 //A history capture (I16). After the trigger interrupt the CPU lets the ring run on for the post-trigger
@@ -148,9 +269,7 @@ struct pio_program HISTORY_CAPTURE_program = {
     .origin = -1,
 };
 
-static HISTORY_TRIGGER lastHistoryTrigger;          //The trigger of the history capture
-static uint8_t lastHistoryTriggerPinCount;          //Its channel count (1 for an edge)
-static uint16_t lastHistoryTriggerValue;            //Its pattern, or 1 for a falling edge
+static uint8_t lastHistoryTriggerPinCount;          //The history capture's trigger's channel count (1 for an edge)
 static const pio_program_t* historyTriggerProgram;  //The trigger program loaded, so that the cleanup removes that one
 static uint32_t historyValidPre;                    //Pre-trigger samples really captured, found by GetBuffer
 static uint32_t historySamplesPerWord;              //Samples in each word the ring's DMA moves: 4, 2 or 1 (I17)
@@ -884,9 +1003,10 @@ bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, co
     for(uint8_t i = 0; i < capturePinCount; i++)
         lastCapturePins[i] = pinMap[capturePins[i]];
 
-    //Store trigger info
+    //Store trigger info, and its pattern as the samples show it (I21)
     triggerPinBase = pinMap[triggerPinBase];
     lastTriggerPinBase = triggerPinBase;
+    setTriggerCondition(INPUT_PIN_BASE, rawSampleBits(captureMode), triggerPinBase, triggerPinCount, triggerValue);
 
     //Calculate clock divider based on frequency, it generates a clock 2x faster than the capture freequency
     float clockDiv = captureClockDivider(freq, 2);
@@ -1047,9 +1167,10 @@ bool StartCaptureComplex(uint32_t freq, uint32_t preLength, uint32_t postLength,
     for(uint8_t i = 0; i < capturePinCount; i++)
         lastCapturePins[i] = pinMap[capturePins[i]];
 
-    //Store trigger info
+    //Store trigger info, and its pattern as the samples show it (I21)
     triggerPinBase = pinMap[triggerPinBase];
     lastTriggerPinBase = triggerPinBase;
+    setTriggerCondition(INPUT_PIN_BASE, rawSampleBits(captureMode), triggerPinBase, triggerPinCount, triggerValue);
 
     //Calculate clock divider based on frequency, it generates a clock 2x faster than the capture freequency
     float clockDiv = captureClockDivider(freq, 2);
@@ -1327,9 +1448,7 @@ bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength,
     lastCaptureComplexFast = true;
     lastTriggerPinInverted = false;
     lastCaptureMode = captureMode;
-    lastHistoryTrigger = triggerKind;
     lastHistoryTriggerPinCount = triggerKind == HISTORY_TRIGGER_EDGE ? 1 : triggerPinCount;
-    lastHistoryTriggerValue = triggerValue;
     historyValidPre = 0;
 
     //A history capture takes no timestamps; without this a previous measured capture's would be sent (F7)
@@ -1351,6 +1470,11 @@ bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength,
     triggerPinBase = pinMap[triggerPinBase];
     lastTriggerPinBase = triggerPinBase;
     lastTriggerPin = triggerPinBase;
+
+    //Its condition in the samples, which run from GPIO0: an edge's active level (its pin is not inverted), or
+    //the pattern
+    setTriggerCondition(0, modeBits, triggerPinBase, lastHistoryTriggerPinCount,
+                        triggerKind == HISTORY_TRIGGER_EDGE ? (triggerValue ? 0 : 1) : triggerValue);
 
     //One state machine cycle per sample
     float clockDiv = captureClockDivider(freq, 1);
@@ -1472,26 +1596,6 @@ bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength,
     return true;
 }
 
-//A raw sample of a history capture's ring, in the capture's width: GPIO0 upwards (I16)
-static inline uint32_t historyRaw(uint32_t index)
-{
-    if(lastCaptureMode == MODE_8_CHANNEL)
-        return captureBuffer[index];
-    else if(lastCaptureMode == MODE_16_CHANNEL)
-        return ((uint16_t*)captureBuffer)[index];
-    else
-        return ((uint32_t*)captureBuffer)[index];
-}
-
-//Does a raw sample show the history capture's trigger condition: an edge's active level, or the pattern?
-static inline bool historyTriggerSeen(uint32_t sample)
-{
-    uint32_t mask = (1u << lastHistoryTriggerPinCount) - 1;
-    uint32_t value = lastHistoryTrigger == HISTORY_TRIGGER_EDGE ? (lastHistoryTriggerValue ? 0 : 1) : lastHistoryTriggerValue;
-
-    return ((sample >> lastTriggerPinBase) & mask) == value;
-}
-
 //Finds a history capture's trigger in its raw samples, ending at tail in a ring of maxSize (I16), and
 //returns the index of the last sample to send, the post-trigger samples after it; or CAPTURE_TAIL_UNKNOWN if
 //there is no trigger to be found (F2). Sets historyValidPre.
@@ -1501,13 +1605,13 @@ static uint32_t historyPlaceTrigger(uint32_t tail, uint32_t maxSize)
     uint32_t written = ringWrapped ? maxSize : tail + 1;
 
     //The trigger input is set from when the trigger program fired to the end: walk back along that run
-    if(!(historyRaw(tail) & inputBit))
+    if(!(rawSample(tail) & inputBit))
         return CAPTURE_TAIL_UNKNOWN;
 
     uint32_t trigger = tail;
     uint32_t run = 1;
 
-    while(run < written && (historyRaw(trigger == 0 ? maxSize - 1 : trigger - 1) & inputBit))
+    while(run < written && (rawSample(trigger == 0 ? maxSize - 1 : trigger - 1) & inputBit))
     {
         trigger = trigger == 0 ? maxSize - 1 : trigger - 1;
         run++;
@@ -1519,30 +1623,16 @@ static uint32_t historyPlaceTrigger(uint32_t tail, uint32_t maxSize)
 
     //The trigger's own edge or pattern came a few samples before its program raised the output. If its channels
     //are in the samples, look back for the latest sample showing it, then back to where that began
-    uint32_t modeBits = lastCaptureMode == MODE_8_CHANNEL ? 8 : (lastCaptureMode == MODE_16_CHANNEL ? 16 : 32);
-
-    if(lastTriggerPinBase + lastHistoryTriggerPinCount <= modeBits)
+    if(triggerConditionKnown)
     {
         uint32_t before = written - run;
         uint32_t limit = before < HISTORY_REFINE_WINDOW ? before : HISTORY_REFINE_WINDOW;
-        uint32_t sample = trigger;
-        uint32_t back = 0;
+        bool cut = false;
+        uint32_t back = conditionStartBack(trigger, limit, maxSize, &cut);
 
-        while(back < limit && !historyTriggerSeen(historyRaw(sample)))
+        if(back != TRIGGER_NOT_SEEN)
         {
-            sample = sample == 0 ? maxSize - 1 : sample - 1;
-            back++;
-        }
-
-        if(historyTriggerSeen(historyRaw(sample)))
-        {
-            while(back < limit && historyTriggerSeen(historyRaw(sample == 0 ? maxSize - 1 : sample - 1)))
-            {
-                sample = sample == 0 ? maxSize - 1 : sample - 1;
-                back++;
-            }
-
-            trigger = sample;
+            trigger = (trigger + maxSize - back) % maxSize;
             run += back;
         }
     }
@@ -1764,13 +1854,15 @@ bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, 
     for(uint8_t i = 0; i < capturePinCount; i++)
         lastCapturePins[i] = pinMap[capturePins[i]];
 
-    //Store trigger info
+    //Store trigger info, and its condition as the samples show it (I21): the pin set, since a falling-edge
+    //capture inverts it
     triggerPin = pinMap[triggerPin];
     lastTriggerPin = triggerPin;
+    setTriggerCondition(INPUT_PIN_BASE, rawSampleBits(captureMode), triggerPin, 1, 1);
 
     //Calculate clock divider based on frequency, it generates a clock 2x faster than the capture freequency
     float clockDiv = captureClockDivider(freq, 2);
-    
+
     //Store the PIO unit and clear program memory
     capturePIO = pio0;
     pio_clear_instruction_memory(capturePIO);
@@ -1906,6 +1998,7 @@ void GetCaptureStatus(CAPTURE_STATUS* status)
 
     //Only GetBuffer sets lastTailUnknown, so it describes this capture only once GetBuffer has processed it
     status->tailUnknown = captureProcessed && lastTailUnknown;
+    status->triggerNotFound = captureProcessed && lastTriggerNotFound;
 
     //Once the ring has wrapped, every pre-trigger sample asked for is real. Before that, only those
     //written before the trigger are, and the rest still hold the fill memset put there. lastTail is
@@ -1964,6 +2057,12 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
                 lastTail = historyPlaceTrigger(lastTail, maxSize);
         }
         #endif
+
+        //An Edge, Complex or Fast capture's trigger where its condition began, if the host asked (I21). The
+        //request was refused with bursts or Blast, so there is one trigger, with samples before it
+        if(findTrigger && lastLoopCount == 0 && lastTail < maxSize &&
+           (lastCaptureType == CAPTURE_TYPE_SIMPLE || lastCaptureType == CAPTURE_TYPE_COMPLEX || lastCaptureType == CAPTURE_TYPE_FAST))
+            lastTail = placeFoundTrigger(lastTail, maxSize);
 
         //Calculate start position. A tail find_capture_tail could not find (CAPTURE_TAIL_UNKNOWN), or any outside
         //the buffer, places nothing: then no samples are processed or sent, rather than memory indexed with it (F2)

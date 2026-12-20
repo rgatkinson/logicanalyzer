@@ -7,7 +7,8 @@ soak of 3,000 captures of the Teensy test signal (Phase 1, "Progress", step 17).
 I10 and I12 came with Phase 1, and I11 and I13 are done (steps 14, 18-21). Phase 2's "Done
 when" is met (steps 23 and 24, the second the fix of a transfer stall the first found). Phase
 3 is under way: I15 is done (step 25); I16 works on board 1 (step 26), and with I17's packing
-at 400 MS/s with channels 1-14; 24 channels stay at half the system clock (step 27).
+at 400 MS/s with channels 1-14; 24 channels stay at half the system clock (step 27). I21: the
+delays measured (step 28), and the device now finds the trigger in the samples (step 29).
 Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is open. I8 is closed
 with no change (step 13; Bob agreed, 2026-12-19).
 
@@ -1645,6 +1646,95 @@ matter for blast captures. For the other modes, measure them with the test sourc
       passing again; `soak --signal`, 100 of 100 ordinary captures; `i16_test_500.py`, 30 of
       30; and `i17_test.py` over 15 rounds, 318 of 318 (300 packed captures at 400, 333.3, 200
       and 100 MS/s, 15 of 24 channels at 200 MS/s, and the refusals), none with an overrun.
+    - **I16's check, thousands of captures** (`%TEMP%\la-tools\i17_soak.py`, after Bob's
+      commit of steps 24-27): 2,000 of 2,000 history captures at 400 MS/s, in turn Edge rising
+      and falling on CH11, Complex and Fast on CH9-CH12 = 6 with 14 channels, and Edge on CH6
+      with 6, each checked sample by sample; no overrun, every trigger at `pre`, every edge
+      within 2.09 samples. 6.9 minutes.
+28. **I21, 2026-12-20: the trigger delays of ordinary captures, measured** (Phase 3).
+    - **How** (`%TEMP%\la-tools\i21_delays.py`): raw protocol, no offset applied, 24 channels,
+      2,000 + 2,000 samples, the Gray counter (500 ns a step) started after arming, so that
+      the trigger condition falls at a random phase of the sample grid. d is how many samples
+      after the first sample showing the condition (CH11 rising; CH9-CH12 = 6) the device's
+      trigger sample comes. 30 captures per row:
+
+      | Trigger | 200 MS/s | 100 MS/s | 50 MS/s | 20 MS/s | 10 MS/s |
+      |---|---|---|---|---|---|
+      | Edge | 0: 30 | 0: 22, 1: 8 | 0: 20, 1: 10 | 0: 20, 1: 10 | 0: 16, 1: 14 |
+      | Complex | 4: 10, 5: 16, 6: 4 | 2: 5, 3: 25 | 1: 12, 2: 18 | 0: 1, 1: 29 | 0: 4, 1: 26 |
+      | Fast | 3: 13, 4: 17 | 2: 30 | 1: 26, 2: 4 | 0: 8, 1: 22 | 0: 9, 1: 21 |
+
+    - **Reading it:** the capture loop tests the trigger once per sample, so d takes two
+      neighbouring values in proportions set by the delay, three for Complex at 200 MS/s
+      (its trigger loop is three instructions, 7.5 ns, more than a sample). From the means,
+      Complex lags about 22-24 ns and Fast 12-15 ns (the 10 MS/s rows, where d is 0 or 1,
+      give 37 and 20, with an uncertainty of about 6 ns). The driver's constants, 25 and 15
+      ns with its rounding, pick the most frequent d at every rate but two: Fast at 200 MS/s
+      (3, right 13 times in 30; 4 would be 17) and at 10 MS/s (0, right 9 times; 1 would be
+      21). Edge, which the driver does not offset, has its trigger sample on the edge's first
+      sample from 30 of 30 at 200 MS/s down to 16 of 30 at 10 MS/s.
+    - **So no constant places the trigger exactly:** at best 53-100 % of captures, by rate and
+      trigger. The firmware has the trigger's pins in every raw sample, whether or not they
+      are captured, so it can find the condition's start in the data, as history captures do
+      (step 26).
+    - **Bob's call (2026-12-20): find it on the device.**
+29. **I21, 2026-12-20: the trigger found in the samples, protocol 4** (Phase 3).
+    - **The protocol** (`LogicAnalyzer_Structs.h`): `CAPTURE_FLAG_FIND_TRIGGER` (0x2) in
+      `CAPTURE_OPTIONS`' flags, refused with bursts or a Blast trigger;
+      `STATUS_FLAG_TRIGGER_NOT_FOUND` (0x4) in the status block. Protocol 4.
+    - **The firmware** (`LogicAnalyzer_Capture.c`): each capture start records its trigger's
+      condition as the raw samples show it (`setTriggerCondition`: shift, mask and value; not
+      known when the pins are outside the mode's width). `GetBuffer`, when asked
+      (`SetFindTrigger`, from the request's flags), looks back from the capture loop's trigger
+      sample, at most 32 samples (`FIND_TRIGGER_WINDOW`), and no further than the samples
+      written or the ring's spare room, for the latest sample showing the condition, then back
+      to where that run began (`conditionStartBack`), and moves the tail back by as much, so
+      that the window and `validPreSamples` follow. If it cannot, the placement is the capture
+      loop's, and the status block says so. History captures now use the same helpers
+      (`rawSample`, `triggerConditionSeen`, `conditionStartBack`), in place of their own.
+    - **The driver** (`FindsTrigger`): asks for it with protocol 4, an Edge, Complex or Fast
+      trigger, no bursts, and the trigger's channels within the capture mode's (so not the
+      external trigger), and then applies no `TriggerDelays` offset; otherwise the offset as
+      before. `CaptureStatus.TriggerNotFound`; CLCapture's JSON `trigger_not_found`. The
+      harness knows protocol 4 and the new flags.
+    - **On board 1:** `i21_delays.py ... find`, the measurement above with the flag: d = 0 in
+      450 of 450 captures (all 15 rows 30 of 30), none reported not found.
+      `%TEMP%\la-tools\clcapture_find.py`, through CLCapture: Edge rising and falling, Complex
+      and Fast at 200, 50 and 10 MS/s, every trigger sample the condition's first (3 to 5
+      captures each, twice), where `--stock`, for comparison, was a sample off in some
+      (Fast at 10 MS/s in 4 of 5); a pattern on CH9-CH12 with CH1-CH8 captured is not asked
+      for, and gets the old offset (2 samples at 50 MS/s); sent anyway on the raw protocol, it
+      is reported not found, the capture still sent; the flag with bursts or Blast refused.
+      28 of 28.
+    - **Regression** (`regress_i17.sh`, extended): the step 24/25 suites pass but for one
+      `vcd_test` case (below); `soak --signal` 100 of 100; `i16_test_500.py` 30 of 30;
+      `i17_test.py` 108 of 108; `clcapture_history.py` 13 of 13; `i17_soak.py` 500 of 500 at
+      400 MS/s; `i21_delays.py ... find` 450 of 450 again.
+    - **Found, not caused by this:** `vcd_test.py`'s "edge 3 MS/s, 8 ch" case fails now and
+      then: an edge 1-2 samples (333-667 ns) off its schedule mid-capture, overrun none.
+      `%TEMP%\la-tools\edge3m_probe.py` repeats it: on this build 8 of 20 pass with the
+      extensions and 10 of 20 with `--stock`; on the committed firmware (`HEAD`, built and
+      flashed for the purpose, then replaced) 14 and 12 of 20. So it predates this work, and
+      the stock path, where the device does not look for the trigger, fails alike. The same
+      signal at 10 MS/s passes every time. Earlier regressions passed this case each time
+      they ran it (four runs), so its rate has changed or was luck. Neither the analyser nor
+      the Teensy was at fault: step 30.
+30. **The 3 MS/s `vcd_test` failures, 2026-12-20: the harness's Gray check, fixed.**
+    - **The cause** (`la_harness.gray_check`): with 8 of the counter's 24 bits captured, one
+      step in 256 changes only bits not captured, and the check counted the steps between two
+      edges by time, `round(samples / per_step)`. At 1.5 samples a step, a two-step gap a
+      little off the sample grid measures 2, 3 or 4 samples; 2 and 4 round to the wrong count,
+      and every later edge then looks 1-2 samples off. The 24-channel cases have no gaps, and
+      at 10 MS/s a step is 5 samples, so they never failed. Synthetic captures
+      (`%TEMP%\la-tools\graycheck_jitter.py`) showed it: with edges jittered by only 0.1
+      sample, 20 of 20 correct captures failed.
+    - **The fix:** step n of a Gray counter changes bit ctz(n), so with CH1 (bit 0) captured
+      two bit-0 changes in a row are exactly two steps apart and any other two changes one;
+      the check now counts that way, and by time only without bit 0. A unit test
+      (`test_few_samples_per_step_with_gaps_passes`, 61 tests) fails on the old check and
+      passes on the new; jitter up to 0.2 sample now passes 20 of 20.
+    - **On board 1:** `edge3m_probe.py`, 20 of 20 with the extensions and 20 of 20 with
+      `--stock` (8 and 10 of 20 before); `vcd_test.py` 4 of 4, three runs.
 
 **Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
 repository must not build with files from the Breadbox repository. Today it does, in three
@@ -2522,6 +2612,12 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Seen on board 1, 2026-12-19* (Phase 1 "Progress", step 20): at 10 MS/s the driver's offset
   of one sample puts the output's trigger sample one before the pattern in about 1 Complex
   capture in 5 (Gray counter, 16 of 20 on the pattern), with either protocol. Not fixed: I21.
+
+  *Measured and fixed 2026-12-20* (Phase 1 "Progress", steps 28 and 29): Complex lags about
+  23 ns and Fast 14, but where the condition falls between samples decides the trigger
+  sample, so no constant can be exact. With protocol 4 the device finds the trigger in the
+  samples, and the driver then applies no offset; with stock firmware, `--stock`, or a
+  trigger outside the samples, the constants remain.
 
 - **F63** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:655`

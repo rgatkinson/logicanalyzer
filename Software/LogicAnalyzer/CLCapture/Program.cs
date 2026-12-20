@@ -508,6 +508,7 @@ string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string devi
         summary["crc_matches"] = status.CrcMatches;
         summary["timed_out"] = status.TimedOut;
         summary["tail_unknown"] = status.TailUnknown;
+        summary["trigger_not_found"] = status.TriggerNotFound;
     }
 
     if (result.Success && session.Bursts != null && session.Bursts.Length > 0)

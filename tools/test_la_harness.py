@@ -313,6 +313,17 @@ class SignalCheckTests(unittest.TestCase):
             self.assertEqual(problems, [], detail)
             self.assertLess(shift, 0.01)
 
+    def test_few_samples_per_step_with_gaps_passes(self):
+        # vcd_test.py's 3 MS/s case (plan step 30): 8 of the 24 bits, 1.50006 samples a step. One step in 256 changes
+        # only bits not captured, and with edges a little off the grid such a two-step gap measures 2, 3 or 4 samples;
+        # counted by time, 2 or 4 rounds to the wrong number of steps, and every later edge then looks 1.5 samples off.
+        # Jitter up to 0.2 keeps consecutive edges 1.1 samples apart, so two never land on one sample
+        for seed in range(5):
+            values = gray_samples(14000, 1.50006, 0xFF, jitter=0.2, seed=seed, start=seed * 37)
+            problems, detail, shift = h.gray_check(values, 1.50006, 3_000_117, False)
+            self.assertEqual(problems, [], detail)
+            self.assertLess(shift, 0.9)
+
     def test_jitter_passes(self):
         # Edges up to a sample either way: within the allowance, and no step
         for seed in range(5):

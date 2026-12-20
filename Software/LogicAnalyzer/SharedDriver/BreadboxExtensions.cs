@@ -37,6 +37,7 @@ namespace SharedDriver
         public const int Version2Length = 40;
         public const uint FlagTimeout = 0x1;
         public const uint FlagTailUnknown = 0x2;
+        public const uint FlagTriggerNotFound = 0x4;    // Version 4 (I21): asked to find the trigger in the samples, the device could not
         public const short TemperatureNotRead = short.MinValue;
 
         public int Version { get; set; }
@@ -54,6 +55,7 @@ namespace SharedDriver
 
         public bool TimedOut => (Flags & FlagTimeout) != 0;
         public bool TailUnknown => (Flags & FlagTailUnknown) != 0;
+        public bool TriggerNotFound => (Flags & FlagTriggerNotFound) != 0;
 
         // The sample rate the divider really gives, which can differ from the one requested
         public double SampleRateHz => SamplePeriod256 == 0 ? 0 : SystemClockHz * 256.0 / SamplePeriod256;

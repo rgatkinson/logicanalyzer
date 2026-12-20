@@ -392,7 +392,7 @@ static void sendStatusBlock(uint8_t* buffer, uint32_t first, uint32_t length, ui
     block.armedMicros = capture.armedMicros;
     block.temperatureCentiC = readTemperatureCentiC();
     block.stampCount = stampCount;
-    block.flags = flags | (capture.tailUnknown ? STATUS_FLAG_TAIL_UNKNOWN : 0);
+    block.flags = flags | (capture.tailUnknown ? STATUS_FLAG_TAIL_UNKNOWN : 0) | (capture.triggerNotFound ? STATUS_FLAG_TRIGGER_NOT_FOUND : 0);
 
     //Without samples there is no trigger sample, nor pre-trigger ones
     if(sampleCount)
@@ -650,6 +650,18 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                         CAPTURE_REQUEST* req = &request;
 
                         bool started = false;
+
+                        //Finding the trigger in the samples (I21) looks back from a single trigger: not with bursts,
+                        //nor with Blast, which has no samples before its trigger
+                        bool findTrigger = (requestFlags & CAPTURE_FLAG_FIND_TRIGGER) != 0;
+
+                        if(findTrigger && !(requestFlags & CAPTURE_FLAG_HISTORY) && (req->triggerType == 3 || req->loopCount != 0))
+                        {
+                            sendResponse("CAPTURE_ERROR\n", fromWiFi);
+                            break;
+                        }
+
+                        SetFindTrigger(findTrigger);
 
                         #ifdef SUPPORTS_COMPLEX_TRIGGER
 

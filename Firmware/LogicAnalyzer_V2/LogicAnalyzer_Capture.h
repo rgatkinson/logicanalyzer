@@ -32,8 +32,13 @@ typedef struct
     uint32_t validPreSamples;       //Pre-trigger samples really captured; the triggerIndex - validPreSamples before them are fill
     uint32_t armedMicros;           //Time from the start of the capture to its end
     bool tailUnknown;               //GetBuffer could not place the samples, and returned none (F2)
+    bool triggerNotFound;           //SetFindTrigger asked GetBuffer to find the trigger in the samples, and it could not (I21)
 
 } CAPTURE_STATUS;
+
+//Whether the next capture's GetBuffer is to place an Edge, Complex or Fast trigger where its condition began in
+//the samples (I21, CAPTURE_FLAG_FIND_TRIGGER). Set before each capture is started
+void SetFindTrigger(bool find);
 
 bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, uint8_t loopCount, uint8_t measureBursts, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPin, bool invertTrigger, CHANNEL_MODE captureMode);
 bool StartCaptureBlast(uint32_t freq, uint32_t length, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPin, bool invertTrigger, CHANNEL_MODE captureMode);

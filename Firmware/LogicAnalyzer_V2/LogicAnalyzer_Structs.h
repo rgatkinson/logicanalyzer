@@ -51,8 +51,9 @@
     //Version 1: the info reply and the status block (I10). Version 2: CAPTURE_OPTIONS with a capture
     //timeout, and the status block's flags (I12, and F2's); captures polled continuously, and a cancel
     //answered with CAPTURE_CANCELLED (I9). Version 3: CMD_BREADBOX_SET_CLOCK, and SYSCLK_MIN and
-    //SYSCLK_MAX in the info reply (I15); CAPTURE_OPTIONS' flags, and history captures (I16)
-    #define BREADBOX_PROTOCOL_VERSION 3
+    //SYSCLK_MAX in the info reply (I15); CAPTURE_OPTIONS' flags, and history captures (I16). Version 4:
+    //CAPTURE_FLAG_FIND_TRIGGER and STATUS_FLAG_TRIGGER_NOT_FOUND (I21)
+    #define BREADBOX_PROTOCOL_VERSION 4
 
     //May follow the CAPTURE_REQUEST of CMD_BREADBOX_CAPTURE, little-endian as laid out here. A later
     //version may only append fields, so the firmware takes `length` bytes and uses those it knows
@@ -74,8 +75,17 @@
     //arming, one per state machine cycle (up to the system clock), with the trigger found in the data
     #define CAPTURE_FLAG_HISTORY 0x00000001
 
+    //Version 4: an Edge, Complex or Fast capture's trigger sample placed where its edge or pattern began in
+    //the samples, rather than where the capture loop saw it, a few samples later (I21). Not with bursts or a
+    //Blast trigger, which are refused; a history capture always does this
+    #define CAPTURE_FLAG_FIND_TRIGGER 0x00000002
+
     #define STATUS_FLAG_TIMEOUT 0x00000001      //The capture's timeout expired before it finished: no samples were sent
     #define STATUS_FLAG_TAIL_UNKNOWN 0x00000002 //The capture finished, but the DMA's state placed none of its samples: none were sent (F2)
+    //Version 4: CAPTURE_FLAG_FIND_TRIGGER was asked, but the samples did not show where the trigger's
+    //condition began (its pins outside the mode's width, or a glitch too short to be sampled): the trigger
+    //sample is where the capture loop saw it
+    #define STATUS_FLAG_TRIGGER_NOT_FOUND 0x00000004
 
     //Sent after the timestamps of a capture started with CMD_BREADBOX_CAPTURE, little-endian as
     //laid out here (natural alignment, no padding). A later version may only append fields, so a

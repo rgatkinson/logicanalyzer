@@ -100,6 +100,11 @@ namespace SharedDriver
         const int HistoryMaxPostMicros = 5000;
         const uint CaptureFlagHistory = 0x1;
 
+        //Version 4: CAPTURE_FLAG_FIND_TRIGGER (I21), the device placing an Edge, Complex or Fast trigger where its edge or
+        //pattern began in the samples, so that no TriggerDelays offset is needed (ComposeRequest)
+        const int BreadboxFindTriggerProtocol = 4;
+        const uint CaptureFlagFindTrigger = 0x2;
+
         #endregion
 
         #region Breadbox extensions
@@ -221,6 +226,26 @@ namespace SharedDriver
             int usable = BufferSize / (mode == CaptureMode.Channels_8 ? 1 : (mode == CaptureMode.Channels_16 ? 2 : 4)) - HistoryReserve;
 
             return new CaptureLimits { MinPreSamples = 0, MaxPreSamples = usable, MinPostSamples = 1, MaxPostSamples = usable };
+        }
+
+        //Whether the device is asked to find this capture's trigger in its samples (I21): with the extensions at protocol 4 or
+        //later, for an Edge, Complex or Fast trigger without bursts (the firmware refuses the flag with bursts or Blast), whose
+        //channels are in the samples: the capture mode's 8, 16 or 24 channels from the first, which leaves out the external
+        //trigger. Otherwise the TriggerDelays offset is applied as before. A history capture always finds its trigger, and
+        //takes no flag for it
+        bool FindsTrigger(CaptureSession session)
+        {
+            if (breadbox == null || breadbox.Protocol < BreadboxFindTriggerProtocol || session.History || session.LoopCount != 0)
+                return false;
+
+            if (session.TriggerType != TriggerType.Edge && session.TriggerType != TriggerType.Complex && session.TriggerType != TriggerType.Fast)
+                return false;
+
+            var mode = GetCaptureMode(session.CaptureChannels.Select(c => c.ChannelNumber).ToArray());
+            int sampleChannels = mode == CaptureMode.Channels_8 ? 8 : (mode == CaptureMode.Channels_16 ? 16 : 24);
+            int lastTriggerChannel = session.TriggerChannel + (session.TriggerType == TriggerType.Edge ? 1 : session.TriggerBitCount) - 1;
+
+            return session.TriggerChannel >= 0 && lastTriggerChannel < sampleChannels;
         }
 
         //A history capture's highest rate, as the firmware's StartCaptureHistory sets it: its ring's DMA keeps up with a
@@ -491,19 +516,20 @@ namespace SharedDriver
                 // when there is a timeout or a flag: u16 length, u16 reserved, u32 timeoutMs, then (protocol 3, 12 bytes)
                 // u32 flags (LogicAnalyzer_Structs.h)
                 bool withStatus = breadbox != null;
+                uint flags = (Session.History ? CaptureFlagHistory : 0) | (FindsTrigger(Session) ? CaptureFlagFindTrigger : 0);
 
                 OutputPacket pack = new OutputPacket();
                 pack.AddByte(withStatus ? CmdBreadboxCapture : (byte)1);
                 pack.AddStruct(request);
 
-                if (withStatus && (CaptureTimeoutMs > 0 || Session.History))
+                if (withStatus && (CaptureTimeoutMs > 0 || flags != 0))
                 {
-                    byte[] options = new byte[Session.History ? 12 : 8];
+                    byte[] options = new byte[flags != 0 ? 12 : 8];
                     BinaryPrimitives.WriteUInt16LittleEndian(options, (ushort)options.Length);
                     BinaryPrimitives.WriteUInt32LittleEndian(options.AsSpan(4), CaptureTimeoutMs);
 
-                    if (Session.History)
-                        BinaryPrimitives.WriteUInt32LittleEndian(options.AsSpan(8), CaptureFlagHistory);
+                    if (flags != 0)
+                        BinaryPrimitives.WriteUInt32LittleEndian(options.AsSpan(8), flags);
 
                     pack.AddBytes(options);
                 }
@@ -969,7 +995,10 @@ namespace SharedDriver
                 double samplePeriod = 1000000000.0 / session.Frequency;
                 double delay = session.TriggerType == TriggerType.Fast ? TriggerDelays.FastTriggerDelay : TriggerDelays.ComplexTriggerDelay;
                 double delayPeriod = (1.0 / MaxFrequency) * 1000000000.0 * delay;
-                int offset = (int)(Math.Round((delayPeriod / samplePeriod) + 0.3, 0));
+
+                // The window is moved by the trigger's delay (F62), unless the device finds the trigger in its samples
+                // (I21), which places it exactly where no fixed offset can
+                int offset = FindsTrigger(session) ? 0 : (int)(Math.Round((delayPeriod / samplePeriod) + 0.3, 0));
 
                 CaptureRequest request = new CaptureRequest
                 {
