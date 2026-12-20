@@ -11,7 +11,7 @@ namespace CLCapture
         public CLChannel(string Definition) 
         {
             if(string.IsNullOrWhiteSpace(Definition)) 
-                throw new ArgumentNullException("Missing channel definition.");
+                throw new ArgumentException("Missing channel definition.");
 
             var inputParts = Definition.Trim().Split(":");
 

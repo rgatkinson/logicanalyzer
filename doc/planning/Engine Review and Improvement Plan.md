@@ -2,8 +2,11 @@
 
 # Engine Review and Improvement Plan
 
-**Status, 2026-12-19:** under way. Bob has answered Decisions 1-4 (see "Decisions for Bob"),
-and work starts with Phase 0. Decisions 5 and 6 are open.
+**Status, 2026-12-19:** under way. Phases 0 and 1 are done: Phase 1's "Done when" was met by a
+soak of 3,000 captures of the Teensy test signal (Phase 1, "Progress", step 17). Phase 2 has
+begun: I9, I10 and I12 came with Phase 1, I11 is done (steps 14 and 18), and I13 is next.
+Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is open, and Bob has yet
+to agree I8's "no change" (step 13).
 
 **Why:** Breadbox, Bob's Z80 emulator project, is to use five of these analysers (V6.0 boards
 with a Raspberry Pi Pico 2) to measure the timing of a Teensy 4.1's pins to within a few
@@ -45,7 +48,9 @@ whole codebase found; and plans the work.
   support, the GUI, TerminalCapture, the signal description language, the publishing scripts
   and the legacy firmware.
 - **None was reproduced by running code.** They come from reading it; see "How far the
-  findings are verified" below.
+  findings are verified" below. (That was so when the review was written. Since then the work
+  has reproduced several on board 1, F8, F9, F11 and F26 among them; each finding's note in
+  Appendix A says what was run.)
 - **The plan:** Phase 0 sets up the firmware build and a known test signal; Phase 1 fixes
   correctness; Phase 2 automation; Phase 3 adds measurement capability. The decisions needed
   from Bob are at the end.
@@ -520,6 +525,8 @@ matter for blast captures. For the other modes, measure them with the test sourc
      cycle); or a bare Pico 2, if one is at hand (Decision 4).
    - **Uses:** it gives known edges for every check in this plan, and channel-to-channel skew
      when one pin is fanned out to every channel.
+   - **Done, 2026-12-19:** the second Teensy runs `tools/teensy_signal`, wired to all 24
+     channels; see Phase 1, "Progress", step 16.
 4. **A host test harness:** a Python script that runs CLCapture, reads its output, and checks
    the captured pattern against what the source drove. It becomes the regression test for
    every later phase.
@@ -546,7 +553,10 @@ matter for blast captures. For the other modes, measure them with the test sourc
        16-channel capture of 102,000 samples at 100 MS/s passes. A capture that never
        triggers is stopped after the timeout, and the board answers afterwards.
      - **Not yet checked:** `clock`, `counter` and the edge half of `trigger` on real signals.
-       They need step 3's source.
+       They need step 3's source. (Since then `counter` and `trigger` have been run on the
+       Teensy's signal, Phase 1, "Progress", step 14; `clock` still has not.)
+   - **Commands added since,** each described in its header: `fuzz`, `abandon`, `status`,
+     `soak`, `soak --breadbox` and `soak --signal` (Phase 1, "Progress", steps 1-17).
    - **For step 3,** the harness's `counter` check suggests a pattern for the Teensy probe: a
      binary counter written to adjacent GPIO6 pins, one store per step, at a known interval.
      One capture then shows lost or repeated samples, wrong channel order, stuck channels and
@@ -899,7 +909,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
         SDK's own background `tud_task` takes, and a stuck control endpoint is what corrupting
         TinyUSB's state would look like. I9 makes captures more than ten times as frequent as
         the stock loop's, so a rare race gets far more chances. Step 12 is the fix, not yet
-        run on the board.
+        run on the board. (Since run: step 12's soak of 20,000 passed.)
       - **Unlikely:** F2 (step 11), whose index from before the buffer needs the samples
         pushed to end exactly on a lap of the ring. The soak's full-buffer capture does that
         only if its trigger comes exactly 1,000 samples late, and a Complex trigger on idle
@@ -1009,12 +1019,12 @@ matter for blast captures. For the other modes, measure them with the test sourc
       socket (F52).
     - **Not done:** F63, since no caller uses `StopCapture`'s result, so reporting the
       failure needs the GUI to act on it; finite timeouts on every read, sized from the data
-      expected.
+      expected. (Both since done in the driver, step 18.)
     - **To check, with a board:** a normal capture of each type through CLCapture; Complex
       with `-b 3` refused; a Fast pattern at channel 6 accepted; channels `,` refused as bad
       parameters. F52 needs a port that opens but is not a board; the other ports on this
       machine are the Teensys, a J-Link and an FTDI device, so which one may be used is
-      Bob's choice.
+      Bob's choice. (All but F52 checked, below.)
     - **Checked on board 1, 2026-12-19,** through CLCapture (Release, built after the driver
       changes) and the harness, with the Teensy's binary counter on all 24 channels (1 µs
       steps, 10 MS/s), in the production build of steps 11 and 12 (`driver_test.py`,
@@ -1081,7 +1091,9 @@ matter for blast captures. For the other modes, measure them with the test sourc
       In each: one bit changes per step; every edge's position against its step number lies on
       a line of exactly the expected slope (40.0001 samples per 100 ns step at 400 MS/s, over
       100,000 samples), within 2.1 samples (5.2 ns) at worst, which is the Teensy's own jitter:
-      so no sample was lost; the CRCs match; the other channels read 0.
+      so no run of samples was lost; the CRCs match; the other channels read 0. (Corrected in
+      step 17: a single lost sample moves later edges by one, within that allowance, so this
+      check could not see one; step 17 adds a test that can.)
     - **Falling-edge captures** read their trigger channel correctly (I2's inverted pin,
       inverted back), in Edge and blast modes: the first check of it with a real signal.
     - **The trigger sample (I2, I10):** an Edge capture's trigger sample is the first sample
@@ -1161,6 +1173,111 @@ matter for blast captures. For the other modes, measure them with the test sourc
         analyser's channels; wire length cannot explain 1.8 ns (about 36 cm). The analyser's
         own channel-to-channel skew is at most about 1 ns across both columns, as far as this
         source can show.
+17. **Phase 1's "Done when," with the test signal, 2026-12-19:** `la_harness.py soak --signal
+    <Teensy serial>`. The Teensy runs a Gray counter on all 24 channels, 500 ns per step, in
+    5-second runs; captures go through the Breadbox extensions on one connection, and one is
+    started only if enough of the run remains for it to finish. Twelve cases in turn:
+    - Edge at 10, 100 and 200 MS/s, in 8-, 16- and 24-channel modes;
+    - blast at 400 MS/s in all three modes (300,000, 150,000 and 90,000 samples);
+    - Complex on 8 bits at 50 MS/s, Fast on 5 bits at 100 MS/s;
+    - 3 measured bursts; a stock (command 1) capture;
+    - a capture that cannot trigger, ended by a 20 ms timeout, and one cancelled.
+    - **Checks on every capture:** the status block (as `status` does: CRC, counts, rate, trigger
+      index, stamps, temperature, flags, overrun); every change of value one bit, and with all
+      24 channels the next count; edges on a line of the expected slope within 10 ns, through
+      the real pre-trigger samples and across the trigger; the trigger sample (Edge: the first
+      active sample or the one after; blast: active; patterns: up to 3 samples after the
+      pattern appears); for bursts, each burst's first sample active and burst ends a whole
+      number of trigger-channel periods apart (within 60 ticks).
+    - **A lost sample:** it moves every later edge by one sample, which the 10 ns allowance
+      cannot see at 200 MS/s and above. So each stretch is also fitted as a line plus a step at
+      each edge in turn, and the step must be under 0.9 samples. The slope is fitted with the
+      step, since the two boards' crystals differ by some ppm and a slope fitted alone absorbs
+      much of a step (unit test: a sample removed from a capture with ±1 sample of jitter reads
+      as a step over 0.9, and fails). On board 1, 8-channel blasts at 375-400 MS/s (1,500 edges)
+      gave steps up to 0.83 in about 1 capture in 150, of either sign, at 375 MS/s with the
+      overrun flag clear, and not where a bit outside the 8 channels changed. A lost sample can
+      only give -1. So these are wander in the signal or its timing, not lost samples; captures
+      with a step over 0.6 pass but are kept, as suspect.
+    - **Blast at 400 MS/s reports overrun "unknown",** as I3 designed (its flag is not trusted
+      below a divider of 1 + 16/256); the first run of the soak expected "none" and failed every
+      blast for it. The check now expects what the firmware's rule gives. At 400 MS/s the step
+      test is the only check for lost samples.
+    - **I3's threshold, seen once:** at 375 MS/s (divider 1 + 17/256, just above the threshold),
+      1 of 150 8-channel blasts reported overrun "detected", with no step in its samples: I3's
+      false flag at the hand-over after the last sample, at a divider I3 found free of it. A
+      later run of 300 there saw none. Not yet acted on.
+    - **Results, 3,000 captures** (production build of steps 11 and 12, board 1): 3,000 of
+      3,000 passed, 250 of each case, in 21.7 minutes (2.3 captures/s), with no hang. Largest
+      residual step per case: 0.15-0.28 samples for every case below 400 MS/s; 0.50, 0.68 and
+      0.86 for the 8-, 24- and 16-channel blasts. The two over 0.6 were kept: both are positive
+      (+0.68, +0.86), later edges later, which a lost sample cannot give (a stall delays the
+      samples after it, so later edges come earlier). So no sample was lost that this source can
+      show.
+    - **Phase 1's "Done when" is met:** a few thousand mixed captures, every one checked
+      against a real pattern, with no hang. (Unit tests 54.)
+18. **I11, part 2, 2026-12-19: every read bounded, and F60, F63** (Phase 2), in
+    `SharedDriver/LogicAnalyzerDriver.cs`.
+    - **The wait for a trigger** has no limit, since a trigger may never come (the stock protocol
+      has no arm timeout; I12's is the 0x41 command's). It now looks for the reply every 10 ms
+      without reading, and ends when a byte arrives, when the port closes or disappears or the
+      socket closes, or when `StopCapture` moves on a capture counter, so that a read task left
+      from a stopped capture cannot read the reply to the next one on the reopened port (F61's
+      orphaned loop).
+    - **From the first byte,** the sample count, samples, stamp count and stamps are read by one
+      deadline: 5 s plus their length at 50 KB/s (USB full speed gives about 1 MB/s). A transfer
+      that stalls fails the capture instead of waiting for ever. Over the network the data is now
+      read into a buffer first, as over USB.
+    - **Command replies** (the ID lines, `CAPTURE_STARTED`, the bootloader and blink replies) have
+      10 s each, as most had; `GetVoltageStatus` keeps its unlimited wait, since a timeout would
+      throw into the GUI's timer: F51 is to bound it and take it off the UI thread together.
+    - **F60:** lines are read byte by byte straight from the connection; the StreamReader and
+      BinaryReader are gone. A StreamReader reads ahead, so bytes of the binary reply that came
+      with `CAPTURE_STARTED` would sit in its buffer, unseen by the wait above, which would then
+      wait for ever. (F60 is listed under I9; the wait needs it.)
+    - **F63:** `StopCapture` returns false when it cannot reopen the connection, and keeps no
+      stream that later calls would take for open; `StartCapture` then returns HardwareError, not
+      Busy. No caller acts on `StopCapture`'s result yet.
+    - **Checked on board 1:** built (no new warnings); the step-14 cases through CLCapture with
+      the Teensy signal, 8 of 8 and 5 of 5; `soak` through CLCapture, 14 of 14, its six
+      cancelled captures going through `StopCapture`. **The plan's check:** a capture that cannot
+      trigger, armed through CLCapture, then board 1 unplugged by Bob: CLCapture reported "Error
+      capturing data" at once (it had exited by the first look, 50 ms after the port left the
+      list); plugged back in, a capture through CLCapture worked. The old driver was not run this
+      way, so this shows the check met, not that it was failing before.
+    - **Not exercised:** the data deadline (the firmware does not stall mid-reply, and an unplug
+      by hand cannot be timed into a transfer of under half a second), and the network paths.
+19. **I13, part 1, 2026-12-19: CLCapture's fixes** (F66, F67, F69-F75), in
+    `CLCapture/Program.cs`, `CLCaptureOptions.cs`, `CLChannel.cs`, and the README's example.
+    - **F66:** the output path is checked before the capture (folder exists, not a folder
+      itself), and a write that still fails, or a network-config reply that times out, is
+      reported instead of crashing.
+    - **F67:** trigger types by name only, and defined ones only.
+    - **F69:** a channel listed twice is refused.
+    - **F70:** CLCapture checks every condition the driver refuses on before asking it: Complex
+      and Fast with bursts, more than 255 bursts, a Complex or Fast channel below 1. The
+      driver's BadParams, which cannot say why, is left for cases neither foresaw.
+    - **F71, F74:** the help names Blast and the ':' before a channel's name; the README's
+      example has the `capture` verb.
+    - **F72:** an Edge or Blast value must be exactly 0 or 1.
+    - **F73:** help and version exit 0; the trigger is parsed by CLCapture, so its own error is
+      shown, not the parser's "bad format"; a connection error includes the driver's reason;
+      Complex or Fast Channel:0 is refused with its reason.
+    - **F75:** the completion task runs its continuations asynchronously, and `driver` is
+      disposed and cleared as soon as the capture ends, failed or not.
+    - **F76 (not done):** it asked for a comment rewrapped at 95 columns under Breadbox's
+      policies. This repository is worked in fallback mode, where its own style rules; its
+      comments, and those added in this work, run to about 120.
+    - **Checked on board 1** (`clcapture_fixes.py`, in `%TEMP%\la-tools`), 14 of 14: help and
+      version exit 0; `TriggerType:7`, a bad trigger channel, channels `1,2,1`, Edge `Value:01`,
+      Complex `Channel:0`, Complex with `-b 3`, `-b 300` and an output folder that does not
+      exist are each refused with their reason, the last before the board is opened; named
+      channels `1:CLK,2:DATA` capture, and the CSV's header is `CLK,DATA`; a read-only output
+      file is reported ("Could not write the output") after the capture, without a crash; a
+      capture afterwards works. Regression: step 14's cases 7 of 8, the eighth being Complex
+      with `-b 3`, now refused by CLCapture with its reason rather than by the driver's
+      BadParams, which that case looked for; `soak` through CLCapture 7 of 7. Built, no new
+      warnings.
 
 **Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
 repository must not build with files from the Breadbox repository. Today it does, in three
@@ -1176,6 +1293,9 @@ places:
   the driver reading by length.
 - **Done when** captures per minute have been measured before and after, and a script
   captures and analyses the Teensy's CLK unattended.
+- **Progress** is recorded with Phase 1's, under "Progress": I10 (step 8), I12 (step 9) and I9
+  (step 10) came with Phase 1; I11 is steps 14 and 18; I13's fixes are step 19. Next: the rest
+  of I13 (`--list`, VCD output, a JSON summary with the status block).
 
 ### Phase 3: capability (I14-I22)
 
@@ -1691,8 +1811,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: long bulk transfers occasionally corrupt data or stall.
 
-  *Fixed 2026-12-19, not yet run on the board* (Phase 1, "Progress", step 12). A USB hang in a
-  long soak (step 10) may have been this.
+  *Fixed 2026-12-19, and run on board 1* (Phase 1, "Progress", step 12): a soak of 20,000
+  captures passed, where the build without the fix hung its USB after 2,000-3,000 (step 10),
+  probably from this.
 
 - **F35** (nit)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:586`
@@ -1753,7 +1874,7 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* CLCapture Complex trigger with -b 3 -m: the device sends 0 stamps and the host
   waits forever for LoopCount+2 of them.
 
-  *Fixed 2026-12-19, not yet run against a board* (Phase 1, "Progress", step 14). *Run through
+  *Fixed 2026-12-19* (Phase 1, "Progress", step 14). *Run through
   CLCapture on board 1:* bursts of 2, 3 and 11 measured read the 3, 4 and 12 stamps sent, and
   `-m` without bursts none.
 
@@ -1832,7 +1953,7 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* CLCapture TriggerType:Complex,Channel:1,Value:1 -b 3: over USB the read waits
   forever; over WiFi WriteCSV (Program.cs:309, 315) throws IndexOutOfRange.
 
-  *Fixed 2026-12-19, not yet run against a board* (Phase 1, "Progress", step 14): LoopCount is
+  *Fixed 2026-12-19* (Phase 1, "Progress", step 14): LoopCount is
   refused; MeasureBursts without bursts is still accepted, as it expects no stamps. *Run
   through CLCapture on board 1:* Complex with -b 3 is refused at once as BadParams.
 
@@ -1848,7 +1969,7 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* GUI fast pattern '1' on first channel 6: 'Specified parameters are incorrect'.
   TerminalCapture then waits forever.
 
-  *Fixed in the drivers 2026-12-19, not yet run against a board* (Phase 1, "Progress", step
+  *Fixed in the drivers 2026-12-19* (Phase 1, "Progress", step
   14); TerminalCapture's wait is not addressed. *Run through CLCapture on board 1:* Fast '1'
   on channel 6 is accepted and triggers correctly (the multi-device driver is not run).
 
@@ -1954,7 +2075,7 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* CLCapture with channels ',': 'Device reported error… Restart the device', although
   nothing was sent.
 
-  *Fixed in the drivers 2026-12-19, not yet run* (Phase 1, "Progress", step 14). *Run through
+  *Fixed in the drivers 2026-12-19* (Phase 1, "Progress", step 14). *Run through
   CLCapture on board 1:* channels ',' give "Specified parameters are incorrect" (BadParams)
   (the multi-device driver is not run).
 
@@ -2002,6 +2123,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Plausible, not reproduced: over WiFi, CAPTURE_STARTED and the sample length
   coalesce on an immediate trigger, and the capture misframes.
 
+  *Fixed 2026-12-19* (Phase 2, Phase 1 "Progress" step 18): both readers are gone; lines are
+  read byte by byte from the stream. Run over USB; not over WiFi.
+
 - **F61** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:342`
 
@@ -2012,7 +2136,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Plausible, not reproduced: Dispose during a transfer longer than 2 s reports
   success with zeroed samples.
 
-  *Fixed 2026-12-19, not yet run* (Phase 1, "Progress", step 14).
+  *Fixed 2026-12-19, not yet run* (Phase 1, "Progress", step 14). The orphaned loop: fixed in
+  step 18, a stopped capture's read task ending at its next look.
 
 - **F62** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:537`
@@ -2031,6 +2156,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: after Abort, every later capture fails with
   HardwareError.
+
+  *Fixed in the driver 2026-12-19* (Phase 1 "Progress" step 18): StopCapture returns false and
+  keeps no closed stream; there are no readers to rebuild. A failed reopen was not provoked.
+  No caller acts on the result yet.
 
 - **F64** (bug; first review only, #13)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:404`
@@ -2078,6 +2207,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* An output path in a missing folder: the capture runs, then
   DirectoryNotFoundException crashes the tool.
 
+  *Fixed 2026-12-19, and run on board 1* (Phase 1, "Progress", step 19).
+
 - **F67** (bug; also first review #20)
   `Software/LogicAnalyzer/CLCapture/CLCaptureOptions.cs:62`
 
@@ -2087,6 +2218,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* TriggerType:7,Channel:1,Value:1 returns a falling-edge capture instead of an
   error.
+
+  *Fixed 2026-12-19, and run on board 1* (step 19): types by name only.
 
 - **F68** (bug; also first review #7)
   `Software/LogicAnalyzer/CLCapture/Program.cs:14`
@@ -2116,6 +2249,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   With 25 or more entries the firmware rejects the request, and the CLI says 'Restart the
   device and try again.'
 
+  *Fixed 2026-12-19, and run on board 1* (step 19): duplicates are refused, which with the
+  range check also bounds the list at 24.
+
 - **F70** (nit; also first review #15)
   `Software/LogicAnalyzer/CLCapture/Program.cs:246`
 
@@ -2128,6 +2264,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* TriggerType:Fast,Channel:4,Value:111: every printed limit is met, so the user
   can't tell what is wrong.
 
+  *Fixed 2026-12-19, and run on board 1* (step 19): CLCapture checks the driver's conditions
+  first. (The Fast base+bits case itself went with F45's driver fix: Fast:4:111 is valid.)
+
 - **F71** (nit; also first review #16)
   `Software/LogicAnalyzer/CLCapture/CLCaptureOptions.cs:31`
 
@@ -2136,6 +2275,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Following the help, -c 1;CLK fails with 'channel must be defined in decimal form'.
 
+  *Fixed 2026-12-19* (step 19).
+
 - **F72** (nit; also first review #17)
   `Software/LogicAnalyzer/CLCapture/Program.cs:137`
 
@@ -2143,6 +2284,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   edge (137), so '00', '01' and '10' are silently accepted. Fix: require exactly '0' or '1'.
 
   *Failure:* Value:01 captures on a rising edge, without a warning.
+
+  *Fixed 2026-12-19, and run on board 1* (step 19).
 
 - **F73** (nit; also first review #19)
   `Software/LogicAnalyzer/CLCapture/Program.cs:25`
@@ -2163,6 +2306,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* CLCapture --help in a script is treated as a failure, and old firmware shows only
   'Error detecting Logic Analyzer'.
 
+  *Fixed 2026-12-19, and run on board 1* (step 19); the old-firmware message was not run (no
+  old firmware on a board).
+
 - **F74** (nit; first review only, #21)
   `Software/LogicAnalyzer/CLCapture/CLCaptureOptions.cs:22`
 
@@ -2174,6 +2320,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Following `--help`, `capture COM3 1000000 1;CLK,2;DATA …` fails with 'Invalid
   channel definition, channel must be defined in decimal form.' (and in a POSIX shell the
   unquoted ';' ends the command). The README command exits -1 as an unknown verb.
+
+  *Fixed 2026-12-19, and run on board 1* (step 19).
 
 - **F75** (nit; first review only, #22)
   `Software/LogicAnalyzer/CLCapture/Program.cs:233`
@@ -2191,6 +2339,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   milliseconds of output writing. The exit is delayed 2 s, and the device sees a spurious
   connect and close.
 
+  *Fixed 2026-12-19* (step 19); the race itself was not provoked.
+
 - **F76** (nit; first review only, #23)
   `Software/LogicAnalyzer/CLCapture/Program.cs:172`
 
@@ -2201,6 +2351,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Breaks the 'Line Wrapping Preference' rule: line 172 is 120 columns and line 173
   is 111 columns.
+
+  *Not done* (step 19): this repository is now worked in fallback mode, where its own style,
+  comments to about 120 columns, applies.
 
 ### Firmware V2: build and publishing
 

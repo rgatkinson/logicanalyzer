@@ -19,7 +19,7 @@ namespace CLCapture
         [Value(1, Required = true, HelpText = "Desired sampling frequency.")]
         public int SamplingFrequency { get; set; }
 
-        [Value(2, Required = true, HelpText = "List of channels to capture (channels sepparated by comma, can contain a name adding a semicolon after the channel number, no spaces allowed).")]
+        [Value(2, Required = true, HelpText = "List of channels to capture (channels separated by commas; a channel can be given a name after a colon, as in 1:CLK; no spaces allowed).")]
         public string? Channels { get; set; }
 
         [Value(3, Required = true, HelpText = "Number of samples to capture before the trigger.")]
@@ -28,8 +28,10 @@ namespace CLCapture
         [Value(4, Required = true, HelpText = "Number of samples to capture after the trigger.")]
         public int PostSamples { get; set; }
 
-        [Value(6, Required = true, HelpText = "Trigger definition in the form of \"TriggerType:(Edge, Fast or Complex),Channel:(base trigger channel),Value:(string containing 1's and 0's indicating each trigger chanel state)\".")]
-        public CLTrigger? Trigger { get; set; }
+        // A string, parsed by Program.cs into a CLTrigger: the parser would hide CLTrigger's own error behind "defined
+        // with a bad format" (F73)
+        [Value(6, Required = true, HelpText = "Trigger definition in the form of \"TriggerType:(Edge, Blast, Fast or Complex),Channel:(base trigger channel),Value:(string containing 1's and 0's indicating each trigger channel's state; for Edge and Blast, 1 for a rising edge or 0 for a falling one)\".")]
+        public string? Trigger { get; set; }
         [Value(7, Required = true, HelpText = "Name of the output file.")]
         public string? OutputFile { get; set; }
         [Option('b', "Bursts", Default = 0, HelpText = "Number of bursts to capture (0 or 1 to disable burst mode).")]
@@ -58,11 +60,14 @@ namespace CLCapture
                 {
                     case "triggertype":
 
-                        TriggerType type;
-                        var typeParsed = Enum.TryParse<TriggerType>(components[1], true, out type);
+                        // By name only: Enum.TryParse also takes any number, and an undefined one reached the firmware
+                        // as a falling-edge capture (F67)
+                        TriggerType type = default;
+                        var typeParsed = components[1].All(char.IsLetter) && Enum.TryParse<TriggerType>(components[1], true, out type) &&
+                                         Enum.IsDefined(type);
 
                         if (!typeParsed)
-                            throw new ArgumentException($"Unknown trigger type: {type}.");
+                            throw new ArgumentException($"Unknown trigger type: {components[1]}. Use Edge, Blast, Fast or Complex.");
 
                         TriggerType = type;
 

@@ -26,6 +26,10 @@
 #                                           N mixed captures through CLCapture, each checked;
 #                                           on idle inputs the Edge and Blast ones must not
 #                                           trigger, and are cancelled (see soak_configs)
+#     python tools/la_harness.py soak --signal TEENSY_SERIAL --count N
+#                                           N mixed captures of the Teensy test signal's Gray
+#                                           counter on all 24 channels, through the Breadbox
+#                                           extensions, every sample checked (see signal_soak)
 #
 # The board: --port, or --serial (its USB serial number), or LA_SERIAL in the environment, or
 # else the only board attached. `capture` builds CLCapture (Release) first unless --no-build is
@@ -315,6 +319,7 @@ STATUS_BLOCK_FIELDS = ("length", "version", "overrun", "system_clock_hz", "sampl
 STATUS_FLAG_TIMEOUT = 0x00000001
 STATUS_FLAG_TAIL_UNKNOWN = 0x00000002
 OVERRUN_STATES = {0: "none", 1: "detected", 2: "unknown"}
+BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256 = 256 + 16  # As in LogicAnalyzer_Capture.c
 TEMPERATURE_NOT_READ = -32768
 
 
@@ -937,8 +942,9 @@ def status_configs():
     ]
 
 
-def check_status_capture(name, cap, info, rate, pre, post, timeout):
-    """Checks one CMD_BREADBOX_CAPTURE capture's status block against what is known without it."""
+def check_status_capture(name, cap, info, rate, pre, post, timeout, blast=False, stamps=0):
+    """Checks one CMD_BREADBOX_CAPTURE capture's status block against what is known without it.
+    post is the post-trigger samples of all bursts together; stamps the stamp count expected."""
     import zlib
     s = cap["status"]
     problems = []
@@ -953,12 +959,15 @@ def check_status_capture(name, cap, info, rate, pre, post, timeout):
     sysclk = int(info["SYSCLK"])
     if s["system_clock_hz"] != sysclk:
         problems.append(f"system clock {s['system_clock_hz']}, the info reply says {sysclk}")
-    expected = expected_sample_period_256(sysclk, rate, False)
+    expected = expected_sample_period_256(sysclk, rate, blast)
     if s["sample_period_256"] != expected:
         problems.append(f"sample period {s['sample_period_256']}/256 cycles, expected {expected}/256")
-    if s["overrun"] != "none":
-        problems.append(f"overrun {s['overrun']}")
-    if s["stamp_count"] != cap["stamp_count"] or s["stamp_count"] != 0:
+    # The firmware does not trust a blast's overrun flag below BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256
+    # (LogicAnalyzer_Capture.c, I3), and reports it as unknown
+    expected_overrun = "unknown" if blast and expected < BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256 else "none"
+    if s["overrun"] != expected_overrun:
+        problems.append(f"overrun {s['overrun']}, expected {expected_overrun}")
+    if s["stamp_count"] != cap["stamp_count"] or s["stamp_count"] != stamps:
         problems.append(f"stamp count {s['stamp_count']}, {cap['stamp_count']} sent")
     if s["temperature_c"] is None or not 0 < s["temperature_c"] < 100:
         problems.append(f"temperature {s['temperature_c']}")
@@ -1162,10 +1171,421 @@ def breadbox_soak(args, port):
     return 0 if failures == 0 and done == args.count else 1
 
 
+# ---------------------------------------------------------------------------------------------
+# The Teensy test signal (tools/teensy_signal), and the soak that captures it
+# ---------------------------------------------------------------------------------------------
+
+SIGNAL_STEP_NS = 500        # The Gray counter's step in `soak --signal`
+SIGNAL_RUN_MS = 5000        # One timed run of it (teensy_signal's MAX_RUN_MS)
+SIGNAL_JITTER_NS = 10       # How far an edge may lie from its fitted schedule (the Teensy's own jitter, step 16)
+# The largest step allowed in an edge schedule's residuals (see gray_check). A lost sample is a step
+# of one. On board 1 the step statistic of 8-channel blasts at 375-400 MS/s (1,500 edges) reached 0.83
+# in about 1 capture in 150, of either sign and with the overrun flag clear at 375 MS/s: wander in the
+# signal or the timing, not lost samples. Captures between SIGNAL_SHIFT_SUSPECT and the limit pass but
+# are kept, to be looked at.
+SIGNAL_SHIFT_SAMPLES = 0.9
+SIGNAL_SHIFT_SUSPECT = 0.6
+SIGNAL_SHIFT_MIN_EDGES = 30  # Edges needed on each side of a step for it to be tested
+
+
+class SignalSource:
+    """The Teensy running tools/teensy_signal, found by its USB serial number. Its timed runs keep
+    interrupts off, so a run's reply comes only when it ends."""
+
+    def __init__(self, serial_number):
+        import serial
+        from serial.tools import list_ports
+        port = next((p.device for p in list_ports.comports() if p.serial_number == serial_number), None)
+        if port is None:
+            raise HarnessError(f"no signal source with USB serial number {serial_number}")
+        self.sp = serial.Serial(port, 115200, timeout=SIGNAL_RUN_MS / 1000 + 5)
+        time.sleep(0.3)
+        self.sp.reset_input_buffer()
+        reply = self.command("id")
+        if not reply.startswith("OK LA_SIGNAL "):
+            raise HarnessError(f"the device with USB serial number {serial_number} answered id with {reply!r}")
+
+    def send(self, line):
+        self.sp.write((line + "\n").encode("ascii"))
+
+    def reply(self):
+        return self.sp.readline().decode("ascii", "replace").strip()
+
+    def command(self, line):
+        self.send(line)
+        reply = self.reply()
+        if not reply.startswith("OK"):
+            raise HarnessError(f"signal source: {line}: {reply or '<no reply>'}")
+        return reply
+
+    def close(self):
+        self.sp.close()
+
+
+def gray(i):
+    return i ^ (i >> 1)
+
+
+def gray_to_binary(g):
+    b = 0
+    while g:
+        b ^= g
+        g >>= 1
+    return b
+
+
+def sample_words(samples, bytes_per_sample):
+    """A capture's samples as integers, bit 0 the first channel."""
+    if bytes_per_sample == 1:
+        return list(samples)
+    return list(memoryview(samples).cast("H" if bytes_per_sample == 2 else "I"))
+
+
+def stamp_ticks(raw):
+    """A burst stamp as system clock ticks: SysTick counts down from 0xFFFFFF, and the stamp's top
+    byte counts its wraps."""
+    return (raw >> 24) * (1 << 24) + (0xFFFFFF - (raw & 0xFFFFFF))
+
+
+def gray_check(values, per_step, rate, full):
+    """Checks a stretch of samples of the Gray counter, masked to the channels captured: every
+    change must change one bit; with all 24 bits captured (`full`), each change must also be the
+    next count. Each change is an edge; its step number is counted from the first, a gap of n
+    steps (n x per_step samples) being steps that changed only bits not captured. Edge position
+    against step must lie on a line of slope per_step, every edge within SIGNAL_JITTER_NS of it,
+    and with no step in the residuals: one lost sample moves every later edge by one, which the
+    jitter allowance alone would not catch. Returns (problems, detail, largest step in samples)."""
+    problems = []
+    edges = [i for i in range(1, len(values)) if values[i] != values[i - 1]]
+    if len(edges) < 3:
+        return [f"{len(edges)} changes; the counter is not running"], "", 0.0
+    multi = [i for i in edges if bin(values[i] ^ values[i - 1]).count("1") != 1]
+    if multi:
+        i = multi[0]
+        problems.append(f"{len(multi)} changes of more than one bit, first {values[i - 1]:X} -> {values[i]:X} at {i}")
+    if full:
+        skipped = [i for i in edges if gray_to_binary(values[i]) != (gray_to_binary(values[i - 1]) + 1) & 0xFFFFFF]
+        if skipped:
+            i = skipped[0]
+            problems.append(f"{len(skipped)} changes not to the next count, first {values[i - 1]:X} -> {values[i]:X} at {i}")
+    steps = [0]
+    for a, b in zip(edges, edges[1:]):
+        steps.append(steps[-1] + max(1, round((b - a) / per_step)))
+    m = len(edges)
+    ms, mp = sum(steps) / m, sum(edges) / m
+    sxx = sum((s - ms) ** 2 for s in steps)
+    slope = sum((s - ms) * (p - mp) for s, p in zip(steps, edges)) / sxx
+    worst = max(abs(p - (mp + slope * (s - ms))) for s, p in zip(steps, edges))
+    allowed = max(1.5, SIGNAL_JITTER_NS * rate / 1e9)
+    if worst > allowed:
+        problems.append(f"an edge {worst:.1f} samples off its schedule (allowed {allowed:.1f})")
+    if abs(slope / per_step - 1) > 0.001:
+        problems.append(f"{slope:.3f} samples per step, expected {per_step:g}")
+    # The largest step: at each edge k, fit position = a + b x step + c x (edge >= k) by least
+    # squares, and take c. The slope must be fitted with the step, not before it: the two boards'
+    # crystals differ by some ppm, and a slope fitted alone absorbs much of a step. With s and p
+    # centred, and T the sums over edges k.., c = n (Sss Tp - Ssp Ts) / (n Sss nT - n Ts^2 - nT^2 Sss).
+    shift, at = 0.0, None
+    k_min = SIGNAL_SHIFT_MIN_EDGES
+    if m >= 2 * k_min:
+        sc = [s - ms for s in steps]
+        pc = [p - mp for p in edges]
+        sss = sxx
+        ssp = sum(s * p for s, p in zip(sc, pc))
+        ts = tp = 0.0
+        for k in range(m - 1, k_min - 1, -1):
+            ts += sc[k]
+            tp += pc[k]
+            nt = m - k
+            if nt < k_min:
+                continue
+            denominator = m * sss * nt - m * ts * ts - nt * nt * sss
+            if denominator <= 0:
+                continue
+            c = m * (sss * tp - ssp * ts) / denominator
+            if abs(c) > shift:
+                shift, at = abs(c), edges[k]
+        if shift > SIGNAL_SHIFT_SAMPLES:
+            problems.append(f"the edges shift by {shift:.2f} samples at sample {at} (allowed {SIGNAL_SHIFT_SAMPLES}): "
+                            "samples lost or added there")
+    detail = (f"{m} edges, {slope:.4f} samples/step (expected {per_step:g}), within {worst:.2f} samples "
+              f"({worst * 1e9 / rate:.1f} ns), largest shift {shift:.2f}")
+    return problems, detail, shift
+
+
+def trigger_check(values, ti, start, trigger):
+    """Where the trigger fired, among samples start.. of the Gray counter. trigger is ("edge", bit,
+    rising), ("blast", bit, rising) or ("pattern", mask, value, slack). An Edge capture's trigger
+    sample is the first active sample or the one after it (plan, Phase 1, "Progress", step 16);
+    blast's is the first active one, and its capture begins there. A pattern trigger fires up to
+    `slack` samples after the pattern appears (its trigger path's delay), or at once if the pattern
+    was already there when the capture was armed (pattern triggers are level triggers). Samples
+    before `start` are not known to be real, so an edge that went active at `start` or the one
+    after cannot be told from one that was earlier still: those pass."""
+    kind = trigger[0]
+    if kind in ("edge", "blast"):
+        _, bit, rising = trigger
+        def active(i):
+            return bool(values[i] >> bit & 1) == rising
+        if not active(ti):
+            return [f"the trigger sample {ti} is inactive ({values[ti]:X})"]
+        if kind == "blast":
+            return []
+        first = ti
+        while first > start and active(first - 1):
+            first -= 1
+        if first == start and ti - start > 1:
+            return [f"the trigger channel is active from the first valid sample {start} to the trigger sample {ti}"]
+        if ti - first > 1:
+            return [f"the trigger channel went active at {first}, {ti - first} samples before the trigger sample {ti}"]
+        return []
+    _, mask, value, slack = trigger
+    first = next((i for i in range(start, len(values)) if values[i] & mask == value), None)
+    if first is None:
+        return ["the pattern never appears"]
+    if first == start and first <= ti:
+        return []
+    if not 0 <= ti - first <= slack:
+        return [f"the pattern first appears at {first}, the trigger sample is {ti} (allowed up to {slack} after)"]
+    return []
+
+
+@dataclass
+class SignalCase:
+    name: str
+    kind: str          # capture (CMD_BREADBOX_CAPTURE), stock (command 1), timeout or cancel
+    payload: bytes
+    rate: int
+    pre: int
+    post: int          # each burst's
+    channels: int      # 8, 16 or 24
+    trigger: tuple     # see trigger_check
+    loops: int = 0
+    blast: bool = False
+
+    def mask(self):
+        return (1 << self.channels) - 1
+
+    def seconds(self):
+        """How long the signal must run after the request for the capture to finish: its samples,
+        the longest wait for its trigger at SIGNAL_STEP_NS (a Fast pattern on CH12-CH16 recurs every
+        2^16 steps), and a margin for the USB request."""
+        return (self.pre + self.post * (self.loops + 1)) / self.rate + (1 << 16) * SIGNAL_STEP_NS * 1e-9 + 0.1
+
+
+def signal_cases():
+    """The mixed captures `soak --signal` cycles through, the Teensy running a Gray counter on all
+    24 channels, SIGNAL_STEP_NS per step."""
+    c8, c16, c24 = tuple(range(8)), tuple(range(16)), tuple(range(24))
+    cp = capture_payload
+    return [
+        SignalCase("edge CH1 rising, 8ch 10M", "capture", cp(0, 0, 0, channels=c8, rate=10_000_000, pre=1000, post=20000),
+                   10_000_000, 1000, 20000, 8, ("edge", 0, True)),
+        SignalCase("edge CH9 falling, 24ch 200M", "capture", cp(0, 8, 1, channels=c24, rate=200_000_000, pre=2000, post=90000),
+                   200_000_000, 2000, 90000, 24, ("edge", 8, False)),
+        SignalCase("edge CH5 rising, 16ch 100M", "capture", cp(0, 4, 0, channels=c16, rate=100_000_000, pre=1000, post=50000),
+                   100_000_000, 1000, 50000, 16, ("edge", 4, True)),
+        SignalCase("blast CH12 rising, 16ch 400M", "capture", cp(3, 11, 0, channels=c16, rate=400_000_000, pre=0, post=150000),
+                   400_000_000, 0, 150000, 16, ("blast", 11, True), blast=True),
+        SignalCase("blast CH3 falling, 24ch 400M", "capture", cp(3, 2, 1, channels=c24, rate=400_000_000, pre=0, post=90000),
+                   400_000_000, 0, 90000, 24, ("blast", 2, False), blast=True),
+        SignalCase("blast CH2 rising, 8ch 400M", "capture", cp(3, 1, 0, channels=c8, rate=400_000_000, pre=0, post=300000),
+                   400_000_000, 0, 300000, 8, ("blast", 1, True), blast=True),
+        SignalCase("complex CH5-12 = 0F, 16ch 50M", "capture",
+                   cp(1, 4, 8, 0x0F, channels=c16, rate=50_000_000, pre=1000, post=50000),
+                   50_000_000, 1000, 50000, 16, ("pattern", 0x0FF0, 0x00F0, 3)),
+        SignalCase("fast CH12-16 = 10101, 16ch 100M", "capture",
+                   cp(2, 11, 5, 0b10101, channels=c16, rate=100_000_000, pre=1000, post=50000),
+                   100_000_000, 1000, 50000, 16, ("pattern", 0xF800, 0xA800, 3)),
+        SignalCase("3 measured bursts, CH1 rising, 8ch 10M", "capture",
+                   cp(0, 0, 0, channels=c8, rate=10_000_000, pre=512, post=1024, loops=2, measure=1),
+                   10_000_000, 512, 1024, 8, ("edge", 0, True), loops=2),
+        SignalCase("stock: edge CH2 rising, 8ch 10M", "stock", cp(0, 1, 0, channels=c8, rate=10_000_000, pre=1000, post=20000),
+                   10_000_000, 1000, 20000, 8, ("edge", 1, True)),
+        # Gray bit 23 rises once, 2^23 steps (4.2 s) into a run, and does not fall within it; a
+        # falling edge on CH24 must first see it high, so these cannot trigger
+        SignalCase("edge CH24 falling, timeout 20 ms", "timeout", cp(0, 23, 1, channels=c24, rate=10_000_000, pre=512, post=1024),
+                   10_000_000, 512, 1024, 24, ("edge", 23, False)),
+        SignalCase("edge CH24 falling, cancelled", "cancel", cp(0, 23, 1, channels=c24, rate=10_000_000, pre=512, post=1024),
+                   10_000_000, 512, 1024, 24, ("edge", 23, False)),
+    ]
+
+
+def check_signal_capture(case, cap, info):
+    """Checks one capture of the Gray counter: its status block (Breadbox captures), then the
+    samples: the counter in each stretch captured without a break, and the trigger."""
+    problems = []
+    status = cap["status"]
+    total_post = case.post * (case.loops + 1)
+    if case.kind == "capture":
+        r = check_status_capture(case.name, cap, info, case.rate, case.pre, total_post, 10, blast=case.blast,
+                                 stamps=case.loops + 2 if case.loops else 0)
+        if not r.passed:
+            problems.append(r.detail)
+        valid_pre = status["valid_pre_samples"]
+    else:
+        if cap["count"] != case.pre + total_post:
+            problems.append(f"{cap['count']} samples, {case.pre + total_post} requested")
+        valid_pre = 0  # The stock reply does not say how many pre-trigger samples are real
+    values = sample_words(cap["samples"], cap["bytes_per_sample"])
+    if len(values) != case.pre + total_post:
+        return problems + [f"{len(values)} samples decoded"], "", 0.0
+    above = [v for v in values if v & ~case.mask()]
+    if above:
+        problems.append(f"{len(above)} samples with bits above CH{case.channels}, first {above[0]:X}")
+    values = [v & case.mask() for v in values]
+    per_step = case.rate * SIGNAL_STEP_NS / 1e9
+    full = case.channels == 24
+    # The stretches captured without a break: the first burst (with its real pre-trigger
+    # samples), then each later burst
+    stretches = [(case.pre - valid_pre, case.pre + case.post)]
+    stretches += [(case.pre + k * case.post, case.pre + (k + 1) * case.post) for k in range(1, case.loops + 1)]
+    details = []
+    largest_shift = 0.0
+    for k, (a, b) in enumerate(stretches):
+        p, d, shift = gray_check(values[a:b], per_step, case.rate, full)
+        problems += [f"burst {k + 1}: {x}" if case.loops else x for x in p]
+        details.append(d)
+        largest_shift = max(largest_shift, shift)
+    problems += trigger_check(values, case.pre, case.pre - valid_pre, case.trigger)
+    if case.loops:
+        # Each later burst starts at its own trigger edge: its first sample is active
+        for k in range(1, case.loops + 1):
+            if trigger_check(values, case.pre + k * case.post, case.pre + k * case.post, ("blast",) + case.trigger[1:]):
+                problems.append(f"burst {k + 1} does not begin with its trigger channel active")
+        # Each burst starts at a rising edge of the trigger channel and lasts a fixed time, so
+        # successive burst ends are a whole number of that channel's periods apart
+        # (Gray bit b repeats every 2^(b+2) steps); allowed 60 ticks off, as in step 16
+        sysclk = int(info["SYSCLK"])
+        ticks = [stamp_ticks(s) for s in cap["stamps"]]
+        period = (1 << (case.trigger[1] + 2)) * SIGNAL_STEP_NS * 1e-9 * sysclk
+        gaps = [(b - a) / period for a, b in zip(ticks[1:], ticks[2:])]
+        bad = [g for g in gaps if abs(g - round(g)) * period > 60 or round(g) < 1]
+        if bad:
+            problems.append(f"burst-end gaps of {', '.join(f'{g:.4f}' for g in bad[:4])} trigger-channel periods")
+        details.append("burst-end gaps " + ", ".join(f"{g:.4f}" for g in gaps) + " periods")
+    return problems, "; ".join(details), largest_shift
+
+
+def signal_soak(args, port):
+    """`soak --signal SERIAL`: like `soak --breadbox`, but with the Teensy test signal driving a Gray
+    counter on all 24 channels, so that every capture's samples are checked against the counter's
+    schedule, not just for zeros. The Teensy runs the counter in timed runs of SIGNAL_RUN_MS; a
+    capture is started only if enough of the run remains for it to finish (SignalCase.seconds),
+    since each run starts again from 0. Failing captures are kept, as .bin (the samples) and .json
+    (the rest), in --out-dir."""
+    import serial
+    out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.gettempdir()) / "la-harness" / "signal-soak"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    signal = SignalSource(args.signal)
+    send_cancel(port)
+    request_id(port)
+    info = breadbox_info(port)
+    if info is None:
+        raise HarnessError("the board does not know the Breadbox extensions (CMD_BREADBOX_INFO answered ERR_UNKNOWN_MSG)")
+    cases = signal_cases()
+    failures = 0
+    counts, failed = {}, {}
+    worst_shift = {}
+    suspects = []
+    stopped = False
+    started = time.monotonic()
+    i = 0
+    try:
+        with serial.Serial(port, 115200, timeout=3) as sp:
+            sp.dtr = True
+            time.sleep(0.2)
+            while i < args.count and not stopped:
+                signal.command("idle")
+                signal.send(f"gray {SIGNAL_STEP_NS} {SIGNAL_RUN_MS}")
+                run_end = time.monotonic() + SIGNAL_RUN_MS / 1000 - 0.05
+                time.sleep(0.02)
+                while i < args.count:
+                    case = cases[i % len(cases)]
+                    if time.monotonic() + case.seconds() > run_end:
+                        break
+                    ok, detail = True, ""
+                    try:
+                        if case.kind in ("capture", "stock"):
+                            cap = capture_on(sp, case.payload, 10, case.kind == "capture", trailing_wait=0)
+                            problems, detail, shift = check_signal_capture(case, cap, info)
+                            worst_shift[case.name] = max(worst_shift.get(case.name, 0.0), shift)
+                            ok = not problems
+                            suspect = ok and shift > SIGNAL_SHIFT_SUSPECT
+                            if problems or suspect:
+                                stem = out_dir / f"{i + 1:06d}{'-suspect' if suspect else ''}"
+                                stem.with_suffix(".bin").write_bytes(cap["samples"])
+                                stem.with_suffix(".json").write_text(json.dumps(
+                                    {"case": case.name, "problems": problems, "shift": shift, "detail": detail,
+                                     "stamps": cap["stamps"], "status": cap["status"], "count": cap["count"],
+                                     "bytes_per_sample": cap["bytes_per_sample"]}, indent=1, default=str))
+                            if problems:
+                                detail = "; ".join(problems) + f" (kept as {stem}.bin/.json)"
+                            if suspect:
+                                suspects.append((i + 1, case.name, shift))
+                                print(f"{i + 1:6d}/{args.count}  SUSPECT  {case.name}: residual step {shift:.2f} samples "
+                                      f"(kept as {stem}.bin/.json)", flush=True)
+                        elif case.kind == "timeout":
+                            cap = capture_on(sp, case.payload, 10, True, capture_options(timeout_ms=20), trailing_wait=0)
+                            s = cap["status"]
+                            ok = s["timed_out"] and cap["count"] == 0 and not cap["trailing"]
+                            detail = f"timed out {s['timed_out']}, {cap['count']} samples, stopped after {s['armed_micros']} us"
+                        else:
+                            sp.reset_input_buffer()
+                            sp.write(encode_frame(bytes([CMD_BREADBOX_CAPTURE]) + case.payload[1:]))
+                            reply = sp.readline().decode("ascii", "replace").strip()
+                            time.sleep(0.02)
+                            ok = reply == "CAPTURE_STARTED" and cancel_armed(sp, True) == "CAPTURE_CANCELLED"
+                            detail = reply
+                    except HarnessError as ex:
+                        ok, detail = False, str(ex)
+                    counts[case.name] = counts.get(case.name, 0) + 1
+                    i += 1
+                    if not ok:
+                        failures += 1
+                        failed[case.name] = failed.get(case.name, 0) + 1
+                        print(f"{i:6d}/{args.count}  FAIL  {case.name}: {detail}", flush=True)
+                        # Back to a known state on this connection, as breadbox_soak does (F26)
+                        sp.write(b"\xff")
+                        time.sleep(2.5)
+                        sp.reset_input_buffer()
+                        sp.write(bytes([0x55, 0xAA, 0x00, 0xAA, 0x55]))
+                        if not sp.readline():
+                            print("the board no longer answers its ID request; stopping", flush=True)
+                            stopped = True
+                            break
+                        time.sleep(0.5)
+                        sp.reset_input_buffer()
+                    if i % args.every == 0 or i == args.count:
+                        elapsed = time.monotonic() - started
+                        print(f"{i:6d}/{args.count}  {i - failures} passed, {failures} failed, {elapsed:.0f} s, "
+                              f"{i / elapsed:.1f} captures/s", flush=True)
+                # The run's reply comes when it ends
+                reply = signal.reply()
+                if not reply.startswith("OK gray"):
+                    raise HarnessError(f"signal source: the run ended with {reply or '<no reply>'}")
+    finally:
+        try:
+            signal.command("idle")
+        finally:
+            signal.close()
+    total = time.monotonic() - started
+    done = sum(counts.values())
+    print(f"{done - failures} of {done} passed, {failures} failed, in {total / 60:.1f} min"
+          + (f", stopped after {done} of {args.count}" if done < args.count else "")
+          + f"; {len(suspects)} suspect (a residual step over {SIGNAL_SHIFT_SUSPECT} samples, kept)", flush=True)
+    for name, n in counts.items():
+        shift = f", largest residual step {worst_shift[name]:.2f} samples" if name in worst_shift else ""
+        print(f"    {name}: {n - failed.get(name, 0)} of {n} passed{shift}", flush=True)
+    return 0 if failures == 0 and done == args.count else 1
+
+
 def cmd_soak(args):
     """Phase 1's soak test: `count` captures cycling through soak_configs, each checked. A
     passing capture's CSV is deleted; a failing one's is kept and named."""
     port = choose_port(args.port, args.serial)
+    if args.signal:
+        return signal_soak(args, port)
     if args.breadbox:
         return breadbox_soak(args, port)
     if not args.no_build:
@@ -1254,7 +1674,7 @@ def main(argv=None):
     p.add_argument("--timeout", type=float, default=10.0, help="seconds to wait for each capture's data")
     p.add_argument("--json", action="store_true")
 
-    p = sub.add_parser("soak", help="many mixed captures, each checked (idle inputs)")
+    p = sub.add_parser("soak", help="many mixed captures, each checked (idle inputs, or the Teensy signal with --signal)")
     p.add_argument("--port")
     p.add_argument("--serial", help="the board's USB serial number (default: LA_SERIAL)")
     p.add_argument("--count", type=int, default=100)
@@ -1262,7 +1682,10 @@ def main(argv=None):
     p.add_argument("--no-build", action="store_true", help="use CLCapture as built")
     p.add_argument("--breadbox", action="store_true",
                    help="capture through the Breadbox extensions instead of CLCapture: fast, each checked by its CRC")
-    p.add_argument("--every", type=int, default=100, help="with --breadbox, report progress every N captures")
+    p.add_argument("--every", type=int, default=100, help="with --breadbox or --signal, report progress every N captures")
+    p.add_argument("--signal", metavar="SERIAL",
+                   help="the USB serial number of a Teensy running tools/teensy_signal, wired to all 24 channels: "
+                        "capture its Gray counter through the Breadbox extensions and check every sample (see signal_soak)")
 
     args = parser.parse_args(argv)
     try:

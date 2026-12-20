@@ -277,5 +277,87 @@ class BreadboxExtensionTests(unittest.TestCase):
         self.assertEqual(h.capture_payload(channels=tuple(range(9)))[47], 1)
 
 
+def gray_samples(steps, per, mask, jitter=0.0, seed=1, start=0):
+    """The Teensy's Gray counter as captured: step k from sample round(k x per), each edge moved by
+    up to `jitter` samples either way (seeded, so repeatable), masked to the channels captured."""
+    import random
+    rnd = random.Random(seed)
+    edges = [round(k * per + rnd.uniform(-jitter, jitter)) for k in range(1, steps)]
+    values, k = [], 0
+    for i in range(int(steps * per)):
+        while k < len(edges) and i >= edges[k]:
+            k += 1
+        values.append(h.gray(start + k) & mask)
+    return values
+
+
+class SignalCheckTests(unittest.TestCase):
+    """`soak --signal`'s checks of the Teensy's Gray counter."""
+
+    def test_gray_round_trip(self):
+        self.assertEqual([h.gray_to_binary(h.gray(i)) for i in range(1000)], list(range(1000)))
+
+    def test_clean_counter_passes(self):
+        for mask, full in ((0xFF, False), (0xFFFF, False), (0xFFFFFF, True)):
+            problems, detail, shift = h.gray_check(gray_samples(600, 10, mask), 10, 20_000_000, full)
+            self.assertEqual(problems, [], detail)
+            self.assertLess(shift, 0.01)
+
+    def test_jitter_passes(self):
+        # Edges up to a sample either way: within the allowance, and no step
+        for seed in range(5):
+            problems, detail, _ = h.gray_check(gray_samples(800, 200, 0xFFFF, jitter=1.0, seed=seed), 200, 400_000_000, False)
+            self.assertEqual(problems, [], detail)
+
+    def test_one_lost_sample_fails(self):
+        # Within the jitter allowance, so only the step in the residuals shows it
+        values = gray_samples(800, 200, 0xFFFF, jitter=1.0)
+        del values[80_000]
+        problems, detail, shift = h.gray_check(values, 200, 400_000_000, False)
+        self.assertTrue(any("shift" in p for p in problems), detail)
+        self.assertGreater(shift, 0.8)
+        self.assertFalse(any("off its schedule" in p for p in problems), problems)
+
+    def test_lost_steps_fail(self):
+        values = gray_samples(600, 10, 0xFF)
+        del values[3000:3035]  # three and a half steps gone
+        problems, _, _ = h.gray_check(values, 10, 20_000_000, False)
+        self.assertTrue(problems)
+
+    def test_binary_counter_fails(self):
+        values = [(i // 10) & 0xFF for i in range(6000)]
+        problems, _, _ = h.gray_check(values, 10, 20_000_000, False)
+        self.assertTrue(any("more than one bit" in p for p in problems), problems)
+
+    def test_skipped_count_fails_when_full(self):
+        values = gray_samples(600, 10, 0xFFFFFF)
+        values[3000:3010] = [h.gray(301)] * 10  # step 300 reads as 301: not the next count after 299
+        problems, _, _ = h.gray_check(values, 10, 20_000_000, True)
+        self.assertTrue(problems)
+
+    def test_edge_trigger(self):
+        v = gray_samples(100, 10, 0xFF)  # bit 0 rises at step 1, sample 10
+        self.assertEqual(h.trigger_check(v, 10, 0, ("edge", 0, True)), [])
+        self.assertEqual(h.trigger_check(v, 11, 0, ("edge", 0, True)), [])  # one late: allowed
+        self.assertTrue(h.trigger_check(v, 12, 0, ("edge", 0, True)))
+        self.assertTrue(h.trigger_check(v, 9, 0, ("edge", 0, True)))  # inactive there
+        # Too few valid samples before the trigger to show the inactive one: cannot be judged
+        self.assertEqual(h.trigger_check(v, 11, 10, ("edge", 0, True)), [])
+
+    def test_blast_and_pattern_triggers(self):
+        v = gray_samples(100, 10, 0xFF)
+        self.assertEqual(h.trigger_check(v, 10, 10, ("blast", 0, True)), [])
+        self.assertTrue(h.trigger_check(v, 0, 0, ("blast", 0, True)))
+        # Value 0b0110 (gray(4)) first appears at step 4, sample 40
+        self.assertEqual(h.trigger_check(v, 42, 0, ("pattern", 0x0F, 0b0110, 3)), [])
+        self.assertTrue(h.trigger_check(v, 44, 0, ("pattern", 0x0F, 0b0110, 3)))
+        # Already there at the first valid sample (armed during the pattern): fires at once
+        self.assertEqual(h.trigger_check(v, 41, 40, ("pattern", 0x0F, 0b0110, 3)), [])
+
+    def test_stamp_ticks(self):
+        self.assertEqual(h.stamp_ticks(0x00FFFFFF), 0)
+        self.assertEqual(h.stamp_ticks(0x01FFFFFE), (1 << 24) + 1)
+
+
 if __name__ == "__main__":
     unittest.main()

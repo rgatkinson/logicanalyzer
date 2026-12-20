@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+﻿using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO.Ports;
 using System.Net;
 using System.Net.Http;
@@ -21,6 +22,15 @@ namespace SharedDriver
         static Regex regBuf = new Regex("^BUFFER:([0-9]+)$");
         static Regex regFreq = new Regex("^FREQ:([0-9]+)$");
         static Regex regBlast = new Regex("^BLASTFREQ:([0-9]+)$");
+
+        // Every read has a limit (I11). A reply to a command comes at once. A capture's data comes once its trigger has
+        // fired, which may be never, so that wait has no limit (see WaitForReply); but from the first byte the rest comes
+        // straight after, at USB full speed about 1 MB/s and less over WiFi, so it is given DataTimeoutMarginMs plus its
+        // length at MinBytesPerSecond
+        const int ReplyTimeoutMs = 10000;
+        const int MinBytesPerSecond = 50_000;
+        const int DataTimeoutMarginMs = 5000;
+        const int ReplyPollIntervalMs = 10;
         #endregion
 
         #region Properties
@@ -58,12 +68,14 @@ namespace SharedDriver
         string? devAddr;
         ushort devPort;
 
-        //Comms variables
-        StreamReader? readResponse;
-        BinaryReader? readData;
+        //Comms variables. Lines and binary data are both read straight from baseStream (see ReadLine, F60)
         Stream? baseStream;
         SerialPort? sp;
         TcpClient? tcpClient;
+
+        //The capture a read task belongs to. StopCapture moves it on, so that a read task still waiting for a capture
+        //that was stopped ends, instead of reading from the port StopCapture reopened (F61)
+        int captureGeneration;
 
         #endregion
 
@@ -103,16 +115,12 @@ namespace SharedDriver
             sp.Open();
             baseStream = sp.BaseStream;
 
-            readResponse = new StreamReader(baseStream);
-            readData = new BinaryReader(baseStream);
-
             OutputPacket pack = new OutputPacket();
             pack.AddByte(0);
 
             baseStream.Write(pack.Serialize());
 
-            baseStream.ReadTimeout = 10000;
-            version = readResponse.ReadLine();
+            version = ReadLine(ReplyTimeoutMs);
 
             var devVersion = VersionValidator.GetVersion(version);
 
@@ -122,28 +130,28 @@ namespace SharedDriver
                 throw new DeviceConnectionException($"Invalid device version {DeviceVersion}, minimum supported version: V{VersionValidator.MAJOR_VERSION}_{VersionValidator.MINOR_VERSION}");
             }
 
-            var freq = readResponse.ReadLine();
+            var freq = ReadLine(ReplyTimeoutMs);
             if (!GetFrequency(freq))
             {
                 Dispose();
                 throw new DeviceConnectionException("Invalid device frequency response.");
             }
 
-            var blast = readResponse.ReadLine();
+            var blast = ReadLine(ReplyTimeoutMs);
             if(!GetBlastFrequency(blast))
             {
                 Dispose();
                 throw new DeviceConnectionException("Invalid blast frequency response.");
             }
 
-            var bufString = readResponse.ReadLine();
+            var bufString = ReadLine(ReplyTimeoutMs);
             if (!GetBufferSize(bufString))
             {
                 Dispose();
                 throw new DeviceConnectionException("Invalid device buffer size response.");
             }
 
-            var chanString = readResponse.ReadLine();
+            var chanString = ReadLine(ReplyTimeoutMs);
             if (!GetChannelCount(chanString))
             {
                 Dispose();
@@ -171,16 +179,12 @@ namespace SharedDriver
             tcpClient.Connect(devAddr, devPort);
             baseStream = tcpClient.GetStream();
 
-            readResponse = new StreamReader(baseStream);
-            readData = new BinaryReader(baseStream);
-
             OutputPacket pack = new OutputPacket();
             pack.AddByte(0);
 
             baseStream.Write(pack.Serialize());
 
-            baseStream.ReadTimeout = 10000;
-            version = readResponse.ReadLine();
+            version = ReadLine(ReplyTimeoutMs);
 
             var devVersion = VersionValidator.GetVersion(version);
 
@@ -190,28 +194,28 @@ namespace SharedDriver
                 throw new DeviceConnectionException($"Invalid device version {DeviceVersion}, minimum supported version: V{VersionValidator.MAJOR_VERSION}_{VersionValidator.MINOR_VERSION}");
             }
 
-            var freq = readResponse.ReadLine();
+            var freq = ReadLine(ReplyTimeoutMs);
             if (!GetFrequency(freq))
             {
                 Dispose();
                 throw new DeviceConnectionException("Invalid device frequency response.");
             }
 
-            var blast = readResponse.ReadLine();
+            var blast = ReadLine(ReplyTimeoutMs);
             if (!GetBlastFrequency(blast))
             {
                 Dispose();
                 throw new DeviceConnectionException("Invalid blast frequency response.");
             }
 
-            var bufString = readResponse.ReadLine();
+            var bufString = ReadLine(ReplyTimeoutMs);
             if (!GetBufferSize(bufString))
             {
                 Dispose();
                 throw new DeviceConnectionException("Invalid device buffer size response.");
             }
 
-            var chanString = readResponse.ReadLine();
+            var chanString = ReadLine(ReplyTimeoutMs);
             if (!GetChannelCount(chanString))
             {
                 Dispose();
@@ -285,8 +289,12 @@ namespace SharedDriver
         {
             try
             {
-                if (capturing || baseStream == null || readResponse == null)
+                if (capturing)
                     return CaptureError.Busy;
+
+                // No connection: closed, or StopCapture could not restore it (F63)
+                if (baseStream == null)
+                    return CaptureError.HardwareError;
 
                 // An empty list is bad parameters, not a device fault: ValidateSettings' Min() would throw on it (F55)
                 if (Session.CaptureChannels == null || Session.CaptureChannels.Length == 0)
@@ -308,14 +316,13 @@ namespace SharedDriver
                 baseStream.Write(pack.Serialize());
                 baseStream.Flush();
 
-                baseStream.ReadTimeout = 10000;
-                var result = readResponse.ReadLine();
-                baseStream.ReadTimeout = Timeout.Infinite;
+                var result = ReadLine(ReplyTimeoutMs);
 
                 if (result == "CAPTURE_STARTED")
                 {
                     capturing = true;
-                    Task.Run(() => ReadCapture(Session, requestedSamples, mode, CaptureCompletedHandler));
+                    int generation = Interlocked.Increment(ref captureGeneration);
+                    Task.Run(() => ReadCapture(Session, requestedSamples, mode, generation, CaptureCompletedHandler));
                     return CaptureError.None;
                 }
                 return CaptureError.HardwareError;
@@ -323,34 +330,35 @@ namespace SharedDriver
             catch { return CaptureError.HardwareError; }
         }
 
-        private void ReadCapture(CaptureSession Session, int Samples, CaptureMode Mode, Action<CaptureEventArgs>? CaptureCompletedHandler)
+        private void ReadCapture(CaptureSession Session, int Samples, CaptureMode Mode, int Generation, Action<CaptureEventArgs>? CaptureCompletedHandler)
         {
             try
             {
-                if (readData == null)
-                    throw new Exception("No data reader available");
+                Stream stream = baseStream ?? throw new IOException("The connection is closed");
+                SerialPort? port = isNetwork ? null : sp;
+                TcpClient? client = isNetwork ? tcpClient : null;
 
-                uint length = readData.ReadUInt32();
-                UInt32[] samples = new UInt32[length];
+                WaitForReply(port, client, Generation);
+
                 int expectedStamps = Session.LoopCount == 0 || !Session.MeasureBursts ? 0 : Session.LoopCount + 2;
+                int bytesPerSample = Mode == CaptureMode.Channels_8 ? 1 : (Mode == CaptureMode.Channels_16 ? 2 : 4);
+
+                // The reply has begun, and the rest of it comes straight after: the sample count, the samples, the stamp
+                // count and the stamps, read by one deadline sized from their length (I11)
+                long replyBytes = 4 + (long)Samples * bytesPerSample + 1 + expectedStamps * 4;
+                long deadline = Environment.TickCount64 + DataTimeoutMarginMs + replyBytes * 1000 / MinBytesPerSecond;
+
+                uint length = BinaryPrimitives.ReadUInt32LittleEndian(ReadExactly(stream, port, 4, deadline));
 
                 // The device says how many samples and stamps it sends; read exactly those, so that a reply that differs
                 // from the request fails the capture instead of leaving the read waiting for bytes that never come (F38)
                 if (length != Samples)
                     throw new InvalidDataException($"The device sent {length} samples; {Samples} were requested");
 
-                int bytesPerSample = Mode == CaptureMode.Channels_8 ? 1 : (Mode == CaptureMode.Channels_16 ? 2 : 4);
+                UInt32[] samples = new UInt32[length];
 
-                BinaryReader rdData;
-
-                if (isNetwork)
-                    rdData = readData;
-                else
-                {
-                    // The samples and the stamp count byte that follows them
-                    MemoryStream ms = new MemoryStream(ReadSerialExactly((int)length * bytesPerSample + 1));
-                    rdData = new BinaryReader(ms);
-                }
+                // The samples and the stamp count byte that follows them
+                using BinaryReader rdData = new BinaryReader(new MemoryStream(ReadExactly(stream, port, (int)length * bytesPerSample + 1, deadline)));
 
                 switch (Mode)
                 {
@@ -374,7 +382,7 @@ namespace SharedDriver
                 // more than one, over the network when there are more than none (F35)
                 int stampsSent = isNetwork ? stampLength : (stampLength > 1 ? stampLength : 0);
 
-                BinaryReader rdStamps = isNetwork ? rdData : new BinaryReader(new MemoryStream(ReadSerialExactly(stampsSent * 4)));
+                using BinaryReader rdStamps = new BinaryReader(new MemoryStream(ReadExactly(stream, port, stampsSent * 4, deadline)));
                 UInt64[] timestamps = new UInt64[stampsSent];
 
                 for (int buc = 0; buc < stampsSent; buc++)
@@ -478,27 +486,13 @@ namespace SharedDriver
                 else if (CaptureCompleted != null)
                     CaptureCompleted(this, new CaptureEventArgs { Success = true, Session = Session });
 
-                if (!isNetwork)
-                {
-                    try
-                    {
-                        rdData.BaseStream.Close();
-                        rdData.BaseStream.Dispose();
-                    }
-                    catch { }
-
-                    try
-                    {
-                        rdData.Close();
-                        rdData.Dispose();
-                    }
-                    catch { }
-                }
                 capturing = false;
             }
             catch (Exception ex)
             {
-                if (!capturing)
+                // A capture StopCapture stopped is not reported; nor is one it stopped before the next began, whose
+                // `capturing` is the next capture's
+                if (!capturing || Generation != Volatile.Read(ref captureGeneration))
                     return;
 
                 // Cleared before reporting, or every later capture on this driver would return Busy (F43)
@@ -511,25 +505,107 @@ namespace SharedDriver
             }
         }
 
-        // Reads exactly Count bytes from the serial port. A port closed before they have all come is a failure: the bytes
-        // missing would otherwise be taken as zero samples, and the capture reported as a success (F61)
-        private byte[] ReadSerialExactly(int Count)
+        // Waits for a capture's reply to begin. The device sends nothing until its trigger fires, which may be never, so
+        // this wait has no limit. It ends when a byte arrives, when the connection is lost (a board unplugged, a socket
+        // closed), or when StopCapture moves captureGeneration on, so that the read task does not outlive its capture
+        // (F61). It looks without reading, so that no byte of the reply is taken before ReadExactly reads it.
+        private void WaitForReply(SerialPort? port, TcpClient? client, int Generation)
         {
-            if (sp == null)
-                throw new IOException("The serial port is closed");
+            while (true)
+            {
+                if (Generation != Volatile.Read(ref captureGeneration))
+                    throw new OperationCanceledException("The capture was stopped");
 
+                if (port != null)
+                {
+                    if (!port.IsOpen)
+                        throw new IOException("The serial port closed");
+
+                    if (port.BytesToRead > 0)
+                        return;
+                }
+                else if (client != null)
+                {
+                    if (client.Available > 0)
+                        return;
+
+                    // Readable with nothing to read: the device closed the connection
+                    if (client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0)
+                        throw new IOException("The connection closed");
+                }
+                else
+                    throw new IOException("The connection is closed");
+
+                Thread.Sleep(ReplyPollIntervalMs);
+            }
+        }
+
+        // Reads exactly Count bytes by the deadline (Environment.TickCount64). A connection closed before they have all
+        // come is a failure: the bytes missing would otherwise be taken as zero samples, and the capture reported as a
+        // success (F61). So is a transfer that stalls, which would otherwise wait for ever (I11).
+        private static byte[] ReadExactly(Stream stream, SerialPort? port, int Count, long deadline)
+        {
             byte[] buffer = new byte[Count];
             int pos = 0;
 
             while (pos < Count)
             {
-                if (!sp.IsOpen)
+                if (port != null && !port.IsOpen)
                     throw new IOException($"The serial port closed after {pos} of {Count} bytes");
 
-                pos += sp.Read(buffer, pos, Count - pos);
+                stream.ReadTimeout = RemainingMs(deadline, $"{pos} of {Count} bytes");
+                int read = stream.Read(buffer, pos, Count - pos);
+
+                if (read == 0)
+                    throw new EndOfStreamException($"The connection closed after {pos} of {Count} bytes");
+
+                pos += read;
             }
 
             return buffer;
+        }
+
+        // Reads one line of a reply, byte by byte, straight from the connection, within timeoutMs (Timeout.Infinite: no
+        // limit). A StreamReader would read ahead, and keep in its buffer bytes of a capture's binary reply that arrived
+        // with the line, where neither WaitForReply nor ReadExactly could see them (F60)
+        private string ReadLine(int timeoutMs)
+        {
+            Stream stream = baseStream ?? throw new IOException("The connection is closed");
+            long deadline = timeoutMs == Timeout.Infinite ? long.MaxValue : Environment.TickCount64 + timeoutMs;
+            List<byte> line = new List<byte>();
+
+            while (true)
+            {
+                stream.ReadTimeout = RemainingMs(deadline, "a reply");
+                int b = stream.ReadByte();
+
+                if (b < 0)
+                    throw new EndOfStreamException("The connection closed in the middle of a reply");
+
+                if (b == '\n')
+                    break;
+
+                line.Add((byte)b);
+            }
+
+            if (line.Count > 0 && line[line.Count - 1] == '\r')
+                line.RemoveAt(line.Count - 1);
+
+            return Encoding.ASCII.GetString(line.ToArray());
+        }
+
+        // The time left before a deadline, as a stream's ReadTimeout; long.MaxValue is no deadline
+        private static int RemainingMs(long deadline, string waitingFor)
+        {
+            if (deadline == long.MaxValue)
+                return Timeout.Infinite;
+
+            long remaining = deadline - Environment.TickCount64;
+
+            if (remaining <= 0)
+                throw new TimeoutException($"Timed out waiting for {waitingFor}");
+
+            return (int)Math.Min(remaining, int.MaxValue);
         }
 
         private void ExtractSamples(AnalyzerChannel channel, int ChannelIndex, UInt32[]? samples)
@@ -672,6 +748,9 @@ namespace SharedDriver
 
             capturing = false;
 
+            // The read task stops at its next look, rather than waiting on the connection reopened below (F61)
+            Interlocked.Increment(ref captureGeneration);
+
             try
             {
                 if (isNetwork)
@@ -684,26 +763,30 @@ namespace SharedDriver
                     tcpClient = new TcpClient();
                     tcpClient.Connect(devAddr, devPort);
                     baseStream = tcpClient.GetStream();
-                    readResponse = new StreamReader(baseStream);
-                    readData = new BinaryReader(baseStream);
                 }
                 else
                 {
+                    if (sp == null)
+                        throw new IOException("The serial port is closed");
 
-                    sp?.Write(new byte[] { 0xFF }, 0, 1);
-                    sp?.BaseStream.Flush();
+                    sp.Write(new byte[] { 0xFF }, 0, 1);
+                    sp.BaseStream.Flush();
                     Thread.Sleep(2000);
-                    sp?.Close();
+                    sp.Close();
                     Thread.Sleep(1);
-                    sp?.Open();
-                    baseStream = sp?.BaseStream;
-                    readResponse = new StreamReader(baseStream);
-                    readData = new BinaryReader(baseStream);
+                    sp.Open();
+                    baseStream = sp.BaseStream;
                 }
-            }
-            catch { }
 
-            return true;
+                return true;
+            }
+            catch
+            {
+                // The connection could not be restored. Say so, and keep no stream that later calls would use as if it
+                // were open: they fail at once instead, and the device has to be opened again (F63)
+                baseStream = null;
+                return false;
+            }
         }
 
         #endregion
@@ -713,7 +796,7 @@ namespace SharedDriver
         {
             try
             {
-                if (capturing || baseStream == null || readResponse == null)
+                if (capturing || baseStream == null)
                     return false;
 
                 OutputPacket pack = new OutputPacket();
@@ -721,8 +804,7 @@ namespace SharedDriver
                 baseStream.Write(pack.Serialize());
                 baseStream.Flush();
 
-                baseStream.ReadTimeout = 10000;
-                var result = readResponse.ReadLine();
+                var result = ReadLine(ReplyTimeoutMs);
 
                 return result == "RESTARTING_BOOTLOADER";
             }
@@ -733,7 +815,7 @@ namespace SharedDriver
         #region Network-related functions
         public override unsafe bool SendNetworkConfig(string AccesPointName, string Password, string IPAddress, ushort Port)
         {
-            if (isNetwork || baseStream == null || readResponse == null)
+            if (isNetwork || baseStream == null)
                 return false;
 
             NetConfig request = new NetConfig { Port = Port };
@@ -752,9 +834,7 @@ namespace SharedDriver
             baseStream.Write(pack.Serialize());
             baseStream.Flush();
 
-            baseStream.ReadTimeout = 5000;
-            var result = readResponse.ReadLine();
-            baseStream.ReadTimeout = Timeout.Infinite;
+            var result = ReadLine(5000);
 
             if (result == "SETTINGS_SAVED")
                 return true;
@@ -766,7 +846,7 @@ namespace SharedDriver
             if (!isNetwork)
                 return "UNSUPPORTED";
 
-            if(baseStream == null || readResponse == null)
+            if(baseStream == null)
                 return "DISCONNECTED";
 
             OutputPacket pack = new OutputPacket();
@@ -775,9 +855,9 @@ namespace SharedDriver
             baseStream.Write(pack.Serialize());
             baseStream.Flush();
 
-            baseStream.ReadTimeout = Timeout.Infinite;
-            var result = readResponse.ReadLine();
-            baseStream.ReadTimeout = Timeout.Infinite;
+            // Unlimited, as before: a timeout here would throw into the GUI's timer, which does not catch it. F51 (WiFi,
+            // Decision 5) is to bound it and move it off the UI thread together
+            var result = ReadLine(Timeout.Infinite);
 
             return result;
         }
@@ -794,8 +874,7 @@ namespace SharedDriver
             baseStream.Write(pack.Serialize());
             baseStream.Flush();
 
-            baseStream.ReadTimeout = 10000;
-            var result = readResponse.ReadLine();
+            var result = ReadLine(ReplyTimeoutMs);
 
             return result == "BLINKON";
         }
@@ -811,8 +890,7 @@ namespace SharedDriver
             baseStream.Write(pack.Serialize());
             baseStream.Flush();
 
-            baseStream.ReadTimeout = 10000;
-            var result = readResponse.ReadLine();
+            var result = ReadLine(ReplyTimeoutMs);
 
             return result == "BLINKOFF";
         }
@@ -858,24 +936,8 @@ namespace SharedDriver
             }
             catch { }
 
-            try
-            {
-                readData.Close();
-                readData.Dispose();
-            }
-            catch { }
-
-            try
-            {
-                readResponse.Close();
-                readResponse.Dispose();
-            }
-            catch { }
-
             sp = null;
             baseStream = null;
-            readData = null;
-            readData = null;
 
             CaptureCompleted = null;
         }

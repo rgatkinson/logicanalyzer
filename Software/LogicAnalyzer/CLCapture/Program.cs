@@ -22,7 +22,8 @@ return await Parser.Default.ParseArguments<CLCaptureOptions, CLNetworkOptions>(a
         .MapResult(
             async (CLCaptureOptions opts) => await Capture(opts),
             async (CLNetworkOptions opts) => Configure(opts),
-            errs => Task.FromResult(-1)
+            // Help and version are not failures (F73)
+            errs => Task.FromResult(errs.IsHelp() || errs.IsVersion() ? 0 : -1)
             );
 
 async Task<int> Capture(CLCaptureOptions opts)
@@ -50,6 +51,30 @@ async Task<int> Capture(CLCaptureOptions opts)
         return -1;
     }
 
+    // Before capturing, not after: a path that cannot be written used to crash the tool once the data had been taken (F66)
+    try
+    {
+        string fullPath = Path.GetFullPath(opts.OutputFile);
+        string? folder = Path.GetDirectoryName(fullPath);
+
+        if (folder != null && !Directory.Exists(folder))
+        {
+            Console.WriteLine($"The output file's folder does not exist: {folder}");
+            return -1;
+        }
+
+        if (Directory.Exists(fullPath))
+        {
+            Console.WriteLine($"The output file is a folder: {fullPath}");
+            return -1;
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Invalid output file name: {ex.Message}");
+        return -1;
+    }
+
     CLChannel[]? channels;
 
     try
@@ -63,6 +88,16 @@ async Task<int> Capture(CLCaptureOptions opts)
             return -1;
         }
 
+        // Samples are packed by position in the list, so a channel listed twice pushed another out of the capture
+        // mode's width, and its data read as zeros (F69)
+        var repeated = channels.GroupBy(c => c.ChannelNumber).Where(g => g.Count() > 1).Select(g => g.Key).ToArray();
+
+        if (repeated.Length > 0)
+        {
+            Console.WriteLine($"Channels listed more than once: {string.Join(", ", repeated)}.");
+            return -1;
+        }
+
     }
     catch (Exception ex)
     {
@@ -70,20 +105,42 @@ async Task<int> Capture(CLCaptureOptions opts)
         return -1;
     }
 
-    if(opts.Trigger == null || opts.Trigger.Value == null)
+    // Parsed here rather than by the command line parser, which would report any error only as a bad format (F73)
+    CLTrigger trigger;
+
+    try
     {
-        Console.WriteLine("Invalid trigger definition.");
+        trigger = new CLTrigger(opts.Trigger ?? "");
+    }
+    catch (ArgumentException ex)
+    {
+        Console.WriteLine($"Invalid trigger definition: {ex.Message}");
         return -1;
     }
 
-    switch (opts.Trigger.TriggerType)
+    if (trigger.Value == null)
+    {
+        Console.WriteLine("Invalid trigger definition: no Value.");
+        return -1;
+    }
+
+    // Every condition the driver refuses a request on is checked here, so that its BadParams, which cannot say why,
+    // is not what the user sees (F70)
+    switch (trigger.TriggerType)
     {
         case TriggerType.Edge:
         case TriggerType.Blast:
 
-            if (opts.Trigger.Channel < 1 || opts.Trigger.Channel > 24)
+            if (trigger.Channel < 1 || trigger.Channel > 24)
             {
                 Console.WriteLine("Trigger channel out of range.");
+                return -1;
+            }
+
+            // Exactly one digit: anything but "0" used to be taken as a rising edge (F72)
+            if (trigger.Value != "0" && trigger.Value != "1")
+            {
+                Console.WriteLine("An Edge or Blast trigger's Value is 1 (rising edge) or 0 (falling edge).");
                 return -1;
             }
 
@@ -91,13 +148,19 @@ async Task<int> Capture(CLCaptureOptions opts)
 
         case TriggerType.Fast:
 
-            if (opts.Trigger.Value.Length > 5)
+            if (trigger.Channel < 1)
+            {
+                Console.WriteLine("Trigger channel out of range.");
+                return -1;
+            }
+
+            if (trigger.Value.Length > 5)
             {
                 Console.WriteLine("Fast trigger only supports up to 5 channels.");
                 return -1;
             }
 
-            if (opts.Trigger.Value.Length + opts.Trigger.Channel > 17)
+            if (trigger.Value.Length + trigger.Channel > 17)
             {
                 Console.WriteLine("Fast trigger can only be used with the first 16 channels.");
                 return -1;
@@ -107,19 +170,42 @@ async Task<int> Capture(CLCaptureOptions opts)
 
         case TriggerType.Complex:
 
-            if (opts.Trigger.Value.Length > 16)
+            if (trigger.Channel < 1)
+            {
+                Console.WriteLine("Trigger channel out of range.");
+                return -1;
+            }
+
+            if (trigger.Value.Length > 16)
             {
                 Console.WriteLine("Complex trigger only supports up to 16 channels.");
                 return -1;
             }
 
-            if (opts.Trigger.Value.Length + opts.Trigger.Channel > 17)
+            if (trigger.Value.Length + trigger.Channel > 17)
             {
                 Console.WriteLine("Complex trigger can only be used with the first 16 channels.");
                 return -1;
             }
 
             break;
+
+        default:
+
+            Console.WriteLine($"Unknown trigger type {trigger.TriggerType}.");
+            return -1;
+    }
+
+    if ((trigger.TriggerType == TriggerType.Fast || trigger.TriggerType == TriggerType.Complex) && opts.BurstCount > 1)
+    {
+        Console.WriteLine("Fast and Complex captures cannot be taken in bursts.");
+        return -1;
+    }
+
+    if (opts.BurstCount > 255)
+    {
+        Console.WriteLine("At most 255 bursts can be captured.");
+        return -1;
     }
 
     CaptureSession session = new CaptureSession();
@@ -129,21 +215,21 @@ async Task<int> Capture(CLCaptureOptions opts)
     session.CaptureChannels = channels.OrderBy(c => c.ChannelNumber).Select(c => new AnalyzerChannel { ChannelNumber = c.ChannelNumber - 1, ChannelName = c.ChannelName }).ToArray();
     session.LoopCount = opts.BurstCount > 1 ? opts.BurstCount - 1 : 0;
     session.MeasureBursts = opts.MeasureBurst;
-    session.TriggerType = opts.Trigger.TriggerType;
-    session.TriggerChannel = opts.Trigger.Channel - 1;
+    session.TriggerType = trigger.TriggerType;
+    session.TriggerChannel = trigger.Channel - 1;
 
     if (session.TriggerType == TriggerType.Edge || session.TriggerType == TriggerType.Blast)
     {
-        session.TriggerInverted = opts.Trigger.Value == "0";
+        session.TriggerInverted = trigger.Value == "0";
     }
     else
     {
-        session.TriggerBitCount = opts.Trigger.Value.Length;
+        session.TriggerBitCount = trigger.Value.Length;
         session.TriggerPattern = 0;
 
-        for (int buc = 0; buc < opts.Trigger.Value.Length; buc++)
+        for (int buc = 0; buc < trigger.Value.Length; buc++)
         {
-            if (opts.Trigger.Value[buc] == '1')
+            if (trigger.Value[buc] == '1')
                 session.TriggerPattern |= (UInt16)(1 << buc);
         }
     }
@@ -154,9 +240,10 @@ async Task<int> Capture(CLCaptureOptions opts)
     {
         driver = new LogicAnalyzerDriver(opts.AddressPort);
     }
-    catch
+    catch (Exception ex)
     {
-        Console.WriteLine($"Error detecting Logic Analyzer in port/address {opts.AddressPort}");
+        // With the driver's reason, such as a firmware version too old (F73)
+        Console.WriteLine($"Error detecting Logic Analyzer in port/address {opts.AddressPort}: {ex.Message}");
         return -1;
     }
 
@@ -230,7 +317,9 @@ async Task<int> Capture(CLCaptureOptions opts)
         }
     }
 
-    captureCompletedTask = new TaskCompletionSource<CaptureEventArgs>();
+    // Asynchronous continuations: the rest of this method must not run on the driver's read thread, before that thread
+    // has cleared its `capturing` (F75)
+    captureCompletedTask = new TaskCompletionSource<CaptureEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
 
     Console.WriteLine("Starting capture...");
     var resStart = driver.StartCapture(session, CaptureFinished);
@@ -243,6 +332,7 @@ async Task<int> Capture(CLCaptureOptions opts)
                 Console.WriteLine("Device is busy, stop the capture before starting a new one.");
                 return -1;
             case CaptureError.BadParams:
+                // Everything the driver checks is checked above (F70), so this is a case neither foresaw
                 Console.WriteLine("Specified parameters are incorrect for this device. Its limits for these channels:");
                 Console.WriteLine($"    -Frequency: {driver.MinFrequency}-{driver.MaxFrequency} ({driver.BlastFrequency} in blast mode)");
                 Console.WriteLine($"    -PreSamples: {limits.MinPreSamples}-{limits.MaxPreSamples} (0 in blast mode)");
@@ -260,17 +350,27 @@ async Task<int> Capture(CLCaptureOptions opts)
 
     var result = await captureCompletedTask.Task;
 
+    driver?.Dispose();
+    driver = null;
+
     if (!result.Success)
     {
         Console.WriteLine("Error capturing data.");
         return -1;
     }
 
-    driver.Dispose();
-
     Console.WriteLine("Capture complete, writing output file(s)...");
 
-    await WriteOutput(session, opts.OutputFile);
+    // Checked before capturing, but the disk can still refuse: report it rather than crash (F66)
+    try
+    {
+        await WriteOutput(session, opts.OutputFile);
+    }
+    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+    {
+        Console.WriteLine($"Could not write the output: {ex.Message}");
+        return -1;
+    }
 
     Console.WriteLine("Done.");
 
@@ -405,7 +505,19 @@ int Configure(CLNetworkOptions opts)
         return -1;
     }
 
-    bool result = driver.SendNetworkConfig(opts.AccessPoint, opts.Password, opts.Address, opts.Port);
+    // The reply can time out (F66)
+    bool result;
+
+    try
+    {
+        result = driver.SendNetworkConfig(opts.AccessPoint, opts.Password, opts.Address, opts.Port);
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"Error updating the network settings: {ex.Message}");
+        driver.Dispose();
+        return -1;
+    }
 
     if (!result)
     {
@@ -422,7 +534,7 @@ int Configure(CLNetworkOptions opts)
 
 void CaptureFinished(CaptureEventArgs e)
 {
-    captureCompletedTask.SetResult(e);
+    captureCompletedTask.TrySetResult(e);
 }
 
 void Console_CancelKeyPress(object? sender, ConsoleCancelEventArgs e)
