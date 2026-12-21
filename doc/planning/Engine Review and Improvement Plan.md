@@ -29,6 +29,101 @@ nanoseconds, from scripts rather than from the GUI. This document asks what the 
 meaning the firmware and the host's driver, needs for that; lists everything a review of the
 whole codebase found; and plans the work.
 
+## Status
+
+What is left of the code review's 200 findings (Appendix A), as of 2026-12-20. Each finding's
+notes in Appendix A give the detail; the steps named are Phase 1's "Progress" steps. Where the
+plan as a whole stands is in the paragraph at the top of this document.
+
+### Not fixed
+
+- **F12** (Pico W builds): the CYW43 driver and Fast captures can race on PIO1's control
+  register. A fix needs the SDK's CYW43 driver changed, or the capture state machines moved
+  off PIO1, where PIO0's trigger programs leave them no room; and a Pico W to try it on.
+  Left, Bob's choice (step 34).
+- **F177** (GUI decoders): sigrok decoding runs on the GUI's thread. Moving it off is a design
+  change (Python's lock, overlapping runs). Left, Bob's choice (step 34).
+- **Closed with no change:** F19, the floating inputs (I8; Bob agreed, step 13); F76, a
+  comment's wrapping, by a rule this repository's fallback mode does not apply (step 19).
+
+### Fixed in part
+
+- **F27:** a capture's reply and cancel follow the transport that started it; one parser per
+  transport, and refusing the other transport during a capture, are left (Bob, step 34).
+- **F35:** left: the stamp-count condition (the stock hosts expect it), the WS2812's bit timing
+  with interrupts on, and getPowerStatus's 100 ms with interrupts off (no Pico W to try it on).
+- **F39:** our firmware refuses a post-trigger count that the lag offset wraps, but the driver
+  does not check post > offset first: with our firmware the capture fails with a hardware
+  error rather than BadParams, and with stock firmware the original bug remains.
+- **F63:** StopCapture reports a failed reopen; no caller acts on it.
+- **F65:** left: MinFrequency (right for history and blast captures; Bob, step 34) and the
+  GUI's '0Hz' for a chained device's blast rate.
+- **F77:** the CYW43 driver's warnings, printed only on its error paths and not switched off
+  by NDEBUG, can still reach the protocol's USB stream in Pico W builds.
+- **F87:** WiFi networks with no DHCP server still never connect (Bob, step 34).
+- **F127:** Blink's and StopBlink's failures are handled, but an unplugged device still holds
+  the GUI for 10 s.
+- **F165:** left: the sample preview's decimation and 24-channel limit, wide segment labels,
+  and ChannelMeasures' property owner.
+- **F174:** the decoders' end of samples raises EOFError, but `samplenum` is not first moved to
+  the end, so a decoder's last item ends at the last edge (libsigrokdecode may move it; not
+  confirmed).
+- **F189:** left: whitespace inside SDL brackets (a grammar change), and error positions.
+
+Settled without the hosts' half of the fix: F4, since the firmware no longer hangs on Measure
+without bursts, and such a capture is an ordinary one; F21, since the firmware's buffer now
+holds the largest escaped frame (236 of 256 bytes), so SendNetworkConfig needs no size check.
+F52's second part, the ':' test for a network address, was settled by F53.
+
+### Fixed, but never run
+
+These were checked by building (and some by throwaway tests), not on a device or by running
+the program, because there is no board or set-up here to run them on:
+
+- **Pico W and WiFi:** F82-F91, and the main loop's F23-F25, F27-F29, F31 (command 2), F32
+  and F35. (F77 was checked in the built image.)
+- **Other boards:** F10 (RP2040-Zero), F30 (builds without turbo); the legacy firmware and the
+  PiMoroni PSRAM code, F192-F200.
+- **The driver:** F17 (a SysTick wrap during a burst stamp), F43 and F61.
+- **TerminalCapture:** all of F92-F111.
+- **The GUI:** F112-F165, except F146 (its build target, seen copying the decoders), F160 (by
+  F51) and F162 (its settings binder, tried in a throwaway test).
+- **The decoder support:** all of F166-F182.
+- **Publishing:** F81, F190 and F191 (the scripts parsed, not run).
+
+### Found since the review, not fixed
+
+Noticed by the agents that fixed the findings (steps 33 and 34):
+
+- **GUI:** InsertSamples grows a region without first putting a reversed one (only from a
+  file) in order; region cropping's `< 1` tests never fire with F132's arithmetic, though
+  their comment says regions under 2 samples are removed; SDL whose zero-length named
+  groups refer to each other twice a level takes 2^depth passes; a cleared decoder number
+  box keeps its value without telling the user; every decoder start-up failure says "Make
+  sure Python is installed"; two GUI instances starting together can collide writing
+  `sigrokdecode.py`.
+- **SDL parser:** an unescaped `;` inside a string still splits the token; two unused regex
+  fields.
+- **TerminalCapture:** Configure has no `_isCapturing` guard (the capture dialog is modal, so
+  it cannot be reached); a new capture replaces an unsaved one without asking; `_captured` is
+  never read; CaptureDialog leaks its driver if StartCapture throws rather than returns an
+  error; the wizard does not check pre + post × bursts against the device's total, so the
+  driver's BadParams is what the user sees; reconfiguring drops `History` and any other
+  session field the wizard does not know.
+- **Publish scripts:** the software script prints the literal text `.FullName`, does not stop
+  when `Compress-Archive` fails, and has non-ASCII text with no BOM (fragile in Windows
+  PowerShell 5.1); the firmware script edits the tracked `LogicAnalyzer_Build_Settings.cmake`
+  for good, changes `PATH`, `PICO_SDK_PATH` and `PICO_TOOLCHAIN_PATH` in the caller's session,
+  and reports, then ignores, a missing build folder.
+
+### Other open work
+
+- This repository's builds use files from the Breadbox repository (Phase 1, "Progress", after
+  step 35).
+- Boards 3-5 are not yet chained.
+- Reporting the findings upstream (Decision 5) is not decided.
+- The chained slave's 2 ns lateness (step 32) is corrected for but not understood.
+
 ## Summary
 
 - **The engine's design is sound.** PIO state machines sample all the pins in one or two
