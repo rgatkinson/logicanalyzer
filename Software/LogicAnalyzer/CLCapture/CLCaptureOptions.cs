@@ -13,7 +13,7 @@ namespace CLCapture
     [Verb(name: "capture", HelpText = "Start a signal capture.")]
     public class CLCaptureOptions
     {
-        [Value(0, Required = true, HelpText = "Device's serial port or IP address and port; or, for chained devices, their serial ports separated by commas, the master first (2 to 5; a Complex or Fast trigger on the master, or with --history an Edge, Complex or Fast one, channels 1-24 on the first device, 25-48 on the second, and so on).")]
+        [Value(0, Required = true, HelpText = "Device's serial port or IP address and port; or, for chained devices, their serial ports separated by commas, the master first (2 to 5; a Complex or Fast trigger on the master, or with --history an Edge, Complex or Fast one; when every device has the Breadbox extensions at protocol 6 or later, a Complex or Fast capture within the history limits is taken as a history capture anyway, lined up on the chain line to within a sample; channels 1-24 on the first device, 25-48 on the second, and so on).")]
         public string? AddressPort { get; set; }
 
         [Value(1, Required = true, HelpText = "Desired sampling frequency.")]

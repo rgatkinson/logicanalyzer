@@ -62,6 +62,9 @@ namespace SharedDriver
         deviceCapture[]? tempCapture;
         CaptureSession? sourceSession;
 
+        // Whether the capture running is taken as a chained history capture: asked for, or chosen by ChainedHistoryFits
+        bool captureHistory;
+
         object locker = new object();
 
         //General data
@@ -185,6 +188,33 @@ namespace SharedDriver
         // Whether chained history captures (CaptureSession.History) can be taken: every device at protocol 6 (I20)
         public bool SupportsHistory { get { return extensions && connectedDevices.All(d => d.SupportsChainedHistory); } }
 
+        // Whether the last capture started was taken as a chained history capture, asked for or not (ChainedHistoryFits)
+        public bool CaptureIsHistory { get { return captureHistory; } }
+
+        // Whether a Complex or Fast capture not asked to be a history capture is taken as one all the same (plan, Phase 1
+        // "Progress", step 35). The stock chain offsets its slaves by the master's average trigger lag, and the Complex
+        // trigger's loop leaves them -1 to +2 samples out (step 34); a chained history capture lines each slave up on the
+        // chain line, which every board records, to within a sample (step 32). It gives the same samples, trigger sample
+        // and pre-trigger count, so it is used whenever the extensions allow it and the settings are within its limits:
+        // no bursts, the history rate, and the post-trigger samples within the device's wait. Otherwise the stock chain
+        bool ChainedHistoryFits(CaptureSession Session, int[] Channels)
+        {
+            if (Session.History || !SupportsHistory || Session.LoopCount != 0 ||
+                (Session.TriggerType != TriggerType.Complex && Session.TriggerType != TriggerType.Fast))
+                return false;
+
+            var limits = GetHistoryLimits(Channels);
+
+            return Session.PreTriggerSamples >= limits.MinPreSamples &&
+                   Session.PreTriggerSamples <= limits.MaxPreSamples &&
+                   Session.PostTriggerSamples >= limits.MinPostSamples &&
+                   Session.PostTriggerSamples <= limits.MaxPostSamples &&
+                   Session.PreTriggerSamples + Session.PostTriggerSamples <= limits.MaxTotalSamples &&
+                   Session.Frequency >= MinFrequency &&
+                   Session.Frequency <= GetHistoryMaxFrequency(Channels) &&
+                   Session.PostTriggerSamples <= GetHistoryMaxPostSamples(Session.Frequency);
+        }
+
         // A chained history capture's limits: every device's, with the slaves' reserve taken from the pre-trigger samples
         // and from the total (MaxTotalSamples is MinPreSamples + MaxPostSamples)
         public CaptureLimits GetHistoryLimits(int[] Channels)
@@ -239,10 +269,11 @@ namespace SharedDriver
                     return CaptureError.BadParams;
 
                 var numChan = Session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
+                bool history = Session.History || ChainedHistoryFits(Session, numChan);
 
-                var captureLimits = Session.History ? GetHistoryLimits(numChan) : GetLimits(numChan);
+                var captureLimits = history ? GetHistoryLimits(numChan) : GetLimits(numChan);
                 var captureMode = GetCaptureMode(numChan);
-                int maxFrequency = Session.History ? GetHistoryMaxFrequency(numChan) : MaxFrequency;
+                int maxFrequency = history ? GetHistoryMaxFrequency(numChan) : MaxFrequency;
                 bool edge = Session.TriggerType == TriggerType.Edge;
 
                 if (
@@ -263,7 +294,7 @@ namespace SharedDriver
                 Session.PreTriggerSamples + Session.PostTriggerSamples > captureLimits.MaxTotalSamples ||
                 Session.Frequency < MinFrequency ||
                 Session.Frequency > maxFrequency ||
-                (Session.History && Session.PostTriggerSamples > GetHistoryMaxPostSamples(Session.Frequency))
+                (history && Session.PostTriggerSamples > GetHistoryMaxPostSamples(Session.Frequency))
                 )
                     return CaptureError.BadParams;
 
@@ -279,7 +310,7 @@ namespace SharedDriver
                 // as the master's own capture does: so its window is moved by the master's trigger lag (I20, F46; measured
                 // on two chained boards, plan, Phase 1 "Progress", step 32). The master's driver places its own window.
                 // A history capture's slaves are lined up afterwards instead (Dev_CaptureCompleted)
-                int offset = Session.History ? 0 : connectedDevices[0].TriggerLagSamples(Session.TriggerType, Session.Frequency);
+                int offset = history ? 0 : connectedDevices[0].TriggerLagSamples(Session.TriggerType, Session.Frequency);
 
                 // The slaves' moved windows must fit too, or a slave refuses its request after the others have started (F47).
                 // GetLimits leaves room for them, so this holds within the limits checked above
@@ -294,6 +325,7 @@ namespace SharedDriver
 
                 currentCaptureHandler = CaptureCompletedHandler;
                 sourceSession = Session;
+                captureHistory = history;
 
                 capturing = true;
 
@@ -320,8 +352,9 @@ namespace SharedDriver
                     devSes.LoopCount = 0;
                     devSes.MeasureBursts = false;
                     devSes.TriggerInverted = false;
+                    devSes.History = history;
 
-                    if (Session.History)
+                    if (history)
                     {
                         // Triggered by the chain line itself, which it records in every sample and drives none of (I20): the
                         // reserve lets Dev_CaptureCompleted move its samples to line up with the master's
@@ -352,6 +385,7 @@ namespace SharedDriver
 
                 var masterSes = Session.Clone();
                 masterSes.CaptureChannels = new AnalyzerChannel[chanMaster.Length];
+                masterSes.History = history;
 
                 for (int bChan = 0; bChan < chanMaster.Length; bChan++)
                     masterSes.CaptureChannels[bChan] = new AnalyzerChannel { ChannelNumber = chanMaster[bChan] };
@@ -424,7 +458,7 @@ namespace SharedDriver
                     int[] starts = new int[tempCapture.Length];
                     string? problem = null;
 
-                    if (sourceSession.History)
+                    if (captureHistory)
                     {
                         int? masterRise = tempCapture[0].Status?.TriggerInputOffset;
                         int late = (int)Math.Round(HistoryChainSlaveLateNs * sourceSession.Frequency / 1e9, MidpointRounding.AwayFromZero);

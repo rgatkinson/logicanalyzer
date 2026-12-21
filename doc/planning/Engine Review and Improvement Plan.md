@@ -16,7 +16,9 @@ chained history captures (protocol 6) line the boards up to within a sample (ste
 that, Phase 3 is done. Most of the remaining findings are fixed as well, nearly all checked by
 building only (step 33); then Bob's choices on what was left: F64 fixed with protocol 7's
 8-byte burst stamps, run on board 1, and the stock chain's occasional 2-sample slave offset
-explained (step 34). Left: F12 and F177, and parts of a few others (Appendix A).
+explained (step 34). Chained Breadbox captures are now taken as history captures whenever
+their settings allow, which removes it (step 35). Left: F12 and F177, and parts of a few
+others (Appendix A).
 Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is decided in part
 (fix here; reporting upstream is open). I8 is closed with no change (step 13; Bob agreed,
 2026-12-19).
@@ -2020,6 +2022,36 @@ matter for blast captures. For the other modes, measure them with the test sourc
       with 1 s and 2 s gaps, passed; chained `i20_history.py`, 3 a case, 17 of 17. The unit
       tests, 64, OK. Builds: the solution in Debug and CLCapture in Release, 0 errors; the
       V2 firmware for the Pico 2, Pico, Zero, Pico W and Pico W with WiFi, no warnings.
+35. **Chained captures taken as history captures where they can be, 2026-12-20** (Bob's
+    choice after step 34). The stock chain's spread (step 34) cannot be corrected in the
+    driver: an ordinary capture does not record the chain line (GPIO1 is below the input
+    pins it reads), so nothing shows where the master's trigger output rose. A chained
+    history capture records it on every board and lines the slaves up on it (step 32).
+    - **The driver** (`MultiAnalyzerDriver.ChainedHistoryFits`): a Complex or Fast capture
+      not asked to be a history capture is taken as one when the extensions are on and
+      every device has protocol 6 or later (`SupportsHistory`), there are no bursts, and
+      the settings are within the chained history limits (the history rate for the
+      channels, the pre- and post-trigger limits, and the post-trigger samples within the
+      device's 5 ms wait). Otherwise it is taken on the stock chain, as before. It gives
+      the same samples, trigger sample and pre-trigger count; the caller's session is not
+      changed, and `CaptureIsHistory` says which it was. Only CLCapture turns the
+      extensions on, so the GUI's chained captures are unchanged.
+    - **CLCapture:** its JSON has `history` (asked for, or chosen by the driver), and the
+      ports' help text says when a chained capture is taken this way.
+    - **Checked** on boards 1 and 2 at protocol 7, through CLCapture:
+      - `%TEMP%\la-tools\i20_auto.py`: Complex at 200 MS/s and Fast at 100 MS/s were taken
+        as history captures, and Complex at 1 MS/s with 10,000 post-trigger samples (beyond
+        the 5 ms wait) on the stock chain; all succeeded. `--stock` too, `history` false
+        (the script expected the field to be missing, its own mistake).
+      - `i20_clcapture.py`, 10 a case, every capture a history capture: 11 of 12 passed,
+        every shift within a sample. The failure is Fast at 200 MS/s, -1 in 6 and 0 in 4,
+        the test asking for 0 most often: the slave's 2 ns lateness is 0.4 samples there,
+        which `HistoryChainSlaveLateNs` rounds to no correction, so -1 is nearly as likely
+        as 0. A sub-sample bias cannot be corrected by whole samples.
+      - `i20_outliers.py`, 60 at Complex 200 MS/s: -1 in 22, 0 in 38, none further off,
+        where the stock chain had given -1 to +1 with an occasional +2 (step 34).
+      - `i20_history.py` (asked-for history captures, the path changed with it), 3 a case:
+        17 of 17. The solution builds in Debug and CLCapture in Release, 0 errors.
 
 **Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
 repository must not build with files from the Breadbox repository. Today it does, in three

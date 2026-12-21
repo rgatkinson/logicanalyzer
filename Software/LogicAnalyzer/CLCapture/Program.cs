@@ -511,7 +511,7 @@ async Task<int> Capture(CLCaptureOptions opts)
         Console.WriteLine($"Error capturing data{(result.ErrorMessage != null ? ": " + result.ErrorMessage : ".")}");
 
         if (opts.Json)
-            Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, result, null));
+            Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, multi?.CaptureIsHistory ?? session.History, result, null));
 
         return -1;
     }
@@ -528,7 +528,7 @@ async Task<int> Capture(CLCaptureOptions opts)
         Console.WriteLine($"Could not write the output: {ex.Message}");
 
         if (opts.Json)
-            Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, result, $"Could not write the output: {ex.Message}"));
+            Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, multi?.CaptureIsHistory ?? session.History, result, $"Could not write the output: {ex.Message}"));
 
         return -1;
     }
@@ -536,14 +536,15 @@ async Task<int> Capture(CLCaptureOptions opts)
     Console.WriteLine("Done.");
 
     if (opts.Json)
-        Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, result, null));
+        Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, multi?.CaptureIsHistory ?? session.History, result, null));
 
     return 0;
 }
 
 // The one-line JSON summary of a capture (--json, I13): what was asked for, what was captured and, with the Breadbox
 // extensions, what the device's status block says. Always the last line of the output
-string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string deviceVersion, BreadboxInfo? info, CaptureEventArgs result, string? writeError)
+string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string deviceVersion, BreadboxInfo? info, bool history, CaptureEventArgs result,
+                      string? writeError)
 {
     var status = result.Status;
 
@@ -560,6 +561,9 @@ string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string devi
         ["requested_rate_hz"] = session.Frequency,
         ["pre_samples"] = session.PreTriggerSamples,
         ["post_samples"] = session.PostTriggerSamples,
+        // Whether it was taken as a history capture: asked for (--history), or, chained, chosen by the driver because the
+        // settings allowed it (MultiAnalyzerDriver.CaptureIsHistory)
+        ["history"] = history,
         ["samples"] = result.Success ? session.TotalSamples : 0,
         // Where the output puts the trigger: the pre-trigger count (see the status line in Capture)
         ["trigger_index"] = result.Success ? session.PreTriggerSamples : null,
