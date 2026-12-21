@@ -310,15 +310,15 @@ CMD_BREADBOX_INFO = 0x40
 CMD_BREADBOX_CAPTURE = 0x41
 CMD_BREADBOX_SET_CLOCK = 0x42   # Protocol 3 (I15): u32 kHz, little-endian; replies CLOCK:<Hz> or ERR_CLOCK
 
-BREADBOX_PROTOCOL_VERSION = 5
+BREADBOX_PROTOCOL_VERSION = 6
 CAPTURE_FLAG_FIND_TRIGGER = 0x00000002  # Protocol 4 (I21): CAPTURE_OPTIONS' flags, the trigger found in the samples
 CAPTURE_FLAG_RLE = 0x00000004           # Protocol 5 (I18): the samples may be sent as runs (decode_runs)
 SAMPLE_ENCODING_RAW = 0
 SAMPLE_ENCODING_RLE = 1
 
 # STATUS_BLOCK: natural alignment, little-endian. Version 1 has these fields (36 bytes); version 2
-# appends `flags` (40 bytes). A later version may only append fields, so a block is read by its
-# length and these are its first fields.
+# appends `flags` (40 bytes), version 6 `trigger_input_offset` (44 bytes, I20). A later version may
+# only append fields, so a block is read by its length and these are its first fields.
 STATUS_BLOCK_FORMAT = "<HBBIIIIIIhBxI"
 STATUS_BLOCK_FIELDS = ("length", "version", "overrun", "system_clock_hz", "sample_period_256", "sample_count",
                        "trigger_index", "valid_pre_samples", "armed_micros", "temperature_centi_c", "stamp_count", "crc32")
@@ -385,6 +385,9 @@ def parse_status_block(raw):
         block["flags"] = struct.unpack_from("<I", raw, size)[0]
     else:
         block["flags"] = 0
+    # Version 6 (I20): a history capture's samples from the trigger sample to the first with the trigger input
+    # (GPIO1, the chain line) set; -1 for other captures; None before version 6
+    block["trigger_input_offset"] = struct.unpack_from("<i", raw, size + 4)[0] if block["version"] >= 6 and len(raw) >= size + 8 else None
     block["timed_out"] = bool(block["flags"] & STATUS_FLAG_TIMEOUT)
     block["tail_unknown"] = bool(block["flags"] & STATUS_FLAG_TAIL_UNKNOWN)
     block["trigger_not_found"] = bool(block["flags"] & STATUS_FLAG_TRIGGER_NOT_FOUND)

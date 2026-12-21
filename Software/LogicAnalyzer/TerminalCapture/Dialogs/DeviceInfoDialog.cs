@@ -20,7 +20,8 @@ namespace TerminalCapture.Dialogs
             Width = 65;
             Height = 26;
 
-            var lblType = new Label() { Text = $"Device: {_deviceInfo.Name}", Y = 1, Width = Dim.Percent(100), TextAlignment = Alignment.Center, ColorScheme = Colors.ColorSchemes["TitleLabel"] };
+            // No hot key: '_' marks one, so LOGIC_ANALYZER_... was shown as LOGICANALYZER_... (F111)
+            var lblType = new Label() { HotKeySpecifier = new Rune(0xFFFF), Text = $"Device: {_deviceInfo.Name}", Y = 1, Width = Dim.Percent(100), TextAlignment = Alignment.Center, ColorScheme = Colors.ColorSchemes["TitleLabel"] };
 
             var lblFreq = new Label() { Text = $"Max std rate: {FrequencyValue(_deviceInfo.MaxFrequency)}", Y = Pos.Bottom(lblType), X = 1 };
             var lblBlast = new Label() { Text = $"Max blast rate: {FrequencyValue(_deviceInfo.BlastFrequency)}", Y = Pos.Bottom(lblType) };

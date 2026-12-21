@@ -61,20 +61,25 @@
     #define INIT_LED() { }
 
     #ifdef USE_CYGW_WIFI
+        //Dropped if the WiFi core's queue is full rather than waited for: while that core spends 10 s joining an AP,
+        //the LED's events filled the queue and held up commands and cancels (F89)
         #define LED_ON() {\
         EVENT_FROM_FRONTEND lonEvt;\
         lonEvt.event = LED_ON;\
-        event_push(&frontendToWifi, &lonEvt);\
+        event_try_push(&frontendToWifi, &lonEvt);\
         }
 
         #define LED_OFF() {\
         EVENT_FROM_FRONTEND loffEvt;\
         loffEvt.event = LED_OFF;\
-        event_push(&frontendToWifi, &loffEvt);\
+        event_try_push(&frontendToWifi, &loffEvt);\
         }
     #else
-        #define LED_ON() cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1)
-        #define LED_OFF() cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0)
+        //Set when cyw43_arch_init succeeds: without it the LED, on the CYW43 module, is not reachable (F35)
+        static bool cywLedReady = false;
+
+        #define LED_ON() { if(cywLedReady) cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1); }
+        #define LED_OFF() { if(cywLedReady) cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0); }
     #endif
 
 #elif defined (WS2812_LED)
@@ -398,10 +403,13 @@ static void sendStatusBlock(uint8_t* buffer, uint32_t first, uint32_t length, ui
     block.flags = flags | (capture.tailUnknown ? STATUS_FLAG_TAIL_UNKNOWN : 0) | (capture.triggerNotFound ? STATUS_FLAG_TRIGGER_NOT_FOUND : 0);
 
     //Without samples there is no trigger sample, nor pre-trigger ones
+    block.triggerInputOffset = -1;
+
     if(sampleCount)
     {
         block.triggerIndex = capture.triggerIndex;
         block.validPreSamples = capture.validPreSamples;
+        block.triggerInputOffset = capture.triggerInputOffset;
     }
 
     //Over the same bytes, in the same order, as the samples were sent: decoded, if they were sent as runs (I18)
@@ -732,6 +740,14 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                         uint32_t requestTimeoutMs = 0;
                         uint32_t requestFlags = 0;
 
+                        //Not while one runs: a second request in the same WiFi chunk as the first was processed with
+                        //the first running, and set up the PIO and DMA again under it (F23)
+                        if(capturing)
+                        {
+                            sendResponse("CAPTURE_ERROR\n", fromWiFi);
+                            break;
+                        }
+
                         //The request must be exactly one CAPTURE_REQUEST (F31): a shorter frame would
                         //take its missing fields from the previous message. CMD_BREADBOX_CAPTURE's may be
                         //followed by CAPTURE_OPTIONS of the length they give (I12)
@@ -844,12 +860,37 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 
                     case 2: //Update WiFi settings
 
+                        //Only from USB: there is no authentication, so any client on the LAN could move the device
+                        //to a network of its choosing (F24). And exactly one WIFI_SETTINGS_REQUEST: a shorter frame
+                        //took its missing fields from the previous message (F31)
+                        if(fromWiFi || frameLength != 5 + sizeof(WIFI_SETTINGS_REQUEST))
+                        {
+                            sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
+                            break;
+                        }
+
                         wReq = (WIFI_SETTINGS_REQUEST*)&messageBuffer[3];
+
+                        //Port 0 would bind an ephemeral port (F32)
+                        if(wReq->port == 0)
+                        {
+                            sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
+                            break;
+                        }
+
+                        //Zeroed, so that the checksum is summed from 0 as the validator sums it; it was summed into
+                        //whatever the stack held, and could fail to validate after SETTINGS_SAVED (F29)
                         WIFI_SETTINGS settings;
+                        memset(&settings, 0, sizeof(settings));
                         memcpy(settings.apName, wReq->apName, 33);
                         memcpy(settings.passwd, wReq->passwd, 64);
                         memcpy(settings.ipAddress, wReq->ipAddress, 16);
                         settings.port = wReq->port;
+
+                        //Each string ends within its field: a 64-character key ran on into the address (F32)
+                        settings.apName[32] = 0;
+                        settings.passwd[63] = 0;
+                        settings.ipAddress[15] = 0;
 
                         for(int buc = 0; buc < 33; buc++)
                             settings.checksum += settings.apName[buc];
@@ -868,11 +909,12 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 
                         wifiSettings = settings;
 
+                        //The reply first, then the WiFi core told: it drops its client on CONFIG_RECEIVED (F28)
+                        sendResponse("SETTINGS_SAVED\n", fromWiFi);
+
                         EVENT_FROM_FRONTEND evt;
                         evt.event = CONFIG_RECEIVED;
                         event_push(&frontendToWifi, &evt);
-
-                        sendResponse("SETTINGS_SAVED\n", fromWiFi);
 
                         break;
 
@@ -902,7 +944,9 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                     //Commands 4, 5 and 6 carry no data (F31)
                     case 4:
 
-                        if(frameLength != 5)
+                        //Only from USB: any LAN client could otherwise take the device off the network into its
+                        //bootloader, until it is power-cycled (F25)
+                        if(frameLength != 5 || fromWiFi)
                         {
                             sendResponse("ERR_UNKNOWN_MSG\n", fromWiFi);
                             break;
@@ -955,7 +999,8 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 
     //PROTOCOL EXPLAINED:
     //
-    //The protocol is very basic, it receives binary frames and sends strings terminated by a carriage return.
+    //The protocol is very basic, it receives binary frames and sends strings terminated by a line feed ('\n'); a capture's
+    //samples, timestamps and (for CMD_BREADBOX_CAPTURE) STATUS_BLOCK follow its string reply as binary data.
     //
     //Each binary frame has a start and an end condition, being these two secuences of two bytes:
     // start condition: 0x55 0xAA
@@ -967,8 +1012,10 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
     //In case of sending the scape char we would send { 0xF0, 0x00 }.
     //
     //Inside each frame we have a command byte and additional data. Based on the command a binary struct will be deserialized
-    //from the buffer. Right now the protocol has only two commands: ID request and capture request. ID request does not
-    //have any data, but the capture request has a CAPTURE_REQUEST struct as data.
+    //from the buffer. The commands: 0 ID request, 1 capture request (a CAPTURE_REQUEST), 2 WiFi settings (a
+    //WIFI_SETTINGS_REQUEST; USB only), 3 power status (WiFi builds, from WiFi), 4 enter the bootloader (USB only), 5 and 6
+    //blink the LED on and off, and the Breadbox extension CMD_BREADBOX_CAPTURE (LogicAnalyzer_Structs.h). Only the capture
+    //requests and the WiFi settings carry data.
 }
 
 /// @brief Receive and process USB data from the host application
@@ -1069,6 +1116,19 @@ bool processWiFiInput(bool skipProcessing)
     return dataFromWiFi;
 }
 
+/// @brief Queues a capture's data for the WiFi core without blocking on it (F83). The WiFi core can be waiting to
+/// push an event to this core, so while its queue is full this core takes that core's events, without acting on
+/// received data, as during a capture
+/// @param evt The SEND_DATA event
+/// @return False once the client has gone (DISCONNECTED), so that the rest of the data is not queued
+bool queueWiFiSend(EVENT_FROM_FRONTEND* evt)
+{
+    while(usbDisabled && !event_try_push(&frontendToWifi, evt))
+        processWiFiInput(true);
+
+    return usbDisabled;
+}
+
 #endif
 
 /// @brief Process input data from the host application if it is available
@@ -1089,11 +1149,13 @@ void processInput()
 bool processCancel()
 {
     #ifdef USE_CYGW_WIFI
-        if(!usbDisabled)
-            if(processUSBInput(true))
-                return true;
+        //Only the transport that asked for the capture cancels it, and USB is read even if a WiFi client has connected
+        //since: that set usbDisabled, and the USB host's cancel was never read (F27). The WiFi core's events are taken
+        //either way
+        bool usbCancel = captureFromUSB && processUSBInput(true);
+        bool wifiCancel = processWiFiInput(true);
 
-        return processWiFiInput(true);
+        return usbCancel || (!captureFromUSB && wifiCancel);
     #else
         return processUSBInput(true);
     #endif
@@ -1113,6 +1175,11 @@ int main()
         set_sys_clock_khz(NOMINAL_SYS_CLOCK_KHZ, true);
 
     #else
+
+        //The RP2040 is rated for 200 MHz at 1.15 V, and the regulator starts at 1.10 V; the RP2350's 200 MHz is past
+        //its 150 MHz rating, and gets the same margin. Raised before the clock, as Turbo does (F30)
+        vreg_set_voltage(VREG_VOLTAGE_1_15);
+        sleep_ms(1);
 
         set_sys_clock_khz(NOMINAL_SYS_CLOCK_KHZ, true);
 
@@ -1137,7 +1204,7 @@ int main()
     stdio_init_all();
 
     #if defined (BUILD_PICO_W)
-        cyw43_arch_init();
+        cywLedReady = cyw43_arch_init() == 0;
     #elif defined (BUILD_PICO_W_WIFI)
         event_machine_init(&wifiToFrontend, wifiEvent, sizeof(EVENT_FROM_WIFI), 8);
             multicore_launch_core1(runWiFiCore);
@@ -1185,13 +1252,17 @@ int main()
 
                 #ifdef USE_CYGW_WIFI
 
-                    if(usbDisabled)
+                    //To the transport that asked for the capture, not to whichever is connected now: a WiFi client
+                    //connecting during a USB capture took its data (F27)
+                    bool wifiUp = !captureFromUSB;
+
+                    if(!captureFromUSB)
                     {
                         EVENT_FROM_FRONTEND evt;
                         evt.event = SEND_DATA;
                         evt.dataLength = 4;
                         memcpy(evt.data, lengthPointer, 4);
-                        event_push(&frontendToWifi, &evt);
+                        wifiUp = queueWiFiSend(&evt);
                     }
                     else
                         cdc_transfer(lengthPointer, 4);
@@ -1221,22 +1292,22 @@ int main()
 
                 #ifdef USE_CYGW_WIFI
 
-                    //Send the samples
-                    if(usbDisabled)
+                    //Send the samples, while the client is there (F83)
+                    if(!captureFromUSB)
                     {
                         EVENT_FROM_FRONTEND evt;
                         evt.event = SEND_DATA;
 
                         int pos = 0;
                         int filledData;
-                        while(pos < length)
+                        while(pos < length && wifiUp)
                         {
                             filledData = 0;
                             while(pos < length && filledData < 32)
                             {
                                 evt.data[filledData] = buffer[first++];
 
-                                if(first >= 131072)
+                                if(first >= CAPTURE_BUFFER_SIZE)
                                     first = 0;
 
                                 pos++;
@@ -1244,18 +1315,20 @@ int main()
                             }
 
                             evt.dataLength = filledData;
-                            event_push(&frontendToWifi, &evt);
+                            wifiUp = queueWiFiSend(&evt);
                         }
 
                         evt.data[0] = stampsLength;
                         evt.dataLength = 1;
-                        event_push(&frontendToWifi, &evt);
 
-                        for(int buc = 0; buc < stampsLength; buc++)
+                        if(wifiUp)
+                            wifiUp = queueWiFiSend(&evt);
+
+                        for(int buc = 0; buc < stampsLength && wifiUp; buc++)
                         {
                             *((uint32_t*)evt.data) = timestamps[buc];
                             evt.dataLength = 4;
-                            event_push(&frontendToWifi, &evt);
+                            wifiUp = queueWiFiSend(&evt);
                         }
                     }
                     else

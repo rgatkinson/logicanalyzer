@@ -6,12 +6,6 @@ using System.Threading.Tasks;
 
 namespace SharedDriver
 {
-    internal static class TriggerDelays
-    {
-        public const double ComplexTriggerDelay = 5;
-        public const double FastTriggerDelay = 3;
-    }
-
     public class CaptureLimits
     {
         public int MinPreSamples { get; set; }

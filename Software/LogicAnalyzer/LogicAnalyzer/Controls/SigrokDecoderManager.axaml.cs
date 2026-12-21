@@ -4,6 +4,7 @@ using Avalonia.Input;
 using Avalonia.Markup.Xaml;
 using Avalonia.Threading;
 using LogicAnalyzer.Classes;
+using LogicAnalyzer.Extensions;
 using LogicAnalyzer.SigrokDecoderBridge;
 using SharedDriver;
 using SigrokDecoderBridge;
@@ -86,11 +87,12 @@ public partial class SigrokDecoderManager : UserControl
 
         var result = new Dictionary<string, List<SigrokDecoderBase>>();
 
-        var decoders = string.IsNullOrWhiteSpace(txtFilter.Text) ? 
+        // Ordinal, culture-independent matching: with ToLower, a Turkish locale turns 'I2C' into 'ı2c' and matches nothing (F181)
+        var decoders = string.IsNullOrWhiteSpace(txtFilter.Text) ?
             _provider.Decoders :
-            _provider.Decoders.Where(d => 
-            d.DecoderShortName.ToLower().Contains(txtFilter.Text.Trim().ToLower()) ||
-            d.DecoderName.ToLower().Contains(txtFilter.Text.Trim().ToLower())
+            _provider.Decoders.Where(d =>
+            d.DecoderShortName.Contains(txtFilter.Text.Trim(), StringComparison.OrdinalIgnoreCase) ||
+            d.DecoderName.Contains(txtFilter.Text.Trim(), StringComparison.OrdinalIgnoreCase)
             ).ToArray();
 
         if (decoders == null || decoders.Length == 0)
@@ -215,7 +217,18 @@ public partial class SigrokDecoderManager : UserControl
 
         var tree = GenerateDecodingTree();
 
-        var decoding = _provider.Execute(sampleRate, Channels, tree);
+        // Decoder errors are collected per decoder and shown, instead of silently stopping the decoding (F170)
+        var errors = new List<string>();
+
+        var decoding = _provider.Execute(sampleRate, Channels, tree, errors);
+
+        if (errors.Count > 0)
+        {
+            var window = TopLevel.GetTopLevel(this) as Window;
+
+            if (window != null)
+                _ = window.ShowError("Decoder error", string.Join(Environment.NewLine, errors));
+        }
 
         if (DecodingComplete != null)
         {

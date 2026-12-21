@@ -57,7 +57,8 @@ namespace LogicAnalyzer.Controls
             var visibleChannels = channels.Where(c => !c.Hidden).ToArray();
             var curChan = (int)(e.GetPosition(this).Y / (Bounds.Height / visibleChannels.Length));
 
-            if (curChan >= visibleChannels.Length)
+            // Dragged above the viewer (onto the ruler) the row is negative (F117)
+            if (curChan < 0 || curChan >= visibleChannels.Length)
                 return;
 
             var chan = visibleChannels[curChan];
@@ -122,8 +123,12 @@ namespace LogicAnalyzer.Controls
 
                 AnalyzerChannel channel = channels[buc];
 
+                // A channel with no samples still gets its (empty) entry: intervals is indexed by channel (F165)
                 if (channel.Samples == null || channel.Samples.Length == 0)
+                {
+                    intervals.Add(new interval[0]);
                     continue;
+                }
 
                 byte lastSample = channel.Samples[0];
                 int lastSampleIndex = 0;

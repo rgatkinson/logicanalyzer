@@ -16,9 +16,10 @@ namespace SharedDriver
         public bool Hidden { get; set; }
         public byte[]? Samples { get; set; }
 
+        // The number when the name is blank, not only when it is null: the capture dialog's Reset leaves "" (F58)
         public override string ToString()
         {
-            return ChannelName ?? TextualChannelNumber;
+            return string.IsNullOrWhiteSpace(ChannelName) ? TextualChannelNumber : ChannelName;
         }
 
         public AnalyzerChannel Clone()

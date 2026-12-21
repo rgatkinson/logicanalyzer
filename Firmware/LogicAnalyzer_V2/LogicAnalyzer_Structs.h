@@ -8,7 +8,7 @@
     //Capture request issued by the host computer
     typedef struct _CAPTURE_REQUEST
     {
-        //Indicates tthe trigger type: 0 = edge, 1 = pattern (complex), 2 = pattern (fast)
+        //Indicates the trigger type: 0 = edge, 1 = pattern (complex), 2 = pattern (fast), 3 = blast (edge)
         uint8_t triggerType;
         //Trigger channel (or base channel for pattern trigger)
         uint8_t trigger;
@@ -52,8 +52,10 @@
     //timeout, and the status block's flags (I12, and F2's); captures polled continuously, and a cancel
     //answered with CAPTURE_CANCELLED (I9). Version 3: CMD_BREADBOX_SET_CLOCK, and SYSCLK_MIN and
     //SYSCLK_MAX in the info reply (I15); CAPTURE_OPTIONS' flags, and history captures (I16). Version 4:
-    //CAPTURE_FLAG_FIND_TRIGGER and STATUS_FLAG_TRIGGER_NOT_FOUND (I21). Version 5: CAPTURE_FLAG_RLE (I18)
-    #define BREADBOX_PROTOCOL_VERSION 5
+    //CAPTURE_FLAG_FIND_TRIGGER and STATUS_FLAG_TRIGGER_NOT_FOUND (I21). Version 5: CAPTURE_FLAG_RLE (I18).
+    //Version 6: a history capture's Edge trigger on the trigger input (index 24, rising), for a chained board,
+    //and the status block's triggerInputOffset (I20)
+    #define BREADBOX_PROTOCOL_VERSION 6
 
     //May follow the CAPTURE_REQUEST of CMD_BREADBOX_CAPTURE, little-endian as laid out here. A later
     //version may only append fields, so the firmware takes `length` bytes and uses those it knows
@@ -116,10 +118,11 @@
         uint8_t reserved;
         uint32_t crc32;                 //CRC-32 (IEEE 802.3, as zlib's crc32) of the sample bytes as sent
         uint32_t flags;                 //STATUS_FLAG_ bits (version 2)
+        int32_t triggerInputOffset;     //Version 6: a history capture's samples from the trigger sample to the first with the trigger input (GPIO1, the chain line) set; -1 for other captures and with no samples (I20)
 
     } STATUS_BLOCK;
 
-    _Static_assert(sizeof(STATUS_BLOCK) == 40, "STATUS_BLOCK is sent as laid out");
+    _Static_assert(sizeof(STATUS_BLOCK) == 44, "STATUS_BLOCK is sent as laid out");
 
     #ifdef USE_CYGW_WIFI
 

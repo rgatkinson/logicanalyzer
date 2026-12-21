@@ -35,9 +35,12 @@ namespace SharedDriver
         // data. See LogicAnalyzerDriver.SupportsHistory
         public bool History { get; set; }
 
+        // The clone gets an array of its own: MemberwiseClone copies the reference, so writing the channels' clones
+        // into it put them in this session's array, detaching its channels from whoever held them (F41, I20)
         public CaptureSession Clone()
         {
             var newInst = (CaptureSession)MemberwiseClone();
+            newInst.CaptureChannels = new AnalyzerChannel[CaptureChannels.Length];
             for (int i = 0; i < CaptureChannels.Length; i++)
             {
                 newInst.CaptureChannels[i] = CaptureChannels[i].Clone();
@@ -48,6 +51,7 @@ namespace SharedDriver
         public CaptureSession CloneSettings()
         {
             var newInst = (CaptureSession)MemberwiseClone();
+            newInst.CaptureChannels = new AnalyzerChannel[CaptureChannels.Length];
             for (int i = 0; i < CaptureChannels.Length; i++)
             {
                 newInst.CaptureChannels[i] = CaptureChannels[i].Clone();

@@ -10,6 +10,12 @@
 //   CH21-CH24  Teensy pins 10, 11, 12, 13 (GPIO7 bits 0, 2, 1, 3): signal bits 20-23
 //   GND        Teensy GND
 //
+// and, for chained analysers (plan, I20), a second board's CH1-CH4:
+//
+//   Teensy pins 6, 7, 8, 9 (GPIO7 bits 10, 17, 16, 11): signal bits 20-23 again
+//
+// The copies are changed by the same store as CH21-CH24, so they change on the same cycle as them.
+//
 // Pin 2 (GPIO9 bit 4) is an extra output, for driving an analyser input other than the 24 above.
 // It is an input (high impedance) from start-up and after idle, and drives only after an ext or
 // pulses command. Never drive it while it is wired to the analyser's TRG pin: TRG is an output,
@@ -57,7 +63,8 @@
 
 #include <Arduino.h>
 
-static const char* VERSION = "3";      // 2: the clock command; 3: the phase command
+static const char* VERSION = "5";      // 2: the clock command; 3: the phase command; 4: bits 20-23 copied to pins 6-9;
+                                        // 5: the bits of a step looked up, not computed (4's steps were too slow)
 static const uint32_t MAX_RUN_MS = 5000;
 static const uint32_t MIN_STEP_NS = 50;
 
@@ -67,33 +74,51 @@ static const uint32_t SIGNAL_BITS_MASK = 0xFFFFFFu;
 static const uint32_t GPIO6_HIGH_BITS[4] = { 2, 3, 12, 13 };
 // Signal bit -> GPIO7 bit, for bits 20-23 (Teensy pins 10, 11, 12, 13)
 static const uint32_t GPIO7_BITS[4] = { 0, 2, 1, 3 };
+// Signal bit -> GPIO7 bit of its copy, for bits 20-23 (Teensy pins 6, 7, 8, 9; a second board's CH1-CH4)
+static const uint32_t GPIO7_COPY_BITS[4] = { 10, 17, 16, 11 };
 static const uint8_t SIGNAL_PINS[24] = { 19, 18, 14, 15, 40, 41, 17, 16, 22, 23, 20, 21, 38, 39, 26, 27, 1, 0, 24, 25,
                                          10, 11, 12, 13 };
+static const uint8_t COPY_PINS[4] = { 6, 7, 8, 9 };
 static const uint8_t EXT_PIN = 2;
 
 static const uint32_t GPIO6_MASK = 0xFFFF0000u | (1u << 2) | (1u << 3) | (1u << 12) | (1u << 13);
-static const uint32_t GPIO7_MASK = 0xFu;
+static const uint32_t GPIO7_MASK = 0xFu | (1u << 10) | (1u << 17) | (1u << 16) | (1u << 11);
+
+// The GPIO6 bits of signal bits 16-19, and the GPIO7 bits of signal bits 20-23 and their copies, for each
+// value of those four bits: filled by buildBitTables in setup. Looked up rather than computed, because
+// runSteps needs them twice a step, and computing the copies as well (version 4) made the counter's
+// 50 ns steps so slow that consecutive samples at 10 MS/s repeated (plan, I20)
+static uint32_t gpio6HighTable[16];
+static uint32_t gpio7Table[16];
+
+static void buildBitTables()
+{
+    for(uint32_t v = 0; v < 16; v++)
+    {
+        uint32_t bits6 = 0, bits7 = 0;
+
+        for(int i = 0; i < 4; i++)
+        {
+            uint32_t bit = (v >> i) & 1u;
+            bits6 |= bit << GPIO6_HIGH_BITS[i];
+            bits7 |= (bit << GPIO7_BITS[i]) | (bit << GPIO7_COPY_BITS[i]);
+        }
+
+        gpio6HighTable[v] = bits6;
+        gpio7Table[v] = bits7;
+    }
+}
 
 // The GPIO6 bits carrying signal bits 0-19
 static inline uint32_t gpio6Bits(uint32_t value)
 {
-    uint32_t bits = (value & 0xFFFFu) << 16;
-
-    for(int i = 0; i < 4; i++)
-        bits |= ((value >> (16 + i)) & 1u) << GPIO6_HIGH_BITS[i];
-
-    return bits;
+    return ((value & 0xFFFFu) << 16) | gpio6HighTable[(value >> 16) & 0xFu];
 }
 
-// The GPIO7 bits carrying signal bits 20-23
+// The GPIO7 bits carrying signal bits 20-23, and their copies
 static inline uint32_t gpio7Bits(uint32_t value)
 {
-    uint32_t bits = 0;
-
-    for(int i = 0; i < 4; i++)
-        bits |= ((value >> (20 + i)) & 1u) << GPIO7_BITS[i];
-
-    return bits;
+    return gpio7Table[(value >> 20) & 0xFu];
 }
 
 // Sets the 24 bits to a value, one store per port: only the bits that differ are toggled
@@ -362,7 +387,15 @@ static void handle(char* line)
 
 void setup()
 {
+    buildBitTables();
+
     for(uint8_t pin : SIGNAL_PINS)
+    {
+        pinMode(pin, OUTPUT);
+        digitalWriteFast(pin, LOW);
+    }
+
+    for(uint8_t pin : COPY_PINS)
     {
         pinMode(pin, OUTPUT);
         digitalWriteFast(pin, LOW);

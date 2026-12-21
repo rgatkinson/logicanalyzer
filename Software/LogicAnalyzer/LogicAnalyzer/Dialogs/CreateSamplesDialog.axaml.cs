@@ -60,11 +60,21 @@ namespace LogicAnalyzer.Dialogs
 
         private async void BtnAccept_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
         {
-            byte[][] samples = new byte[(int)nudSamples.Value][];
+            // A cleared box has no value, and with no room left the value is below the minimum (F122, F123)
+            if (nudSamples.Value == null || nudSamples.Value < nudSamples.Minimum || nudSamples.Value > nudSamples.Maximum)
+            {
+                await this.ShowError("Invalid samples", $"The number of samples must be between {nudSamples.Minimum} and {nudSamples.Maximum}.");
+                return;
+            }
+
+            int sampleCount = (int)nudSamples.Value;
+
+            // One array per channel, each of the sample count: the outer array was sized by the sample count (F115)
+            byte[][] samples = new byte[channels.Count][];
 
             for(int cNum = 0; cNum < channels.Count; cNum++)
             {
-                samples[cNum] = new byte[samples.Length];
+                samples[cNum] = new byte[sampleCount];
 
                 var channel = channels[cNum];
                 var channelSamples = channel.Samples;
@@ -76,7 +86,7 @@ namespace LogicAnalyzer.Dialogs
                 }
                 else
                 {
-                    if (channelSamples.Length != samples.Length)
+                    if (channelSamples.Length != sampleCount)
                     {
                         await this.ShowError("Internal error", $"Channel {channel.Channel + 1} is generating an incorrect number of samples. Cannot continue.");
                         return;
@@ -95,6 +105,10 @@ namespace LogicAnalyzer.Dialogs
 
         private void NudSamples_ValueChanged(object? sender, NumericUpDownValueChangedEventArgs e)
         {
+            // A cleared box has no value; Accept reports it (F122)
+            if (nudSamples.Value == null)
+                return;
+
             foreach (var channel in channels)
                 channel.TotalSamples = (int)nudSamples.Value;
         }
@@ -112,7 +126,9 @@ namespace LogicAnalyzer.Dialogs
                 ChannelSampleMaker channel = new ChannelSampleMaker();
                 channel.Channel = channelNumbers[buc];
                 channel.ChannelName = channelNames[buc];
-                channel.TotalSamples = initialSamples;
+                // The clamped count: the clamp above changed the box before the generators existed, so they kept the
+                // initial count and Accept found them generating the wrong number of samples (F123)
+                channel.TotalSamples = (int)(nudSamples.Value ?? initialSamples);
                 channels.Add(channel);
                 pnlControls.Children.Add(channel);
             }

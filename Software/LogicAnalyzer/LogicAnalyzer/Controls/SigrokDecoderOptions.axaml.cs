@@ -316,8 +316,15 @@ public partial class SigrokDecoderOptions : UserControl
 
                         var nud = new NumericUpDown { IsVisible = true, Name = $"Numeric_Index{idx++}", Minimum = (decimal)option.MinimumValue, Maximum = (decimal)option.MaximumValue, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch, Margin = new Thickness(0, 10, 0, 0), Value = Math.Max((decimal)option.MinimumValue, 0) };
 
+                        // "0.00" rounded floats to two decimals (2.048 became 2.05), and integers accepted fractions that
+                        // were then truncated: show floats in full, and parse integers as integers only (F179)
                         if (option.OptionType == SigrokOptionType.Double)
-                            nud.FormatString = "0.00";
+                            nud.FormatString = "G";
+                        else
+                        {
+                            nud.FormatString = "0";
+                            nud.ParsingNumberStyle = System.Globalization.NumberStyles.Integer;
+                        }
 
                         if (option.DefaultValue != null)
                         {
@@ -466,6 +473,13 @@ public partial class SigrokDecoderOptions : UserControl
 
     private void DecoderOptions_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        // A panel removed from the manager stops listening, instead of rebuilding its sources forever (F182)
+        if (manager != null && (e.Action == NotifyCollectionChangedAction.Remove || e.Action == NotifyCollectionChangedAction.Reset) && !manager.decoderOptions.Contains(this))
+        {
+            manager.decoderOptions.CollectionChanged -= DecoderOptions_CollectionChanged;
+            return;
+        }
+
         GenerateSources();
     }
 
@@ -518,6 +532,12 @@ public partial class SigrokDecoderOptions : UserControl
 
     public void UpdateChannels(IEnumerable<AnalyzerChannel>? Channels)
     {
+        // Remember each mapping by channel number, not by position in the list: a capture with a different channel
+        // set puts a different channel at the same position (F180)
+        var selectedNumbers = selectedChannels.Values
+            .Where(s => s.CaptureIndex >= 0 && s.CaptureIndex + 1 < this.Channels.Count)
+            .ToDictionary(s => s.SigrokIndex, s => this.Channels[s.CaptureIndex + 1].ChannelNumber);
+
         this.Channels.Clear();
         this.Channels.Add(new AnalyzerChannel { ChannelNumber = -1, ChannelName = "<- None ->" });
 
@@ -531,16 +551,34 @@ public partial class SigrokDecoderOptions : UserControl
                 this.Channels.Add(channel);
             }
 
+            var newChannels = Channels.ToList();
+
             foreach (var sel in selected)
             {
-                if (sel.CaptureIndex < Channels.Count())
+                if (!selectedNumbers.TryGetValue(sel.SigrokIndex, out var channelNumber))
+                    continue;
+
+                int captureIndex = newChannels.FindIndex(c => c.ChannelNumber == channelNumber);
+
+                if (captureIndex >= 0)
                 {
-                    selectedChannels[sel.SigrokIndex] = sel;
-                    channelSelectors[sel.SigrokIndex].SelectedIndex = sel.CaptureIndex + 1;
+                    selectedChannels[sel.SigrokIndex] = new SigrokSelectedChannel { SigrokIndex = sel.SigrokIndex, CaptureIndex = captureIndex };
+                    channelSelectors[sel.SigrokIndex].SelectedIndex = captureIndex + 1;
                     continue;
                 }
             }
 
+        }
+
+        // Clearing the list left unmapped selectors blank; show '<- None ->' as a new panel does (F182)
+        for (int buc = 0; buc < channelSelectors.Count; buc++)
+        {
+            if (!selectedChannels.ContainsKey(buc))
+            {
+                channelSelectors[buc].SelectedIndex = 0;
+                // The selection handler records '<- None ->' as capture index -1; leave the signal unmapped, as before
+                selectedChannels.Remove(buc);
+            }
         }
 
         OptionsUpdated?.Invoke(this, EventArgs.Empty);

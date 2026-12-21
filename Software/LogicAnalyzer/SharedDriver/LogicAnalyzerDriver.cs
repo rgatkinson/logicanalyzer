@@ -17,7 +17,8 @@ namespace SharedDriver
     {
         #region Constants and static vars
 
-        static Regex regAddressPort = new Regex("([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+)\\:([0-9]+)");
+        // The whole connection string, anchored: a serial port's name can hold a ':' too, as Linux's by-path names do (F53)
+        static Regex regAddressPort = new Regex("^([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+)\\:([0-9]+)$");
         static Regex regChan = new Regex("^CHANNELS:([0-9]+)$");
         static Regex regBuf = new Regex("^BUFFER:([0-9]+)$");
         static Regex regFreq = new Regex("^FREQ:([0-9]+)$");
@@ -101,7 +102,7 @@ namespace SharedDriver
         const uint CaptureFlagHistory = 0x1;
 
         //Version 4: CAPTURE_FLAG_FIND_TRIGGER (I21), the device placing an Edge, Complex or Fast trigger where its edge or
-        //pattern began in the samples, so that no TriggerDelays offset is needed (ComposeRequest)
+        //pattern began in the samples, so that no lag offset is needed (ComposeRequest, TriggerLagSamples)
         const int BreadboxFindTriggerProtocol = 4;
         const uint CaptureFlagFindTrigger = 0x2;
 
@@ -110,11 +111,15 @@ namespace SharedDriver
         const int BreadboxRunLengthProtocol = 5;
         const uint CaptureFlagRunLength = 0x4;
 
+        //Version 6 (I20): a history capture's Edge trigger may be the external trigger input itself (TriggerChannel =
+        //ChannelCount, rising), for a chained board, which then drives nothing; and the status block's TriggerInputOffset
+        const int BreadboxChainProtocol = 6;
+
         //The Complex and Fast triggers' lag, as measured on board 1 (plan, Phase 1 "Progress", step 28), in periods of
         //MaxFrequency (two system clock cycles, so that it follows the clock): Complex 23 ns, Fast 16 ns at 400 MHz. The
         //trigger sample most often comes round(lag / sample period + 0.5) samples after the pattern's first, which this
         //offset gives at every rate measured (200 to 10 MS/s): the capture loop tests the trigger once a sample. Used when
-        //the device does not find the trigger itself (FindsTrigger). MultiAnalyzerDriver still uses TriggerDelays (I20, F46)
+        //the device does not find the trigger itself (FindsTrigger), and for chained slaves (TriggerLagSamples)
         const double ComplexTriggerLagPeriods = 4.6;
         const double FastTriggerLagPeriods = 3.2;
 
@@ -224,6 +229,10 @@ namespace SharedDriver
         //Whether history captures (CaptureSession.History, I16) can be taken: the extensions at protocol 3 or later, over USB
         public bool SupportsHistory { get { return breadbox != null && breadbox.Protocol >= BreadboxSetClockProtocol && !isNetwork; } }
 
+        //Whether this board can take part in a chained history capture (I20, MultiAnalyzerDriver): history captures, and
+        //the extensions at protocol 6 or later, for the external trigger input and the status block's TriggerInputOffset
+        public bool SupportsChainedHistory { get { return SupportsHistory && breadbox!.Protocol >= BreadboxChainProtocol; } }
+
         //A history capture's channel mode: its samples run from GPIO0, two pins below the first channel, so 8-channel mode
         //holds channels 1-6 (numbers 0-5) and 16-channel mode 1-14 (0-13)
         public CaptureMode GetHistoryCaptureMode(int[] Channels)
@@ -244,10 +253,23 @@ namespace SharedDriver
         //Whether the device is asked to send the samples as runs (I18)
         bool SendsRuns => breadbox != null && breadbox.Protocol >= BreadboxRunLengthProtocol;
 
+        //How many samples after a Complex or Fast trigger's pattern began a capture's trigger sample most often comes, at
+        //this sample rate: round(lag / sample period + 0.5), the lag being ComplexTriggerLagPeriods or FastTriggerLagPeriods
+        //periods of MaxFrequency. It is the lag from the pattern to the trigger output (GPIO0) being seen, so it is the same
+        //for a chained board's Edge capture on that output: MultiAnalyzerDriver offsets its slaves by it (I20, F46)
+        internal int TriggerLagSamples(TriggerType triggerType, int frequency)
+        {
+            double samplePeriod = 1000000000.0 / frequency;
+            double lagPeriods = triggerType == TriggerType.Fast ? FastTriggerLagPeriods : ComplexTriggerLagPeriods;
+            double lag = (1.0 / MaxFrequency) * 1000000000.0 * lagPeriods;
+
+            return (int)Math.Round(lag / samplePeriod + 0.5, MidpointRounding.AwayFromZero);
+        }
+
         //Whether the device is asked to find this capture's trigger in its samples (I21): with the extensions at protocol 4 or
         //later, for an Edge, Complex or Fast trigger without bursts (the firmware refuses the flag with bursts or Blast), whose
         //channels are in the samples: the capture mode's 8, 16 or 24 channels from the first, which leaves out the external
-        //trigger. Otherwise the TriggerDelays offset is applied as before. A history capture always finds its trigger, and
+        //trigger. Otherwise the lag offset is applied (TriggerLagSamples). A history capture always finds its trigger, and
         //takes no flag for it
         bool FindsTrigger(CaptureSession session)
         {
@@ -300,14 +322,15 @@ namespace SharedDriver
         public LogicAnalyzerDriver(string ConnectionString)
         {
             if (ConnectionString == null)
-                throw new ArgumentNullException(ConnectionString);
+                throw new ArgumentNullException(nameof(ConnectionString)); // Its name, not its value (F65)
 
             // Any failure, a handshake timeout or an IO error as well as a bad reply, closes what was opened: otherwise the
             // port stays open until the GC runs, and a retry is refused access, or the socket holds the device's only
             // client slot (F52)
             try
             {
-                if (ConnectionString.IndexOf(":") != -1)
+                // An address and port, not any ':', which /dev/serial/by-path names also have (F53)
+                if (regAddressPort.IsMatch(ConnectionString))
                     InitNetwork(ConnectionString);
                 else
                     InitSerialPort(ConnectionString, 115200);
@@ -723,8 +746,8 @@ namespace SharedDriver
                     for (int buc = 1; buc < timestamps.Length; buc++)
                     {
 
-                        //In case of rollback, we need to adjust the timestamps
-                        ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + 0xFFFFFFFF : timestamps[buc];
+                        //In case of rollback, we need to adjust the timestamps: by 2^32, the counter's modulus, not 2^32 - 1 (F65)
+                        ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + 0x100000000UL : timestamps[buc];
 
                         //If the difference between the timestamps is less than the ticks per burst, we adjust the timestamps
                         if (top - timestamps[buc - 1] <= ticksPerBurst)
@@ -744,8 +767,8 @@ namespace SharedDriver
 
                     for (int buc = 2; buc < timestamps.Length; buc++)
                     {
-                        //In case of rollback, we need to adjust the timestamps
-                        ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + 0xFFFFFFFF : timestamps[buc];
+                        //In case of rollback, we need to adjust the timestamps: by 2^32, the counter's modulus, not 2^32 - 1 (F65)
+                        ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + 0x100000000UL : timestamps[buc];
                         delays[buc - 2] = (UInt64)(((top - timestamps[buc - 1]) - ticksPerBurst) * nsPerTick);
                         Debug.WriteLine(delays[buc - 2]);
                     }
@@ -1030,13 +1053,9 @@ namespace SharedDriver
             }
             else
             {
-                double samplePeriod = 1000000000.0 / session.Frequency;
-                double lagPeriods = session.TriggerType == TriggerType.Fast ? FastTriggerLagPeriods : ComplexTriggerLagPeriods;
-                double lag = (1.0 / MaxFrequency) * 1000000000.0 * lagPeriods;
-
                 // The window is moved by the trigger's lag (F62), unless the device finds the trigger in its samples (I21),
                 // which places it exactly where no fixed offset can
-                int offset = FindsTrigger(session) ? 0 : (int)Math.Round(lag / samplePeriod + 0.5, MidpointRounding.AwayFromZero);
+                int offset = FindsTrigger(session) ? 0 : TriggerLagSamples(session.TriggerType, session.Frequency);
 
                 CaptureRequest request = new CaptureRequest
                 {
@@ -1065,19 +1084,20 @@ namespace SharedDriver
             var captureLimits = GetLimits(numChan);
 
             // A history capture (I16), as the firmware's StartCaptureHistory checks it: an Edge trigger's channel a real
-            // channel (not the external trigger, which the capture itself uses), or a pattern as Complex and Fast take
-            // it; the ring less its reserve; up to GetHistoryMaxFrequency; and the post-trigger samples within the firmware's
-            // wait
+            // channel, or at protocol 6 the external trigger input rising (a chained board's, I20); or a pattern as Complex
+            // and Fast take it; the ring less its reserve; up to GetHistoryMaxFrequency; and the post-trigger samples within
+            // the firmware's wait
             if (session.History)
             {
                 var historyLimits = GetHistoryLimits(numChan);
                 bool edge = session.TriggerType == TriggerType.Edge;
+                bool external = edge && session.TriggerChannel == ChannelCount && !session.TriggerInverted && SupportsChainedHistory;
 
                 return SupportsHistory &&
                     numChan.Min() >= 0 &&
                     numChan.Max() <= ChannelCount - 1 &&
                     session.TriggerType != TriggerType.Blast &&
-                    (edge ? session.TriggerChannel >= 0 && session.TriggerChannel <= ChannelCount - 1 :
+                    (edge ? (session.TriggerChannel >= 0 && session.TriggerChannel <= ChannelCount - 1) || external :
                             session.TriggerBitCount >= 1 &&
                             session.TriggerBitCount <= (session.TriggerType == TriggerType.Complex ? 16 : 5) &&
                             session.TriggerChannel >= 0 &&
@@ -1249,9 +1269,27 @@ namespace SharedDriver
         #endregion
 
         #region Network-related functions
+        // Four decimal octets, each 0-255, as the device's address field takes them (F68)
+        static bool IsIPv4Address(string text)
+        {
+            var parts = text.Split('.');
+            return parts.Length == 4 && parts.All(p => p.Length >= 1 && p.Length <= 3 && p.All(char.IsAsciiDigit) && int.Parse(p) <= 255);
+        }
+
         public override unsafe bool SendNetworkConfig(string AccesPointName, string Password, string IPAddress, ushort Port)
         {
             if (isNetwork || baseStream == null)
+                return false;
+
+            // Refused here, for every front end, rather than sent wrong:
+            // - longer than the device's fields, less their NUL (33, 64 and 16 bytes): Marshal.Copy below wrote past
+            //   the stack NetConfig (F36);
+            // - not ASCII: Encoding.ASCII made each such character a '?', and the device then could not join (F54);
+            // - an address that is not four decimal octets, which the firmware took as 0.0.0.0 (F68).
+            if (AccesPointName == null || Password == null || IPAddress == null ||
+                AccesPointName.Length > 32 || Password.Length > 63 || IPAddress.Length > 15 ||
+                (AccesPointName + Password + IPAddress).Any(c => c > 0x7F) ||
+                !IsIPv4Address(IPAddress))
                 return false;
 
             NetConfig request = new NetConfig { Port = Port };
@@ -1285,17 +1323,23 @@ namespace SharedDriver
             if(baseStream == null)
                 return "DISCONNECTED";
 
-            OutputPacket pack = new OutputPacket();
-            pack.AddByte(3);
+            // Bounded (F51): a device that stopped answering froze the GUI, which polls this on its UI thread, for good. A
+            // timeout or a broken connection gives null, which the GUI shows as no power status, rather than an exception
+            // into its timer, which does not catch one
+            try
+            {
+                OutputPacket pack = new OutputPacket();
+                pack.AddByte(3);
 
-            baseStream.Write(pack.Serialize());
-            baseStream.Flush();
+                baseStream.Write(pack.Serialize());
+                baseStream.Flush();
 
-            // Unlimited, as before: a timeout here would throw into the GUI's timer, which does not catch it. F51 (WiFi,
-            // Decision 5) is to bound it and move it off the UI thread together
-            var result = ReadLine(Timeout.Infinite);
-
-            return result;
+                return ReadLine(ReplyTimeoutMs);
+            }
+            catch (Exception ex) when (ex is IOException || ex is TimeoutException || ex is ObjectDisposedException)
+            {
+                return null;
+            }
         }
         #endregion
 
@@ -1338,8 +1382,9 @@ namespace SharedDriver
             // that the device is not left waiting for a trigger with no host (F37). Over USB the firmware also cancels when
             // the port closes (DTR drops), but over the network nothing else tells it. capturing is left set, so that the
             // read task, failing on the closed port, still reports the capture as failed, as it did before this was added
-            // (clearing it would silence that report, as StopCapture does). The GUI's capture-completed handler is what
-            // re-enables its controls when Forget closes the device mid-capture.
+            // (clearing it would silence that report, as StopCapture does). That report reaches a CaptureCompletedHandler
+            // given to StartCapture, but not CaptureCompleted's subscribers: the event is cleared below, as upstream does.
+            // The GUI subscribes to the event, so it must not rely on this report; it refuses Forget during a capture (F144).
             if (capturing)
             {
                 try

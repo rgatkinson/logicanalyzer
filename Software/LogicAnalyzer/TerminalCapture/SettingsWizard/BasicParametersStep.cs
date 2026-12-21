@@ -128,6 +128,16 @@ namespace TerminalCapture.SettingsWizard
 
                     BlastOnly = true;
                 }
+
+                // The driver refuses rates under its minimum (AnalyzerDriverBase.MinFrequency, which AnalyzerDeviceInfo
+                // does not carry: this is its formula, keep the two in step), so the capture failed with BadParams (F100)
+                int minFrequency = (_info.MaxFrequency * 2) / 65535;
+
+                if (_sampleRateValue < minFrequency)
+                {
+                    MessageBox.ErrorQuery("Error", $"Sample rate must be at least {minFrequency}", "Ok");
+                    return;
+                }
             }
 
             if (!int.TryParse(_preSamples.Text.ToString(), out _preSamplesValue))
@@ -183,7 +193,8 @@ namespace TerminalCapture.SettingsWizard
 
                     if (_preSamplesValue + _postSamplesValue > limits.MaxTotalSamples)
                     {
-                        MessageBox.ErrorQuery("Error", $"Total samples must be less than {limits.MaxTotalSamples}", "Ok");
+                        // "Cannot exceed": the maximum itself is allowed (F111)
+                        MessageBox.ErrorQuery("Error", $"Total samples cannot exceed {limits.MaxTotalSamples}", "Ok");
                         return;
                     }
                 }
@@ -200,6 +211,13 @@ namespace TerminalCapture.SettingsWizard
                 edge.Enabled = true;
                 edge.BlastOnly = true;
                 nextSteps.First(v => v is PatternTriggerStep).Enabled = false;
+            }
+            else if (nextSteps != null)
+            {
+                // Back from a blast rate to a normal one: undo the above, or the configuration stayed Blast (F97). The
+                // pattern step's state is set again by the trigger type step's validation
+                nextSteps.First(v => v is TriggerTypeStep).Enabled = true;
+                ((EdgeTriggerStep)nextSteps.First(v => v is EdgeTriggerStep)).BlastOnly = false;
             }
 
             Args.IsValid = true;

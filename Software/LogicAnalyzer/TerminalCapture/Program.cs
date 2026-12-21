@@ -7,8 +7,8 @@ using TerminalCapture.Classes;
 
 if(args.Length == 0)
 {
-    await RunTerminalCapture(new TerminalOptions());
-    return 0;
+    // Its result, not always 0 (F107)
+    return await RunTerminalCapture(new TerminalOptions());
 }
 
 return await Parser.Default.ParseArguments<CaptureOptions, TerminalOptions>(args)
@@ -47,31 +47,76 @@ static async Task<int> Capture(CaptureOptions opts)
 
         driver.CaptureCompleted += (s, e) =>
         {
+            // A failed capture, or a file not written, is a failure, with a non-zero exit code (F95)
+            if (!e.Success)
+            {
+                Console.WriteLine($"Capture failed: {e.ErrorMessage ?? "unknown error"}.");
+                tcs.TrySetResult(false);
+                return;
+            }
+
+            bool saved;
+
             if (exportCsv)
             {
-                FileOperations.SaveCSV(e.Session, opts.OutputFile);
+                saved = FileOperations.SaveCSV(e.Session, opts.OutputFile);
             }
             else
             {
-                FileOperations.SaveLAC(e.Session, opts.OutputFile);
+                saved = FileOperations.SaveLAC(e.Session, opts.OutputFile);
             }
             driver.Dispose();
+
+            if (!saved)
+            {
+                Console.WriteLine($"Could not write {opts.OutputFile}.");
+                tcs.TrySetResult(false);
+                return;
+            }
+
             Console.WriteLine("Capture completed.");
-            tcs.SetResult(true);
-        };
-        Console.CancelKeyPress += (s, e) =>
-        {
-            driver.StopCapture();
-            Console.WriteLine("Capture aborted.");
-            tcs.SetResult(false);
+            tcs.TrySetResult(true);
         };
 
-        driver.StartCapture(settings);
-        Console.WriteLine("Capture started, press Ctrl+C to stop.");
-        await tcs.Task;
+        // Cancelled, so that the default termination does not race the abort below, which now always fails the run; and
+        // TrySetResult, as a completion may have set the result first (F108)
+        ConsoleCancelEventHandler cancelHandler = (s, e) =>
+        {
+            e.Cancel = true;
+            driver.StopCapture();
+            Console.WriteLine("Capture aborted.");
+            tcs.TrySetResult(false);
+        };
+        Console.CancelKeyPress += cancelHandler;
+
+        try
+        {
+            // A capture the driver refuses never completes, and the run would wait forever (F94)
+            var startError = driver.StartCapture(settings);
+
+            if (startError != CaptureError.None)
+            {
+                Console.WriteLine($"Could not start the capture ({startError}).");
+                driver.Dispose();
+                return 1;
+            }
+
+            Console.WriteLine("Capture started, press Ctrl+C to stop.");
+
+            if (!await tcs.Task)
+            {
+                driver.Dispose();
+                return 1;
+            }
+        }
+        finally
+        {
+            Console.CancelKeyPress -= cancelHandler;
+        }
+
         driver.Dispose();
     }
-    catch (Exception ex) 
+    catch (Exception ex)
     {
         Console.WriteLine($"Error capturing data: {ex.Message}");
         return 1;
@@ -82,16 +127,29 @@ static async Task<int> Capture(CaptureOptions opts)
 
 static async Task<int> RunTerminalCapture(TerminalOptions options)
 {
+    // Shutdown on every path, or an exception left the terminal in TUI (alternate-screen) mode; and before the error is
+    // written, so that it is visible (F107)
+    Exception? error = null;
+
     try
     {
         Terminal.Gui.Application.ForceDriver = options.Driver;
         Application.Run<MainWindow>().Dispose();
-        Application.Shutdown();
-        return 0;
     }
-    catch(Exception ex) 
+    catch(Exception ex)
     {
-        Console.WriteLine($"Error running terminal capture: {ex.Message}");
+        error = ex;
+    }
+    finally
+    {
+        Application.Shutdown();
+    }
+
+    if (error != null)
+    {
+        Console.WriteLine($"Error running terminal capture: {error.Message}");
         return -1;
     }
+
+    return 0;
 }

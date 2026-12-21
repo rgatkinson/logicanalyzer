@@ -480,7 +480,8 @@ namespace LogicAnalyzer.Controls
                 }
                 else if (e.InitialPressMouseButton == MouseButton.Right)
                 {
-                    selectedRegion = regions.FirstOrDefault(r => r.FirstSample <= ovrSample && r.LastSample >= ovrSample);
+                    // Regions are drawn as [First, Last): with adjacent regions, the end column is the next one's (F149)
+                    selectedRegion = regions.FirstOrDefault(r => r.FirstSample <= ovrSample && r.LastSample > ovrSample);
                     mnuSample = ovrSample;
                     ShowSampleMenu(pos);
                 }
@@ -508,7 +509,8 @@ namespace LogicAnalyzer.Controls
                 mnuCut.IsEnabled = false;
                 mnuDelete.IsEnabled = false;
                 mnuMeasure.IsEnabled = false;
-                mnuCreateRegion.IsEnabled = true;
+                // Create region acts on the selection, so it does nothing without one (F149)
+                mnuCreateRegion.IsEnabled = selectedSamples != null;
             }
 
             if (samplesCopied)
@@ -527,6 +529,14 @@ namespace LogicAnalyzer.Controls
 
             if (!updating)
                 this.InvalidateVisual();
+        }
+
+        // Forgets the user marker when the samples under it change, so that a Shift+click no longer anchors at its old
+        // position (F141)
+        public void ClearUserMarker()
+        {
+            userMarker = null;
+            InvalidateVisual();
         }
 
         async void CreateRegion()

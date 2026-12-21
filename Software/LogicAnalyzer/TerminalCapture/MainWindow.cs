@@ -1,4 +1,4 @@
-using Newtonsoft.Json;
+ï»¿using Newtonsoft.Json;
 using SharedDriver;
 using System;
 using System.Collections.Generic;
@@ -19,7 +19,10 @@ namespace TerminalCapture
         CaptureSession? _currentSession;
         bool _captured = false;
 
-        public MainWindow() 
+        // A capture not yet saved to a file, which closing would lose (F109)
+        bool _unsaved = false;
+
+        public MainWindow()
         {
             Colors.ColorSchemes["EditableControl"] = new ColorScheme
             {
@@ -65,11 +68,18 @@ namespace TerminalCapture
                 }),
                 new MenuBarItem ("_Help", new MenuItem [] {
                     new MenuItem("H_ow to use", "", ShowHelp),
-                    new MenuItem ("_About", "", () => MessageBox.Query(50, 14, "About", "Terminal Capture - LogicAnalyzer\n\nA terminal based frontend for the LogicAnalyzer project.\n\n(c) 2025\n\nAuthor: Agustín Giménez Bernad", "Ok"))
+                    new MenuItem ("_About", "", () => MessageBox.Query(50, 14, "About", "Terminal Capture - LogicAnalyzer\n\nA terminal based frontend for the LogicAnalyzer project.\n\n(c) 2025\n\nAuthor: AgustÃ­n GimÃ©nez Bernad", "Ok"))
                 })
             };
 
             Add(bar);
+
+            // Esc and Quit both close the window: confirm first when a capture has not been saved (F109)
+            Closing += (s, e) =>
+            {
+                if (_unsaved && MessageBox.Query(50, 10, "Unsaved capture", "\nThe capture has not been saved. Quit anyway?", "Quit", "Cancel") != 0)
+                    e.Cancel = true;
+            };
         }
 
         private void SaveSettings()
@@ -80,7 +90,7 @@ namespace TerminalCapture
                 return;
             }
 
-            var dialog = new SaveDialog();
+            using var dialog = new SaveDialog();
             dialog.Title = "Save capture settings";
             dialog.AllowedTypes = new() { new AllowedType("Capture settings", ".tcs") };
             Application.Run(dialog);
@@ -108,7 +118,7 @@ namespace TerminalCapture
                 MessageBox.ErrorQuery(50, 10, "Error", "\nNo capture is available.", "Ok");
                 return;
             }
-            var dialog = new SaveDialog();
+            using var dialog = new SaveDialog();
             dialog.Title = "Save capture as LogicAnalyzer capture";
             dialog.AllowedTypes.Add(new AllowedType("LogicAnalyzer capture.", ".lac"));
 
@@ -117,11 +127,16 @@ namespace TerminalCapture
             if (!dialog.Canceled && !string.IsNullOrWhiteSpace(dialog.Path))
             {
 
-                if(!FileOperations.SaveLAC(_currentSession, Path.Combine(dialog.Path, dialog.FileName)))
+                // FileName is the whole path the user chose (it is Path); combining it with Path doubled a relative
+                // name, cap.lac\cap.lac (F106)
+                if(!FileOperations.SaveLAC(_currentSession, dialog.FileName))
                     MessageBox.ErrorQuery(50, 10, "Error", "\nCould not save the capture.", "Ok");
                 else
+                {
+                    _unsaved = false;
                     MessageBox.Query("Success", "Capture saved successfully", "Ok");
-            }            
+                }
+            }
         }
 
         private void SaveCSV()
@@ -131,7 +146,7 @@ namespace TerminalCapture
                 MessageBox.ErrorQuery(50, 10, "Error", "\nNo capture is available.", "Ok");
                 return;
             }
-            var dialog = new SaveDialog();
+            using var dialog = new SaveDialog();
             dialog.Title = "Save capture as CSV";
             dialog.AllowedTypes.Add(new AllowedType("CSV file", ".csv"));
 
@@ -142,7 +157,10 @@ namespace TerminalCapture
                 if(!FileOperations.SaveCSV(_currentSession, dialog.Path))
                     MessageBox.ErrorQuery(50, 10, "Error", "\nCould not save the capture.", "Ok");
                 else
+                {
+                    _unsaved = false;
                     MessageBox.Query("Success", "Capture saved successfully", "Ok");
+                }
             }
         }
 
@@ -153,7 +171,7 @@ namespace TerminalCapture
                 MessageBox.ErrorQuery(50, 10, "Error", "\nCannot open a new session while capturing", "Ok");
                 return;
             }
-            var dialog = new OpenDialog();
+            using var dialog = new OpenDialog();
             dialog.Title = "Open capture settings";
             dialog.AllowedTypes.Add(new AllowedType("Capture settings", ".tcs"));
             dialog.AllowedTypes.Add(new AllowedType("LogicAnalyzer capture", ".lac"));
@@ -163,13 +181,18 @@ namespace TerminalCapture
 
             if (dialog.FilePaths != null && dialog.FilePaths.Count > 0)
             {
-                _captured = false;
-                _currentSession = FileOperations.LoadSession(dialog.FilePaths[0]);
+                // Loaded into a local first: a file that fails to load must not discard the current session (F104)
+                var session = FileOperations.LoadSession(dialog.FilePaths[0]);
 
-                if(_currentSession == null)
+                if(session == null)
                     MessageBox.ErrorQuery(50, 10, "Error", "\nCould not load the capture settings.", "Ok");
                 else
+                {
+                    _captured = false;
+                    _unsaved = false;
+                    _currentSession = session;
                     MessageBox.Query("Success", "Settings loaded successfully", "Ok");
+                }
             }
         }
 
@@ -182,11 +205,12 @@ namespace TerminalCapture
             }
             _currentSession = null;
             _captured = false;
+            _unsaved = false;
         }
 
         private void ReadDeviceInfo()
         {
-            var dialog = new Dialogs.DeviceSelectorDialog();
+            using var dialog = new Dialogs.DeviceSelectorDialog();
             Application.Run(dialog);
             if (dialog.SelectedDevice != null)
                 ReadLimits(dialog.SelectedDevice);
@@ -200,7 +224,7 @@ namespace TerminalCapture
                 return;
             }
 
-            var dialog = new Dialogs.DeviceInfoDialog(_deviceInfo);
+            using var dialog = new Dialogs.DeviceInfoDialog(_deviceInfo);
             Application.Run(dialog);
         }
 
@@ -210,12 +234,16 @@ namespace TerminalCapture
             {
                 MessageBox.Query(50, 10, "Warning", "\nLimits have not been read, no restriction will be enforced and the resulting configuration may not work on your device.", "Ok");
             }
-            var wizard = new ConfigurationWizard(_deviceInfo, _currentSession);
-            
+            using var wizard = new ConfigurationWizard(_deviceInfo, _currentSession);
+
             Application.Run(wizard);
 
             if (wizard.Success)
+            {
+                // The new configuration has no samples: the capture it replaces is gone (F109)
                 _currentSession = wizard.Configuration;
+                _unsaved = false;
+            }
         }
 
         private void StartCapture()
@@ -234,14 +262,28 @@ namespace TerminalCapture
                 try
                 {
                     using var captureDialog = new Dialogs.CaptureDialog(dialog.SelectedDevice, _currentSession);
+
+                    // A capture the driver refused never completes: report it rather than wait for it (F94)
+                    if (captureDialog.StartError != CaptureError.None)
+                    {
+                        MessageBox.ErrorQuery(50, 10, "Error", $"\nCould not start the capture ({captureDialog.StartError}).", "Ok");
+                        return;
+                    }
+
                     Application.Run(captureDialog);
                     if (captureDialog.Success)
                     {
                         _captured = true;
+                        _unsaved = true;
                         MessageBox.Query(50, 10, "Capture Complete", "Capture has completed successfully.", "Ok");
                     }
+                    else if (captureDialog.Completed)
+                    {
+                        // A capture that completed with a failure is reported as one (F95)
+                        MessageBox.ErrorQuery(50, 10, "Error", $"\nThe capture failed: {captureDialog.ErrorMessage ?? "unknown error"}.", "Ok");
+                    }
                 }
-                catch { MessageBox.ErrorQuery("Error", "Error starting capture.", "Ok"); }
+                catch (Exception ex) { MessageBox.ErrorQuery("Error", $"Error starting capture: {ex.Message}", "Ok"); } // with the reason (F111)
             }
         }
 
@@ -252,50 +294,70 @@ namespace TerminalCapture
             if (dlgDevice.SelectedDevice == null)
                 return;
 
-            using var drv = new LogicAnalyzerDriver(dlgDevice.SelectedDevice);
-
-            if (drv.DeviceVersion == null || !drv.DeviceVersion.Contains("WIFI"))
+            // A connection or protocol error is shown, rather than escaping the menu action and ending the app (F92)
+            try
             {
-                Console.WriteLine($"Device does not support WiFi. Aborting operation.");
-                return;
+                using var drv = new LogicAnalyzerDriver(dlgDevice.SelectedDevice);
+
+                if (drv.DeviceVersion == null || !drv.DeviceVersion.Contains("WIFI"))
+                {
+                    // In a message box: Console output is hidden behind the TUI (F92)
+                    MessageBox.ErrorQuery(50, 10, "Error", "\nDevice does not support WiFi. Aborting operation.", "Ok");
+                    return;
+                }
+
+                using var dlgIp = new Dialogs.InputBox("Network Address", "Enter network address (IP:Port):", 40, 9);
+                Application.Run(dlgIp);
+
+                if (dlgIp.Value == null)
+                    return;
+
+                string[] ipParts = dlgIp.Value.Split(':');
+                if (ipParts.Length != 2)
+                {
+                    MessageBox.ErrorQuery(50, 10, "Error", "\nInvalid address format.", "Ok");
+                    return;
+                }
+
+                // A dotted IPv4 address of exactly four octets: TryParse alone also takes "1.2.3", "1" and IPv6, and the
+                // device stores whatever it is sent, coming up unreachable at 0.0.0.0 (F68)
+                if (!System.Net.IPAddress.TryParse(ipParts[0], out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
+                    ipParts[0].Split('.').Length != 4)
+                {
+                    MessageBox.ErrorQuery(50, 10, "Error", "\nInvalid IP address.", "Ok");
+                    return;
+                }
+
+                // Port 0 is not a port a client can connect to (F92, F68)
+                if (!ushort.TryParse(ipParts[1], out ushort port) || port == 0)
+                {
+                    MessageBox.ErrorQuery(50, 10, "Error", "\nInvalid port number (1-65535).", "Ok");
+                    return;
+                }
+
+                using var dlgAP = new Dialogs.InputBox("Access Point", "Enter connection string (AP:Pwd):", 40, 9);
+                Application.Run(dlgAP);
+
+                if (dlgAP.Value == null)
+                    return;
+
+                // Split at the first ':' only, so that the password may contain ':' (F92)
+                var apParts = dlgAP.Value.Split(':', 2);
+                if (apParts.Length != 2)
+                {
+                    MessageBox.ErrorQuery(50, 10, "Error", "\nInvalid access point format.", "Ok");
+                    return;
+                }
+
+                if(!drv.SendNetworkConfig(apParts[0], apParts[1], ipParts[0], port))
+                    MessageBox.ErrorQuery(50, 10, "Error", "\nCould not set network address.", "Ok");
+                else
+                    MessageBox.Query("Success", "Network address set successfully", "Ok");
             }
-
-            using var dlgIp = new Dialogs.InputBox("Network Address", "Enter network address (IP:Port):", 40, 9);
-            Application.Run(dlgIp);
-
-            if (dlgIp.Value == null)
-                return;
-
-            string[] ipParts = dlgIp.Value.Split(':');
-            if (ipParts.Length != 2)
+            catch (Exception ex)
             {
-                MessageBox.ErrorQuery(50, 10, "Error", "\nInvalid address format.", "Ok");
-                return;
+                MessageBox.ErrorQuery(50, 10, "Error", $"\nCould not set network address: {ex.Message}", "Ok");
             }
-
-            if (!ushort.TryParse(ipParts[1], out ushort port))
-            {
-                MessageBox.ErrorQuery(50, 10, "Error", "\nInvalid port number.", "Ok");
-                return;
-            }
-
-            var dlgAP = new Dialogs.InputBox("Access Point", "Enter connection string (AP:Pwd):", 40, 9);
-            Application.Run(dlgAP);
-
-            if (dlgAP.Value == null)
-                return;
-
-            var apParts = dlgAP.Value.Split(':');
-            if (apParts.Length != 2)
-            {
-                MessageBox.ErrorQuery(50, 10, "Error", "\nInvalid access point format.", "Ok");
-                return;
-            }
-
-            if(!drv.SendNetworkConfig(apParts[0], apParts[1], ipParts[0], port))
-                MessageBox.ErrorQuery(50, 10, "Error", "\nCould not set network address.", "Ok");
-            else
-                MessageBox.Query("Success", "Network address set successfully", "Ok");
         }
 
         private void ShowHelp()
@@ -313,9 +375,10 @@ namespace TerminalCapture
                 driver.Dispose();
                 MessageBox.Query("Success", "Device info read successfully.", "Ok");
             }
-            catch 
+            catch (Exception ex)
             {
-                MessageBox.ErrorQuery(50, 10, "Error", "\nCould not read device limits", "Ok");
+                // With the reason (F111)
+                MessageBox.ErrorQuery(50, 10, "Error", $"\nCould not read device limits: {ex.Message}", "Ok");
             }
         }
     }

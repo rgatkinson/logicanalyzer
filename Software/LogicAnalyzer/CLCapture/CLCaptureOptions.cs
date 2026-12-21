@@ -13,7 +13,7 @@ namespace CLCapture
     [Verb(name: "capture", HelpText = "Start a signal capture.")]
     public class CLCaptureOptions
     {
-        [Value(0, Required = true, HelpText = "Device's serial port or IP address and port.")]
+        [Value(0, Required = true, HelpText = "Device's serial port or IP address and port; or, for chained devices, their serial ports separated by commas, the master first (2 to 5; a Complex or Fast trigger on the master, or with --history an Edge, Complex or Fast one, channels 1-24 on the first device, 25-48 on the second, and so on).")]
         public string? AddressPort { get; set; }
 
         [Value(1, Required = true, HelpText = "Desired sampling frequency.")]
@@ -48,7 +48,7 @@ namespace CLCapture
         public bool Stock { get; set; }
         [Option("sysclk", Default = 0u, HelpText = "Run the device's system clock at this many Hz for the capture (Breadbox extensions, protocol 3), e.g. 399000000, so that a 4 MHz clock's period is 99.75 samples at the blast rate; the rates then follow it (blast: the clock itself). The device returns to its nominal clock when the port closes. 0: leave it.")]
         public uint SystemClockHz { get; set; }
-        [Option("history", Default = false, HelpText = "A history capture (Breadbox extensions, protocol 3): the Edge, Complex or Fast trigger, at any rate up to the device's max. frequency, or up to the blast rate with channels 1-14 only, with pre-trigger samples, the device finding the trigger in the data. Channels 1-6 fit 8-channel samples and 1-14 16-channel ones; the post-trigger samples must take at most 5 ms.")]
+        [Option("history", Default = false, HelpText = "A history capture (Breadbox extensions, protocol 3): the Edge, Complex or Fast trigger, at any rate up to the device's max. frequency, or up to the blast rate with channels 1-14 only, with pre-trigger samples, the device finding the trigger in the data. Channels 1-6 fit 8-channel samples and 1-14 16-channel ones; the post-trigger samples must take at most 5 ms. With chained ports, every device needs protocol 6: the slaves record too, and are lined up with the master on the chain line.")]
         public bool History { get; set; }
     }
 

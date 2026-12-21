@@ -3,9 +3,11 @@
 #ifdef WS2812_LED
 
     #include "pico/stdlib.h"
-    #include "LogicAnalyzer_w2812.h"
+    #include "LogicAnalyzer_W2812.h"
 
-    inline void delay_cycles4(uint32_t loops)
+    // static, so that a call the compiler does not inline still has a definition to link to
+    // (F194). The loop overwrites r5 and the flags, so they are declared as clobbered.
+    static inline void delay_cycles4(uint32_t loops)
     {
         __asm__ __volatile__(
             "mov r5, %[input_loops]\r\n"
@@ -14,6 +16,7 @@
             "bne 1b\r\n"
             :
             : [input_loops] "r" (loops)
+            : "r5", "cc"
         );
     }
 

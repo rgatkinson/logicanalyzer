@@ -279,8 +279,13 @@ static uint8_t lastHistoryTriggerPinCount;          //The history capture's trig
 static const pio_program_t* historyTriggerProgram;  //The trigger program loaded, so that the cleanup removes that one
 static uint32_t historyValidPre;                    //Pre-trigger samples really captured, found by GetBuffer
 static uint32_t historySamplesPerWord;              //Samples in each word the ring's DMA moves: 4, 2 or 1 (I17)
+static bool historyExternal;                        //Triggered by the trigger input itself, with no trigger program (I20)
 
 #endif
+
+//A history capture's samples from its trigger sample to the first with the trigger input set, found by GetBuffer;
+//-1 for other captures (I20, the status block's triggerInputOffset)
+static int32_t historyInputOffset = -1;
 
 //-----------------------------------------------------------------------------
 //--------------Complex trigger PIO program------------------------------------
@@ -947,6 +952,38 @@ static uint32_t validateCaptureRequest(CHANNEL_MODE captureMode, const uint8_t* 
 
 #ifdef SUPPORTS_COMPLEX_TRIGGER
 
+//The Complex and Fast capture programs read 29 pins from INPUT_PIN_BASE ("in pins 29"), and push every 29 bits.
+//That reaches the last channel when INPUT_PIN_BASE is 2 (GPIO28), but on the RP2040-Zero, whose INPUT_PIN_BASE is
+//0, channel 20 is GPIO29 and was never read (F10). There the programs are loaded with those reads widened to 30
+//bits, and the autopush threshold with them.
+#if INPUT_PIN_BASE == 0
+    #define TRIGGERED_CAPTURE_IN_BITS 30
+#else
+    #define TRIGGERED_CAPTURE_IN_BITS 29
+#endif
+
+//Loads a Complex or Fast capture program into capturePIO, with its "in pins 29" reads set to
+//TRIGGERED_CAPTURE_IN_BITS
+static uint addTriggeredCaptureProgram(const pio_program_t* program)
+{
+    uint16_t instructions[32];
+    pio_program_t widened = *program;
+
+    for(uint i = 0; i < program->length; i++)
+    {
+        uint16_t instruction = program->instructions[i];
+
+        if(instruction == pio_encode_in(pio_pins, 29))
+            instruction = pio_encode_in(pio_pins, TRIGGERED_CAPTURE_IN_BITS);
+
+        instructions[i] = instruction;
+    }
+
+    //pio_add_program copies the instructions into the PIO's memory, so the local array may go
+    widened.instructions = instructions;
+    return pio_add_program(capturePIO, &widened);
+}
+
 bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPinBase, uint8_t triggerPinCount, uint16_t triggerValue, CHANNEL_MODE captureMode)
 {
     
@@ -1034,7 +1071,7 @@ bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, co
     sm_Capture = pio_claim_unused_sm(capturePIO, true); 
     pio_sm_clear_fifos(capturePIO, sm_Capture);
     pio_sm_restart(capturePIO, sm_Capture);
-    captureOffset = pio_add_program(capturePIO, &FAST_CAPTURE_program);
+    captureOffset = addTriggeredCaptureProgram(&FAST_CAPTURE_program);
 
     //Modified for the W
     for(int i = 0; i < 24; i++)
@@ -1049,8 +1086,8 @@ bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, co
     //Set clock to 2x required frequency
     sm_config_set_clkdiv(&smConfig, clockDiv);
 
-    //Autopush per 29 bits
-    sm_config_set_in_shift(&smConfig, false, true, 29);
+    //Autopush per TRIGGERED_CAPTURE_IN_BITS bits (29, or 30 on the Zero)
+    sm_config_set_in_shift(&smConfig, false, true, TRIGGERED_CAPTURE_IN_BITS);
 
     //Configure fast trigger pin (COMPLEX_TRIGGER_IN_PIN) as JMP pin.
     sm_config_set_jmp_pin(&smConfig, COMPLEX_TRIGGER_IN_PIN);
@@ -1196,7 +1233,7 @@ bool StartCaptureComplex(uint32_t freq, uint32_t preLength, uint32_t postLength,
     sm_Capture = pio_claim_unused_sm(capturePIO, true);
     pio_sm_clear_fifos(capturePIO, sm_Capture);
     pio_sm_restart(capturePIO, sm_Capture);
-    captureOffset = pio_add_program(capturePIO, &COMPLEX_CAPTURE_program);
+    captureOffset = addTriggeredCaptureProgram(&COMPLEX_CAPTURE_program);
 
     for(int i = 0; i < 24; i++)
         pio_sm_set_consecutive_pindirs(capturePIO, sm_Capture, pinMap[i], 1, false);
@@ -1210,8 +1247,8 @@ bool StartCaptureComplex(uint32_t freq, uint32_t preLength, uint32_t postLength,
     //Set clock to 2x required frequency
     sm_config_set_clkdiv(&smConfig, clockDiv);
 
-    //Autopush per 29 bits
-    sm_config_set_in_shift(&smConfig, false, true, 29);
+    //Autopush per TRIGGERED_CAPTURE_IN_BITS bits (29, or 30 on the Zero)
+    sm_config_set_in_shift(&smConfig, false, true, TRIGGERED_CAPTURE_IN_BITS);
 
     //Configure complex trigger pin (pin COMPLEX_TRIGGER_IN_PIN) as JMP pin.
     sm_config_set_jmp_pin(&smConfig, COMPLEX_TRIGGER_IN_PIN);
@@ -1311,11 +1348,15 @@ static void history_capture_completed()
     //Abort DMA channels, which also restores the bus priority
     abort_DMAs();
 
-    //Stop the trigger program with its output low, and release both state machines and their programs
-    pio_sm_set_enabled(triggerPIO, sm_Trigger, false);
-    pio_sm_set_pins(triggerPIO, sm_Trigger, 0);
-    pio_sm_unclaim(triggerPIO, sm_Trigger);
-    pio_remove_program(triggerPIO, historyTriggerProgram, triggerOffset);
+    //Stop the trigger program with its output low, and release both state machines and their programs. A capture
+    //triggered by the trigger input itself has no trigger program (I20)
+    if(!historyExternal)
+    {
+        pio_sm_set_enabled(triggerPIO, sm_Trigger, false);
+        pio_sm_set_pins(triggerPIO, sm_Trigger, 0);
+        pio_sm_unclaim(triggerPIO, sm_Trigger);
+        pio_remove_program(triggerPIO, historyTriggerProgram, triggerOffset);
+    }
 
     pio_sm_unclaim(capturePIO, sm_Capture);
     pio_remove_program(capturePIO, &HISTORY_CAPTURE_program, captureOffset);
@@ -1336,7 +1377,8 @@ static void __not_in_flash_func(history_trigger_callback)(uint gpio, uint32_t ev
         return;
 
     //Only the trigger program raising its output counts: an edge on the input alone is ignored, and the
-    //interrupt stays enabled
+    //interrupt stays enabled. Triggered by the trigger input itself (I20), the output is the same line, which the
+    //chained master raised
     if(!gpio_get(COMPLEX_TRIGGER_OUT_PIN))
         return;
 
@@ -1427,11 +1469,13 @@ bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength,
     if((uint64_t)(postLength + HISTORY_STOP_MARGIN) * 1000000u > (uint64_t)HISTORY_MAX_POST_US * freq)
         return false;
 
-    //Bad trigger? An edge's channel must be a channel (not the trigger input, which the capture itself uses);
-    //a pattern must fit in its channels (F3)
+    //Bad trigger? An edge's channel must be a channel, or the trigger input itself rising (I20); a pattern must
+    //fit in its channels (F3)
+    bool external = triggerKind == HISTORY_TRIGGER_EDGE && triggerPinBase == MAX_CHANNELS;
+
     if(triggerKind == HISTORY_TRIGGER_EDGE)
     {
-        if(triggerPinBase >= MAX_CHANNELS || triggerValue > 1)
+        if(triggerPinBase > MAX_CHANNELS || triggerValue > 1 || (external && triggerValue != 0))
             return false;
     }
     else
@@ -1456,6 +1500,7 @@ bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength,
     lastCaptureMode = captureMode;
     lastHistoryTriggerPinCount = triggerKind == HISTORY_TRIGGER_EDGE ? 1 : triggerPinCount;
     historyValidPre = 0;
+    historyExternal = external;
 
     //A history capture takes no timestamps; without this a previous measured capture's would be sent (F7)
     timestampIndex = 0;
@@ -1478,9 +1523,12 @@ bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength,
     lastTriggerPin = triggerPinBase;
 
     //Its condition in the samples, which run from GPIO0: an edge's active level (its pin is not inverted), or
-    //the pattern
+    //the pattern. The trigger input itself (I20) has none before it: the trigger is where the input rose
     setTriggerCondition(0, modeBits, triggerPinBase, lastHistoryTriggerPinCount,
                         triggerKind == HISTORY_TRIGGER_EDGE ? (triggerValue ? 0 : 1) : triggerValue);
+
+    if(external)
+        triggerConditionKnown = false;
 
     //One state machine cycle per sample
     float clockDiv = captureClockDivider(freq, 1);
@@ -1492,8 +1540,14 @@ bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength,
 
     pio_clear_instruction_memory(pio0);
 
-    //Configure 24 + 2 IO's to be used by the PIO (24 channels + 2 trigger pins)
-    pio_gpio_init(triggerPIO, COMPLEX_TRIGGER_OUT_PIN);
+    //Configure 24 + 2 IO's to be used by the PIO (24 channels + 2 trigger pins). Triggered by the trigger input
+    //itself (I20), the board drives nothing: the trigger output, the same line as the input, stays an input, for
+    //the chained master to drive
+    if(external)
+        gpio_init(COMPLEX_TRIGGER_OUT_PIN);
+    else
+        pio_gpio_init(triggerPIO, COMPLEX_TRIGGER_OUT_PIN);
+
     pio_gpio_init(capturePIO, COMPLEX_TRIGGER_IN_PIN);
 
     for(uint8_t i = 0; i < 24; i++)
@@ -1521,55 +1575,59 @@ bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength,
     sm_config_set_fifo_join(&smConfig, PIO_FIFO_JOIN_RX);
     pio_sm_init(capturePIO, sm_Capture, captureOffset, &smConfig);
 
-    //Trigger state machine, at full speed, driving the trigger output
-    sm_Trigger = pio_claim_unused_sm(triggerPIO, true);
-    pio_sm_clear_fifos(triggerPIO, sm_Trigger);
-    pio_sm_restart(triggerPIO, sm_Trigger);
-
-    uint triggerStart;
-
-    if(triggerKind == HISTORY_TRIGGER_EDGE)
+    //Trigger state machine, at full speed, driving the trigger output; none when triggered by the trigger input
+    //itself (I20)
+    if(!external)
     {
-        //Rising: the line low, then high; falling (a value of 1): high, then low
-        HISTORY_EDGE_TRIGGER_program_instructions[1] = triggerValue ? 0x20a0 : 0x2020;
-        HISTORY_EDGE_TRIGGER_program_instructions[2] = triggerValue ? 0x2020 : 0x20a0;
-        historyTriggerProgram = &HISTORY_EDGE_TRIGGER_program;
-        triggerOffset = pio_add_program(triggerPIO, historyTriggerProgram);
-        smConfig = pio_get_default_sm_config();
-        sm_config_set_wrap(&smConfig, triggerOffset, triggerOffset + HISTORY_EDGE_TRIGGER_program.length - 1);
-        triggerStart = triggerOffset;
-    }
-    else if(triggerKind == HISTORY_TRIGGER_COMPLEX)
-    {
-        //Modify trigger program to use the correct pins
-        COMPLEX_TRIGGER_program_instructions[5] = 0x6040 | triggerPinCount;
-        historyTriggerProgram = &COMPLEX_TRIGGER_program;
-        triggerOffset = pio_add_program(triggerPIO, historyTriggerProgram);
-        smConfig = COMPLEX_TRIGGER_program_get_default_config(triggerOffset);
-        sm_config_set_in_shift(&smConfig, false, false, 0); //Trigger shifts left to right
-        triggerStart = triggerOffset;
-    }
-    else
-    {
-        //Started at an instruction that does not match the pattern (F9)
-        uint8_t first = create_fast_trigger_program(triggerValue, triggerPinCount);
-        historyTriggerProgram = &FAST_TRIGGER_program;
-        triggerOffset = pio_add_program(triggerPIO, historyTriggerProgram);
-        smConfig = FAST_TRIGGER_program_get_default_config(triggerOffset);
-        sm_config_set_sideset_pins(&smConfig, COMPLEX_TRIGGER_OUT_PIN); //Trigger output is a side pin
-        triggerStart = triggerOffset + first;
-    }
+        sm_Trigger = pio_claim_unused_sm(triggerPIO, true);
+        pio_sm_clear_fifos(triggerPIO, sm_Trigger);
+        pio_sm_restart(triggerPIO, sm_Trigger);
 
-    pio_sm_set_consecutive_pindirs(triggerPIO, sm_Trigger, triggerPinBase, lastHistoryTriggerPinCount, false);
-    pio_sm_set_consecutive_pindirs(triggerPIO, sm_Trigger, COMPLEX_TRIGGER_OUT_PIN, 1, true);
-    sm_config_set_in_pins(&smConfig, triggerPinBase); //Trigger input starts at pin base
-    sm_config_set_set_pins(&smConfig, COMPLEX_TRIGGER_OUT_PIN, 1); //Trigger output is a set pin
-    sm_config_set_clkdiv(&smConfig, 1); //Trigger always runs at max speed
-    pio_sm_init(triggerPIO, sm_Trigger, triggerStart, &smConfig);
+        uint triggerStart;
 
-    //The trigger output low before anything watches the trigger input, which follows it through the board
-    pio_sm_set_pins_with_mask(triggerPIO, sm_Trigger, 0, 1u << COMPLEX_TRIGGER_OUT_PIN);
-    busy_wait_us(1);
+        if(triggerKind == HISTORY_TRIGGER_EDGE)
+        {
+            //Rising: the line low, then high; falling (a value of 1): high, then low
+            HISTORY_EDGE_TRIGGER_program_instructions[1] = triggerValue ? 0x20a0 : 0x2020;
+            HISTORY_EDGE_TRIGGER_program_instructions[2] = triggerValue ? 0x2020 : 0x20a0;
+            historyTriggerProgram = &HISTORY_EDGE_TRIGGER_program;
+            triggerOffset = pio_add_program(triggerPIO, historyTriggerProgram);
+            smConfig = pio_get_default_sm_config();
+            sm_config_set_wrap(&smConfig, triggerOffset, triggerOffset + HISTORY_EDGE_TRIGGER_program.length - 1);
+            triggerStart = triggerOffset;
+        }
+        else if(triggerKind == HISTORY_TRIGGER_COMPLEX)
+        {
+            //Modify trigger program to use the correct pins
+            COMPLEX_TRIGGER_program_instructions[5] = 0x6040 | triggerPinCount;
+            historyTriggerProgram = &COMPLEX_TRIGGER_program;
+            triggerOffset = pio_add_program(triggerPIO, historyTriggerProgram);
+            smConfig = COMPLEX_TRIGGER_program_get_default_config(triggerOffset);
+            sm_config_set_in_shift(&smConfig, false, false, 0); //Trigger shifts left to right
+            triggerStart = triggerOffset;
+        }
+        else
+        {
+            //Started at an instruction that does not match the pattern (F9)
+            uint8_t first = create_fast_trigger_program(triggerValue, triggerPinCount);
+            historyTriggerProgram = &FAST_TRIGGER_program;
+            triggerOffset = pio_add_program(triggerPIO, historyTriggerProgram);
+            smConfig = FAST_TRIGGER_program_get_default_config(triggerOffset);
+            sm_config_set_sideset_pins(&smConfig, COMPLEX_TRIGGER_OUT_PIN); //Trigger output is a side pin
+            triggerStart = triggerOffset + first;
+        }
+
+        pio_sm_set_consecutive_pindirs(triggerPIO, sm_Trigger, triggerPinBase, lastHistoryTriggerPinCount, false);
+        pio_sm_set_consecutive_pindirs(triggerPIO, sm_Trigger, COMPLEX_TRIGGER_OUT_PIN, 1, true);
+        sm_config_set_in_pins(&smConfig, triggerPinBase); //Trigger input starts at pin base
+        sm_config_set_set_pins(&smConfig, COMPLEX_TRIGGER_OUT_PIN, 1); //Trigger output is a set pin
+        sm_config_set_clkdiv(&smConfig, 1); //Trigger always runs at max speed
+        pio_sm_init(triggerPIO, sm_Trigger, triggerStart, &smConfig);
+
+        //The trigger output low before anything watches the trigger input, which follows it through the board
+        pio_sm_set_pins_with_mask(triggerPIO, sm_Trigger, 0, 1u << COMPLEX_TRIGGER_OUT_PIN);
+        busy_wait_us(1);
+    }
 
     //Configure DMA's: a 32-bit word per transfer in every mode, the samples packed (I17)
     configureRingDMAs(DMA_SIZE_32, CAPTURE_BUFFER_SIZE / 4);
@@ -1591,8 +1649,9 @@ bool StartCaptureHistory(uint32_t freq, uint32_t preLength, uint32_t postLength,
     //A hang from here until the capture ends restarts the board rather than needing it unplugged
     watchdog_enable(HISTORY_WATCHDOG_MS, true);
 
-    //Then the trigger
-    pio_sm_set_enabled(triggerPIO, sm_Trigger, true);
+    //Then the trigger, if it has a program
+    if(!external)
+        pio_sm_set_enabled(triggerPIO, sm_Trigger, true);
 
     //The Complex trigger program waits for its value
     if(triggerKind == HISTORY_TRIGGER_COMPLEX)
@@ -1611,11 +1670,26 @@ static uint32_t historyPlaceTrigger(uint32_t tail, uint32_t maxSize)
     uint32_t written = ringWrapped ? maxSize : tail + 1;
 
     //The trigger input is set from when the trigger program fired to the end: walk back along that run
-    if(!(rawSample(tail) & inputBit))
-        return CAPTURE_TAIL_UNKNOWN;
-
     uint32_t trigger = tail;
     uint32_t run = 1;
+
+    //Triggered by the trigger input itself (I20), the line is the chained master's, which lets it go when its own
+    //capture ends; this board can end a few samples later, by its interrupt's latency or a longer post-trigger count.
+    //So the last samples may show it low: step back over them to where it was last high, within the post-trigger
+    //samples and the stop margin
+    if(historyExternal)
+    {
+        uint32_t limit = lastPostSize + HISTORY_STOP_MARGIN;
+
+        while(run < written && run <= limit && !(rawSample(trigger) & inputBit))
+        {
+            trigger = trigger == 0 ? maxSize - 1 : trigger - 1;
+            run++;
+        }
+    }
+
+    if(!(rawSample(trigger) & inputBit))
+        return CAPTURE_TAIL_UNKNOWN;
 
     while(run < written && (rawSample(trigger == 0 ? maxSize - 1 : trigger - 1) & inputBit))
     {
@@ -1629,6 +1703,8 @@ static uint32_t historyPlaceTrigger(uint32_t tail, uint32_t maxSize)
 
     //The trigger's own edge or pattern came a few samples before its program raised the output. If its channels
     //are in the samples, look back for the latest sample showing it, then back to where that began
+    uint32_t inputOffset = 0;
+
     if(triggerConditionKnown)
     {
         uint32_t before = written - run;
@@ -1640,6 +1716,7 @@ static uint32_t historyPlaceTrigger(uint32_t tail, uint32_t maxSize)
         {
             trigger = (trigger + maxSize - back) % maxSize;
             run += back;
+            inputOffset = back;
         }
     }
 
@@ -1649,6 +1726,9 @@ static uint32_t historyPlaceTrigger(uint32_t tail, uint32_t maxSize)
 
     uint32_t before = written - run;
     historyValidPre = before < lastPreSize ? before : lastPreSize;
+
+    //Where the trigger input rose, after the trigger: chained boards all record that line, so it lines them up (I20)
+    historyInputOffset = (int32_t)inputOffset;
 
     return (trigger + lastPostSize - 1) % maxSize;
 }
@@ -2005,6 +2085,7 @@ void GetCaptureStatus(CAPTURE_STATUS* status)
     //Only GetBuffer sets lastTailUnknown, so it describes this capture only once GetBuffer has processed it
     status->tailUnknown = captureProcessed && lastTailUnknown;
     status->triggerNotFound = captureProcessed && lastTriggerNotFound;
+    status->triggerInputOffset = captureProcessed ? historyInputOffset : -1;
 
     //Once the ring has wrapped, every pre-trigger sample asked for is real. Before that, only those
     //written before the trigger are, and the rest still hold the fill memset put there. lastTail is
@@ -2135,6 +2216,9 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
         //The pin at bit 0 of the raw samples: GPIO0 for a history capture, whose trigger is in its data and places
         //its samples (I16); INPUT_PIN_BASE for the others
         uint8_t inputBase = INPUT_PIN_BASE;
+
+        //Set only by a history capture whose trigger is placed (I20)
+        historyInputOffset = -1;
 
         #ifdef SUPPORTS_COMPLEX_TRIGGER
         if(lastCaptureType == CAPTURE_TYPE_HISTORY)

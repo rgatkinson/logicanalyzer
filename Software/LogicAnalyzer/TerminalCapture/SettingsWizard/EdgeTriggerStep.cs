@@ -36,7 +36,20 @@ namespace TerminalCapture.SettingsWizard
         public bool Measure { get { return _measure; } set { _measure = value; _cbMeasure.CheckedState = value ? CheckState.Checked : CheckState.UnChecked; } }
 
         bool _blastOnly;
-        public bool BlastOnly { get { return _blastOnly; } set{ _blastOnly = value; UpdateBlastOnly(); } }
+        public bool BlastOnly
+        {
+            get { return _blastOnly; }
+            set
+            {
+                // Leaving blast-only (Back to a normal rate) unchecks the blast mode it forced on, or the configuration
+                // stayed Blast (F97)
+                if (_blastOnly && !value)
+                    _cbBlast.CheckedState = CheckState.UnChecked;
+
+                _blastOnly = value;
+                UpdateBlastOnly();
+            }
+        }
 
         public EdgeTriggerStep()
         {

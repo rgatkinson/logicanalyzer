@@ -10,10 +10,14 @@ when" is met (steps 23 and 24, the second the fix of a transfer stall the first 
 at 400 MS/s with channels 1-14; 24 channels stay at half the system clock (step 27). I21: the
 delays measured (step 28), and the device now finds the trigger in the samples (step 29). I18:
 faster reordering and run-length encoding (protocol 5), about three times the captures a
-minute; I14 and I22 settled; I3's blast threshold reset from measurement (step 31). Left in
-Phase 3: I20 (chained boards), if they are chained.
-Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is open. I8 is closed
-with no change (step 13; Bob agreed, 2026-12-19).
+minute; I14 and I22 settled; I3's blast threshold reset from measurement (step 31). I20:
+boards 1 and 2 chained; the stock chain's driver bugs fixed and the slave's offset measured;
+chained history captures (protocol 6) line the boards up to within a sample (step 32). With
+that, Phase 3 is done. Most of the remaining findings are fixed as well, nearly all checked by
+building only (step 33).
+Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is decided in part
+(fix here; reporting upstream is open). I8 is closed with no change (step 13; Bob agreed,
+2026-12-19).
 
 **Why:** Breadbox, Bob's Z80 emulator project, is to use five of these analysers (V6.0 boards
 with a Raspberry Pi Pico 2) to measure the timing of a Teensy 4.1's pins to within a few
@@ -443,6 +447,9 @@ matter for blast captures. For the other modes, measure them with the test sourc
 - **Signal Description Language:** F183-F189.
 - **Publishing:** F81, F190, F191.
 - **Legacy firmware and unbuilt files:** F192-F200.
+
+**Since then, most of these are fixed (2026-12-20, Decision 5):** see Phase 1, "Progress", step
+33, and each finding's note in Appendix A.
 
 ## Plan
 
@@ -1804,6 +1811,155 @@ matter for blast captures. For the other modes, measure them with the test sourc
       would save two system clocks (5 ns), the same on every channel, which matter only
       against outside time; history captures and trigger finding make the trigger's lag
       irrelevant; and the inputs, asynchronous to the analyser, would risk metastability.
+32. **I20, 2026-12-20: chained boards** (Phase 3; Bob's choice: first the stock chain, then
+    chained history captures).
+    - **The chain:** board 2 (serial B2EF93285374CF84, COM10) was brought up as board 1 was
+      (step 1's flashing; `la_harness status` 15 of 15, an idle soak of 300 and the fuzz
+      run). The V6.0 boards chain through their 3-pin headers, plugged together the same way
+      up (J1 female, J3 male in the KiCad files): pin 1 is the chain line, each board's GPIO0
+      (trigger out) and GPIO1 (trigger in) joined, with an 8.2k pull-down; the middle pin is
+      ground. Board 1 is the master.
+    - **The test signal, version 4** (`tools/teensy_signal`): signal bits 20-23 are copied onto
+      Teensy pins 6-9 (GPIO7 bits 10, 17, 16 and 11), in the same GPIO7 store as CH21-24, and
+      wired to board 2's inputs 1-4, one wire a pin. A copy is a store after bit 0, about 2.9
+      ns. `%TEMP%\la-tools\i20_wiring.py`: the 12 nibbles of each board, all right on both.
+      Computing the copies slowed the counter's steps, so that `i18_rle.py`'s 50 ns counter
+      repeated samples at 10 MS/s (step 33's regression); version 5 looks a step's bits up in
+      16-entry tables, and that case passed again, as did the wiring check.
+    - **(a) The stock chain, the driver's bugs** (`MultiAnalyzerDriver.cs`):
+      - F41: `CaptureSession.Clone` shared its channel array, so the per-device sessions
+        overwrote each other's channels; each clone now gets its own.
+      - F42: a device's result slot (`Tag`) was a count of the devices started, so a device
+        after an idle one took the idle one's slot and the capture never completed; it is now
+        the device's index.
+      - F46: the slave's offset was `TriggerDelays` (5 or 3 cycles), read as nanoseconds; it is
+        now the driver's `TriggerLagSamples`, step 31's fallback offset, the slave being
+        triggered by the master's trigger output as a stock device is by its input. The unused
+        `TriggerDelays` class is removed.
+      - F47: the offset is taken from the slave's post-trigger samples and added to its
+        pre-trigger samples; the shifted window is checked against the limits, and `GetLimits`
+        reserves the largest offset.
+      - F48: the check that refused fewer channels than devices is gone; a slave with no
+        channels is left idle. The master still needs one, being the one that triggers.
+      - F49: the version-mismatch message indexed `ConnectionStrings` by `Tag`, which is set
+        only by a capture; it now uses the loop's index.
+      - F56, F59, F65: `StopCapture` stops every device at once; `EnterBootloader` tries every
+        device; `capturing` is cleared before the handlers run. A failed device's status and
+        message are now passed on.
+    - **The slave's offset, measured** (`%TEMP%\la-tools\i20_offset.py`): the master takes a
+      Complex or Fast capture with the trigger found in its samples (step 29), the slave an
+      Edge capture on the chain line with no offset; k lines the slave's CH1 (bit 20's copy)
+      up with the master's CH21 (bit 20). Most frequent k, 20 pairs a setting: Complex 5 at
+      200 MS/s (42 of 80 in a longer run, the rest 4 and 6), 3 at 100, 2 at 50, 1 at 20 and
+      10, and 0 or 1 at 1 MS/s (11 against 9); Fast 4 at 200 (46 against 34 of 80), 2 at
+      100, 1 at 50, 20 and 10, 0 or 1 at 1 MS/s. `TriggerLagSamples` gives each of these
+      (Complex 5, 3, 2, 1, 1; Fast 4, 2, 1, 1, 1). The old offset gave 1 at 200 MS/s, about 4
+      samples wrong (computed, not run).
+    - **Checked through CLCapture** (`%TEMP%\la-tools\i20_clcapture.py`, `--chain`-style
+      comma-separated ports, Complex or Fast on CH1, channels 1, 21 and 25): CH25 against CH21
+      should line up, most often exactly and always within a sample.
+      - `--stock`, 15 captures a case: 11 of 12 passed; shifts within one sample everywhere,
+        the means between -0.4 and +0.13. The failure is Complex at 1 MS/s, where the offset
+        is a coin toss (above) and -1 or +1 came as often as 0. F48's cases (fewer channels
+        than devices, one channel on each) pass.
+      - With the Breadbox extensions (the master's trigger found in its samples), 10 a case:
+        10 of 12 passed. The master's CH1 rose on its trigger sample every time; what varies
+        is the slave's lag. Complex at 200 MS/s had one shift of +2 (the rest within one),
+        and Complex at 1 MS/s had -1 more often than 0 (6 of 10), the coin toss above. F48's
+        cases pass. A later run of 3 a case (step 33's regression) had 9 of 12, the
+        most-frequent test being noisy at 3, and another +2 at Complex 200 MS/s: 2 in 13 there,
+        where `i20_offset.py` saw only k 4-6 in 100. Not explained. For sample-exact chaining,
+        use (b).
+    - **(b) Chained history captures, protocol 6.** A history capture (I16) is triggered by
+      the device itself finding the trigger in its samples, so a slave must not wait on the
+      chain line: it would start its recording late. Instead every board records continuously
+      and the slave is told where the master triggered:
+      - **Firmware:** a history capture with an Edge trigger on channel index 24 (the chain
+        line, `MAX_CHANNELS`), rising, makes a passive slave: no trigger state machine, GPIO0
+        left an input. Every history capture reports in a 44-byte status block
+        (`triggerInputOffset`, protocol 6) how many samples after its trigger sample GPIO1
+        (the chain line) was first seen high, or -1. On the master that is its own trigger
+        output's rise; on a slave the master's, and its "trigger" is the end of its recording
+        (it stops on the rise, as with any Edge trigger, plus its post-trigger samples).
+      - **Driver** (`MultiAnalyzerDriver`): with the extensions, `SupportsHistory` when every
+        device speaks protocol 6. Slaves get 32 more pre-trigger samples
+        (`HistoryChainReserve`) and 2 more post-trigger samples, and each is cut to the
+        master's window at start = 32 + (slave's offset) - (master's offset) + late. The
+        combined status: CRCs ANDed, the worst overrun, the shortest valid history.
+        `GetHistoryLimits`, `GetHistoryMaxFrequency` and `GetHistoryMaxPostSamples` allow for
+        the reserve. CLCapture accepts `--history` on chained ports.
+      - **late:** the slave saw the chain line's rise about 2 ns later than the master
+        (`%TEMP%\la-tools\i20_swap.py`, which swaps master and slave: a bias in the
+        alignment changes sign, a skew between the Teensy's pins does not). At 200 MS/s +0.40
+        and -0.40 samples; at 400 MS/s 2.00 and 0.35 about the 1.16-sample gap between bits 0
+        and 20, 2.1 ns either way. The cause is not known: both boards read the same node.
+        `HistoryChainSlaveLateNs` = 2.0 is added, rounded to samples (late = round(2.0 ns ×
+        rate)); after it, 1.00 and 1.30 at 400 MS/s, a bias of 0.15 samples.
+      - **The end of a slave's recording:** at 10 and 1 MS/s some slave captures failed
+        "could not tell where the samples ended" (F2's check). The slave's 2 extra
+        post-trigger samples can outlast the master's chain pulse, so its last sample shows
+        the line low again. The firmware now steps back over trailing low samples (at most
+        the post-trigger length and the stop margin) on an external capture before it
+        requires the line high.
+      - **Checked** (`%TEMP%\la-tools\i20_history.py`, CLCapture `--history` on both boards,
+        Complex, Fast and Edge on CH1; 24 channels at 200, 100, 10 and 1 MS/s, CH25 against
+        CH21; 8 channels at 400 MS/s, CH25 against CH1 less the gap measured on board 1
+        alone; and the master's CH1 must rise on its trigger sample): before the end fix, 10
+        a case, 13 of 17 passed, the four failures that end check (Complex at 10 and 1 MS/s,
+        Fast and Edge at 1 MS/s); every alignment within a sample. After it, 10 a case: 17 of
+        17 passed. At 200 MS/s and below, 0 was the most frequent shift in every case and none
+        was more than one sample off; at 400 MS/s, -1 most often (right: the bit 0 to bit 20
+        gap board 1 measured alone), with -2 in 3 of 30 and 0 in 1. The master's CH1 rose on
+        its trigger sample in all 150 chained captures.
+33. **The rest of the findings, 2026-12-20** (Decision 5, decided in part: fix them here, the
+    off-path ones included). Each finding's note in Appendix A says what was done, and how it
+    was checked. In short:
+    - **How they were checked.** Most of these paths cannot be run here: no Pico W, Zero or
+      Pico 1 board, no WiFi set-up, and the GUI, TerminalCapture and the decoders were not run.
+      So nearly all of these fixes are checked by building only, and say so. Builds: the whole
+      solution in Debug (0 errors, 188 warnings) and CLCapture in Debug and Release (0 errors);
+      V2 firmware for the Pico 2, Pico, Zero, Pico W and Pico W with WiFi, and the legacy
+      firmware for the Pico and the Zero, all with no warnings (scratch builds in `%TEMP%`;
+      the W builds with cyw43-driver v1.0.4 and lwIP 2.2.0 downloaded to
+      `%TEMP%\la-tools\wifi-libs`, the SDK's submodules in `D:\RaspberryPi` being empty). The
+      Pico 2 firmware with these changes runs on both boards, and the hardware runs of steps
+      32 and 33 used it.
+    - **Regression on board 1 at protocol 6** (`%TEMP%\la-tools\regress_p6.sh`): `la_harness`
+      status and fuzz, all passed; `driver_test` 8 of 8; `clcapture_breadbox` 5 of 5;
+      `clcapture_history` 13 of 13; `vcd_test` 4 of 4; `stoptest` 10 rounds, no failures;
+      `clcapture_find` 28 of 28; `i15_clock` 17 of 17; `i17_test` 24 of 24; the unit tests, 64,
+      OK. `i18_rle` failed its counter case until the test signal's version 5 (step 32), then
+      passed. `i16_test_500.py` (updated: a rising edge on the trigger input is now a chained
+      slave's, so the refusal case is a falling edge, and the rising one is armed and
+      cancelled) 19 of 19. (`i16_test.py`, older than step 27's cap and the 500 ns steps,
+      fails as expected and is superseded.)
+    - **SharedDriver and CLCapture** (done here): F36, F50, F51 (the driver's part), F53, F54,
+      F56-F59, and F65 in part; F64 is left (it needs wider firmware timestamps).
+    - **Firmware V2** (done here): the main loop's WiFi items F23-F25, F28, F29, F31 (command
+      2) and F32; F27 in part (the reply follows the transport that started the capture);
+      F30; F35 in part; F10 for the Zero; F77; and the WiFi findings F82-F91 (F87 in part).
+      F12 is left (it is in the SDK's CYW43 driver).
+    - **Legacy firmware and unbuilt files** (done here): F192-F200. The legacy firmware's
+      tail index (F195) lost the last post-trigger sample: V2's programs and start formula
+      are the same, and its single subtraction is the tested one. F194's missing clobbers were
+      real: the Zero build kept a constant in r5, which the delay loop overwrote.
+    - **By agents, reviewed here by their reports and the builds:** TerminalCapture
+      F92-F111 (F110 in part), the GUI F112-F165 (F135 left, F163-F165 in part), the decoder
+      support F166-F182 (F177 left), the SDL F183-F189 (F184 and F189 in part, F185 left),
+      and publishing F81, F190 and F191. Two agents tried code in throwaway programs (the
+      SDL parser, the GUI's settings binder); the publish scripts were parsed, not run.
+    - **Changes a reader might not expect:** TerminalCapture's MainWindow.cs is now UTF-8 (it
+      was Windows-1252; F111 asks for it); the decoder log moved to
+      `%APPDATA%\LogicAnalyzer\PythonInitLog.txt` (F167); the GUI replaces its session when a
+      capture completes rather than when it starts (F120); the SDL parser now refuses a stray
+      `}` and non-ASCII strings (F188, F189).
+    - **Left for Bob:** F12, F64, F135, F177, F185; the parts left of F27, F35, F65, F87, F110,
+      F163-F165, F184 and F189 (each note says which). The agents also noticed bugs outside
+      the findings, not fixed: in the GUI, Delete's pre-trigger count after a first edit,
+      Insert at a region's exclusive end, the Bootloader icons after success; in the
+      decoders, a cleared number box, the unnamed annotation row's index, unmapped child
+      channels; in TerminalCapture, `_isCapturing` never set, New/Open/Configure discarding
+      an unsaved capture, and `ReadLimits` leaking the driver if GetDeviceInfo throws.
 
 **Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
 repository must not build with files from the Breadbox repository. Today it does, in three
@@ -1834,6 +1990,8 @@ places:
 
 The findings off the timing work's path: WiFi, GUI, TerminalCapture, SDL, publishing and the
 legacy firmware. Fix them here, or offer them upstream (Decision 5).
+- **Done for the most part, 2026-12-20:** fixed here, nearly all checked by building only
+  (Phase 1, "Progress", step 33). Offering them upstream is still open.
 
 ## Decisions for Bob
 
@@ -1859,6 +2017,11 @@ legacy firmware. Fix them here, or offer them upstream (Decision 5).
    - **Decided, 2026-12-19:** the second Teensy, when Phase 0 reaches that step.
 5. **The rest of the findings:** fix them here, leave them, or report them upstream
    (gusmanb/logicanalyzer)? Reporting upstream is public, so it is Bob's call.
+   - **Decided in part, 2026-12-20:** fix here as many of the remaining findings as can
+     reasonably be done, the off-path ones included (Bob, once I20 is done). Reporting
+     upstream is not decided.
+   - **Done for the most part, 2026-12-20:** Phase 1, "Progress", step 33, and each finding's
+     note in Appendix A.
 6. **The version string:** what our firmware calls itself. The driver needs V6_0 or later, and
    MultiAnalyzerDriver needs every board to report the same version.
    - **Decided, 2026-12-19:** `BREADBOX`, between the board name and the version:
@@ -2027,6 +2190,11 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Zero board, Complex trigger, channel 20 driven by a clock: the trace is flat 0.
 
+  *Fixed 2026-12-20, built for the Zero but not run on one* (Phase 1, "Progress", step 33):
+  where INPUT_PIN_BASE is 0, the Complex and Fast programs are loaded with their 29-pin reads
+  widened to 30 (`addTriggeredCaptureProgram`, by `pio_encode_in`), and the autopush with them.
+  Other boards' programs are unchanged (in the Pico 2 image the substitution compiles away).
+
 - **F11** (bug; cross-checked)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.pio:25`
 
@@ -2052,6 +2220,11 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, few-cycle window: CYW43's SM is switched off mid-transfer and core 1
   waits forever (WiFi and LED die), or the capture SM's enable is lost.
+
+  *Not fixed, 2026-12-20* (Phase 1, "Progress", step 33): CYW43's read-modify-write of
+  `pio1->ctrl` is in the SDK's driver, so the capture side alone cannot close the window, and
+  the capture state machines are on PIO1 because PIO0 holds the trigger programs. Needs a Pico
+  W to work on.
 
 - **F13** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:1088`
@@ -2213,6 +2386,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   irq_set_exclusive_handler hard_asserts. With the same type, every repeat leaks an SM and DMA
   channels until the claims panic.
 
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): a capture request while
+  one runs gets CAPTURE_ERROR.
+
 - **F24** (bug; security)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:310`
 
@@ -2223,6 +2399,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A LAN client sends a settings frame, or just 55 AA 02 AA 55 (stale bytes): the
   device stores the new settings and moves to the network the sender chose.
 
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): command 2 is refused
+  from WiFi.
+
 - **F25** (bug; security)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:367`
 
@@ -2231,6 +2410,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* A TCP client sends 55 AA 04 AA 55: the device runs reset_usb_boot and leaves the
   network.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): command 4 is refused
+  from WiFi.
 
 - **F26** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:215`
@@ -2260,6 +2442,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A WiFi client connects while a USB capture waits for its trigger: the samples go
   to the socket and the USB host blocks forever.
 
+  *Fixed in part, 2026-12-20, built but not run* (Phase 1, "Progress", step 33): the capture's
+  reply goes to the transport that started it (`captureFromUSB`), and so does a cancel. One
+  parser per transport, and refusing the other transport during a session, are not done.
+
 - **F28** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:336`
 
@@ -2272,6 +2458,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A WiFi client sends valid settings: no reply arrives, and the device stays without
   an AP until reset.
 
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): SETTINGS_SAVED is sent
+  before CONFIG_RECEIVED is queued.
+
 - **F29** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:320`
 
@@ -2282,6 +2471,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, depends on the stack contents in a given build: every save stores a
   checksum that never validates, so the device stays in WAITING_SETTINGS across reboots.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): the settings struct is
+  zeroed before the checksum is summed.
 
 - **F30** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:563`
@@ -2294,6 +2486,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible: a slow or warm chip gives sporadic hard faults, hangs or corrupted
   samples in long captures.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): non-turbo builds call
+  `vreg_set_voltage(VREG_VOLTAGE_1_15)` and wait 1 ms before raising the clock. The Pico 2 runs
+  turbo, which already sets its voltage.
 
 - **F31** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:269`
@@ -2308,6 +2504,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Reproduced on board 1, and fixed for every command but the WiFi-only command 2, 2026-12-19*
   (Phase 1, "Progress", step 4).
 
+  *Fixed for command 2, 2026-12-20* (Phase 1, "Progress", step 33): its frame must be 5 +
+  sizeof(WIFI_SETTINGS_REQUEST) = 116 bytes. (Command 1 was fixed in step 4.)
+
 - **F32** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:314`
 
@@ -2319,6 +2518,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* A 64-hex-digit PSK set from TerminalCapture: the device reports SETTINGS_SAVED and
   never joins.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): the strings are
+  terminated, and port 0 is refused; the driver checks lengths and port too (F36).
 
 - **F33** (bug; cross-checked)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:312`
@@ -2366,6 +2568,15 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* A crafted loopCount of 255 over USB announces 1 stamp and sends none.
 
+  *Fixed in part, 2026-12-20, built but not run* (Phase 1, "Progress", step 33):
+  `event_has_events` compares with `queue_is_empty`; the getVsysState declaration is gone;
+  `cyw43_arch_init`'s result is checked (the Pico W's LED calls are skipped without it, and the
+  WiFi core reports ready and then ignores events); the protocol comments and
+  LogicAnalyzer_Structs.h's trigger types are corrected; the WS2812 asm declares its clobbers
+  (F194). Left: the stamp condition, which the driver and stock hosts expect as it is; the
+  WS2812's interrupts; and getPowerStatus, whose masking guards GPIO29, which the CYW43 shares,
+  and which cannot be tried without a Pico W.
+
 ### Host: SharedDriver
 
 - **F36** (bug; security; also first review #7)
@@ -2380,6 +2591,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Address '192.168.100.100:4045' passes the regex: Port becomes 0x3430 and 4 bytes
   are written past the struct on the stack.
+
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): SendNetworkConfig refuses null strings,
+  lengths over 32, 63 and 15, characters above 0x7F, and addresses that are not four decimal
+  octets of at most 255.
 
 - **F37** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:781`
@@ -2453,6 +2668,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   longer reach the waveform or export. TerminalCapture: Save settings, then Save capture: 'No
   capture is available'.
 
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 32): the clone gets its own channel array.
+
 - **F42** (bug)
   `Software/LogicAnalyzer/SharedDriver/MultiAnalyzerDriver.cs:225`
 
@@ -2462,6 +2679,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Three devices with channels 1, 2 and 49: device 2 fills slot 1, slot 2 never
   completes, and the capture hangs until Abort.
+
+  *Fixed 2026-12-20, and run on two chained boards* (Phase 1, "Progress", step 32): a device's
+  slot is its index.
 
 - **F43** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:489`
@@ -2518,6 +2738,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Two Picos at 100 MHz with a Complex trigger: master offset 5, slaves 1, a 40 ns
   skew.
 
+  *Fixed 2026-12-20, and measured on two chained boards* (Phase 1, "Progress", step 32): the
+  slave's offset is `TriggerLagSamples`, step 31's fallback offset, which matches the measured
+  lag at every rate.
+
 - **F47** (bug)
   `Software/LogicAnalyzer/SharedDriver/MultiAnalyzerDriver.cs:219`
 
@@ -2528,6 +2752,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Two Picos, Complex trigger above 40 MHz, pre 13107 (the dialog maximum): the slave
   gets 13108 and returns BadParams.
 
+  *Fixed 2026-12-20, and run on two chained boards* (Phase 1, "Progress", step 32): the shifted
+  window is checked, and `GetLimits` reserves room for it.
+
 - **F48** (bug)
   `Software/LogicAnalyzer/SharedDriver/MultiAnalyzerDriver.cs:177`
 
@@ -2537,6 +2764,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Two devices, capture only channel 1: BadParams.
 
+  *Fixed 2026-12-20, and run on two chained boards* (Phase 1, "Progress", step 32): the check
+  is gone; an idle slave is left idle.
+
 - **F49** (bug)
   `Software/LogicAnalyzer/SharedDriver/MultiAnalyzerDriver.cs:125`
 
@@ -2545,6 +2775,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   only in StartCapture. Fix: use the loop index.
 
   *Failure:* Devices at V6_0 and V6_1: 'Cannot connect to device: (Object reference not set…)'.
+
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 32): the message uses the loop's index.
 
 - **F50** (bug)
   `Software/LogicAnalyzer/SharedDriver/EmulatedAnalyzerDriver.cs:24`
@@ -2556,6 +2788,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Connect a device, open a .lac, click the info icon: the process terminates.
 
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): the emulator's BlastFrequency returns 0.
+  Hiding the icon is the GUI's (F163).
+
 - **F51** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:738`
 
@@ -2566,6 +2801,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* After ~200 captures on one WiFi connection, the device's receive window closes and
   the next power poll hangs the window.
+
+  *Fixed in the driver, 2026-12-20* (Phase 1, "Progress", step 33): GetVoltageStatus reads with
+  the reply timeout and returns null on a timeout or a closed connection. It still runs on the
+  GUI's thread (F160).
 
 - **F52** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:92`
@@ -2589,6 +2828,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* /dev/serial/by-path/pci-0000:00:14.0-usb-0:1:1.0 gives 'Specified address/port is
   invalid'.
 
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): a connection string is a network address
+  only if it matches `^(address):(port)$`.
+
 - **F54** (bug; also first review #14)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:700`
 
@@ -2597,6 +2839,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   UTF-8 with byte-length checks, or reject non-ASCII.
 
   *Failure:* The SSID Café is stored as Caf?, and the device never joins.
+
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): non-ASCII characters are refused, in the
+  driver and in CLCapture.
 
 - **F55** (bug; also first review #18)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:571`
@@ -2622,6 +2867,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Aborting a 4-device capture freezes the window for about 8 s.
 
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): the devices are stopped in parallel. The
+  GUI's call stays on its thread.
+
 - **F57** (bug)
   `Software/LogicAnalyzer/SharedDriver/DeviceDetector.cs:59`
 
@@ -2629,6 +2877,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   dotted paths such as 1-1.2. Fix: accept dotted port paths.
 
   *Failure:* A Pico behind a hub: 'No devices detected'.
+
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): dotted port paths are accepted
+  (`^[0-9]+-[0-9]+(\.[0-9]+)*$`).
 
 - **F58** (bug)
   `Software/LogicAnalyzer/SharedDriver/AnalyzerChannel.cs:21`
@@ -2639,6 +2890,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* After Reset, the decoder channel lists contain blank items.
 
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): a blank name falls back to the channel
+  number.
+
 - **F59** (bug)
   `Software/LogicAnalyzer/SharedDriver/MultiAnalyzerDriver.cs:336`
 
@@ -2646,6 +2900,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   leaving the set split between BOOTSEL and running devices. Fix: try every device.
 
   *Failure:* Device 2 of 3 doesn't answer: device 1 is in BOOTSEL and device 3 is not.
+
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): every device is tried.
 
 - **F60** (bug; cross-checked)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:95`
@@ -2696,6 +2952,7 @@ Numbered F1-F200, grouped by area, bugs before nits.
   `LogicAnalyzerDriver` now offsets by the measured lags, 4.6 periods of `MaxFrequency` for
   Complex and 3.2 for Fast, which gives the most frequent trigger sample at every rate
   measured. `MultiAnalyzerDriver` still uses `CaptureModes.cs`'s `TriggerDelays` (I20, F46).
+  *Since step 32 (2026-12-20)* it uses the same offset, and `TriggerDelays` is removed.
 
 - **F63** (bug)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:655`
@@ -2723,6 +2980,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* `-b 3 -m` with trigger events 30 s apart on a 200 MHz (non-turbo) device reports
   the 30 s gap as about 8.5 s in `_bursts.csv`, and exits 0.
 
+  *Not fixed, 2026-12-20* (Phase 1, "Progress", step 33): it needs wider timestamps from the
+  firmware, a protocol change.
+
 - **F65** (nit)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:469`
 
@@ -2742,6 +3002,12 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* A burst gap that spans a counter wrap is 5 ns short, and a library user who
   restarts a capture inside CaptureCompleted gets Busy.
+
+  *Fixed in part, 2026-12-20* (Phase 1, "Progress", step 33): `capturing` is cleared before the
+  handlers in both drivers; the rollover adds 2^32; ArgumentNullException names its parameter;
+  DeviceDetector disposes its registry keys. Left: MinFrequency, because history and blast
+  captures take one PIO cycle a sample, so their lowest rate is twice the others', and the
+  driver has one MinFrequency for all; and the '0Hz' display, which is the GUI's.
 
 ### Host: CLCapture
 
@@ -2781,6 +3047,11 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Device address '1.2.3.4:5000': the device reports SETTINGS_SAVED, then comes up
   unreachable.
+
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): CLCapture's patterns are anchored and
+  range-checked; the GUI's two dialogs share one check (address of four decimal octets, port
+  1-65535, and the Port box used); TerminalCapture checks address and port; the firmware's part
+  is F87.
 
 - **F69** (bug; cross-checked; first review only, #4)
   `Software/LogicAnalyzer/CLCapture/Program.cs:129`
@@ -2916,6 +3187,11 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A WiFi build with an unreachable saved AP, used over USB: a status line about
   every 10 s lands inside ID replies or sample data.
 
+  *Fixed 2026-12-20, built* (Phase 1, "Progress", step 33): W builds stay Debug but define
+  NDEBUG, and set TinyUSB's `LOG` to 0. In the image, 'connect status' and TinyUSB's 'ASSERT
+  FAILED' are gone; CYW43's unconditional `[CYW43]` warnings (error paths only) remain, as in
+  any build.
+
 - **F78** (bug)
   `Firmware/LogicAnalyzer_V2/CMakeLists.txt:22`
 
@@ -2923,6 +3199,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   the VS Code Pico extension. Fix: add OPTIONAL, or guard the include with if(EXISTS).
 
   *Failure:* Configuring against a plain pico-sdk fails with a fatal include error.
+
+  *Fixed 2026-12-19* (Phase 0, step 1).
 
 - **F79** (bug)
   `Firmware/LogicAnalyzer_V2/CMakeLists.txt:32`
@@ -2933,6 +3211,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Reconfigure a BUILD_PICO folder as BUILD_PICO_W: it still builds for pico.
 
+  *Fixed 2026-12-19* (Phase 0, step 1).
+
 - **F80** (bug)
   `Firmware/LogicAnalyzer_V2/CMakeLists.txt:51`
 
@@ -2941,6 +3221,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   LogicAnalyzer.c:559). Fix: forbid this combination, or raise the divider.
 
   *Failure:* A DEBUG_BUILD image runs its flash far above rating (not tested on hardware).
+
+  *Fixed 2026-12-19* (Phase 0, step 1): the combination now stops at configure.
 
 - **F81** (bug)
   `Firmware/LogicAnalyzer_V2/publish.ps1:2`
@@ -2952,6 +3234,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Run from the repository root: it wipes that folder's publish and build
   directories, and a failed build still exits 0.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the
+  parameter is optional, paths are relative to `$PSScriptRoot`, and a failed configure or
+  build, or a missing .uf2, exits 1. The script was parsed, not run.
 
 ### Firmware V2: WiFi (Pico W builds only)
 
@@ -2966,6 +3252,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A client vanishes mid-transfer, or a DHCP renewal aborts it: the pcb is freed
   twice, which corrupts the memp pool and leads to later crashes or hangs.
 
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): serverError only
+  forgets the client and reports the disconnect.
+
 - **F83** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:101`
 
@@ -2979,6 +3268,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Close the host mid-transfer of any capture over ~0.5 KB: core 1 blocks in
   event_push, then core 0 blocks too, until power-cycled.
 
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): sendData skips a
+  missing client; core 0 queues data with a try-push and drains the WiFi core's events while it
+  waits, and stops sending when the client goes.
+
 - **F84** (bug; security)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:131`
 
@@ -2990,6 +3283,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* The host closes the device five times: new SYNs are dropped, and after a settings
   change tcp_new returns NULL, so the server never restarts.
 
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): the receive callback
+  returns ERR_OK after closing, or ERR_ABRT after an abort.
+
 - **F85** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:148`
 
@@ -2999,6 +3295,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* One GUI WiFi session, ~200 captures: the next request is never delivered, and the
   GUI's infinite-timeout power poll then hangs the UI.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): `tcp_recved` is called
+  for each received pbuf.
 
 - **F86** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:156`
@@ -3010,6 +3309,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* The host's network drops without FIN/RST: every reconnect gets ERR_VAL until the
   device is reset.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): accepted clients get
+  keepalive (10 s idle, 3 s interval, 4 probes).
 
 - **F87** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:194`
@@ -3023,6 +3325,11 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Configure 192.168.1.50 on a DHCP network: the first lease renewal moves the device
   back to the DHCP address and drops the client.
 
+  *Fixed in part, 2026-12-20, built but not run* (Phase 1, "Progress", step 33): DHCP is
+  stopped and the static address set with the lease's mask and gateway; an address that does
+  not parse keeps the lease. Networks with no DHCP server still never connect (the join waits
+  for a lease).
+
 - **F88** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:187`
 
@@ -3032,6 +3339,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* If r0 is 0 every client is refused (plausible). After the pcb pool is exhausted,
   the server never restarts after a settings change.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): tryStartServer returns
+  true on success, checks `tcp_new`, and closes the pcb on failure.
 
 - **F89** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:191`
@@ -3043,6 +3353,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A W unit away from its AP, used over USB while capturing: commands and cancels are
   delayed by seconds.
 
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): the LED's events are
+  try-pushed and dropped when the queue is full.
+
 - **F90** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:254`
 
@@ -3051,6 +3364,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: power-cycle the AP and the device stays unreachable
   until reset.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): the link is checked
+  every second, and a dropped link rejoins.
 
 - **F91** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:99`
@@ -3061,6 +3377,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* WiFi replies arrive up to 0.5 s late (confirmed); dropping the client on ERR_MEM
   is plausible.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): ERR_MEM is retried, and
+  `tcp_output` is called after writing.
 
 ### Host: TerminalCapture
 
@@ -3075,6 +3394,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Pick a port that isn't an analyzer: the constructor throws and TerminalCapture
   exits.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): errors from
+  connecting to sending are shown; the access point string splits at the first ':', and port 0
+  is refused.
+
 - **F93** (bug)
   `Software/LogicAnalyzer/TerminalCapture/Dialogs/CaptureDialog.cs:31`
 
@@ -3084,6 +3407,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Start a capture, press Esc, let it trigger: TerminalCapture quits, and the port
   stays open until then.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): closing the
+  dialog (Cancel or Esc) stops the capture and disposes the driver.
 
 - **F94** (bug)
   `Software/LogicAnalyzer/TerminalCapture/Dialogs/CaptureDialog.cs:48`
@@ -3095,6 +3421,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A Fast trigger on channel 6, which the driver rejects: the dialog spins forever,
   and the headless run never exits.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33):
+  StartCapture's error is shown (headless: printed, exit 1), and the driver disposed.
+
 - **F95** (bug)
   `Software/LogicAnalyzer/TerminalCapture/Dialogs/CaptureDialog.cs:54`
 
@@ -3104,6 +3433,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Pull the cable mid-transfer: 'Capture has completed successfully.'; headless exits
   0 having written nothing.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the dialog
+  records the capture's success and error; a failed capture or save exits 1 headless.
 
 - **F96** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/ConfigurationWizard.cs:88`
@@ -3116,6 +3448,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Choose a blast rate, finish the wizard, capture: BadParams, and the dialog then
   hangs.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): blast
+  forces pre-trigger samples to 0 and the rate to the blast rate.
+
 - **F97** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/BasicParametersStep.cs:194`
 
@@ -3127,6 +3462,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Enter a blast rate, Next, Back, enter 10 MHz, Finish: the configuration is still
   Blast and fails with BadParams.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): a rate that
+  is not blast-only re-enables the trigger types.
+
 - **F98** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/ConfigurationWizard.cs:86`
 
@@ -3136,6 +3474,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Edit a configuration with 5 measured bursts: the next capture is a single burst.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the wizard
+  copies bursts and Measure both ways, as the GUI does.
+
 - **F99** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/ConfigurationWizard.cs:52`
 
@@ -3143,6 +3484,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   is never initialised from the session (52-57). Fix: set Fast from TriggerType.
 
   *Failure:* Load a Fast configuration, Configure, Finish: the trigger type is now Complex.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the Fast
+  box is set from the trigger type.
 
 - **F100** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/BasicParametersStep.cs:106`
@@ -3153,6 +3497,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* 1000 Hz on a 100 MHz device (minimum ~3 kHz): BadParams at capture time, then the
   dialog hangs.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): rates below
+  the driver's minimum are refused (its formula copied, since AnalyzerDeviceInfo has no
+  MinFrequency).
+
 - **F101** (bug)
   `Software/LogicAnalyzer/TerminalCapture/Dialogs/DeviceSelectorDialog.cs:33`
 
@@ -3162,6 +3510,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Highlight COM5 and press Esc: a capture starts on COM5.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): only Ok
+  sets the selected device.
+
 - **F102** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/ConfigurationWizard.cs:70`
 
@@ -3170,6 +3521,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   in the Back handler.
 
   *Failure:* Next, Back, Next: the last Next does nothing.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the flag is
+  cleared when a step change succeeds (Terminal.Gui 2.0.0's Back marks its Accept handled).
 
 - **F103** (bug)
   `Software/LogicAnalyzer/TerminalCapture/Dialogs/CaptureDialog.cs:52`
@@ -3182,6 +3536,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Capture with an immediate trigger and don't touch the keyboard: the dialog stays
   up indefinitely.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the result
+  and RequestStop(this) are marshalled to the UI thread.
+
 - **F104** (bug)
   `Software/LogicAnalyzer/TerminalCapture/MainWindow.cs:167`
 
@@ -3189,6 +3546,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   assigned before the null check (167). Fix: load into a local variable.
 
   *Failure:* With an unsaved capture, open a damaged .tcs: the capture is lost.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): a file
+  replaces the session only once it has loaded.
 
 - **F105** (bug)
   `Software/LogicAnalyzer/TerminalCapture/Classes/FileOperations.cs:23`
@@ -3198,6 +3558,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Open CAPTURE.LAC: it fails to load, and the current session is discarded as well.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the
+  extension check ignores case.
+
 - **F106** (bug)
   `Software/LogicAnalyzer/TerminalCapture/MainWindow.cs:120`
 
@@ -3206,6 +3569,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   Fix: use dialog.FileName.
 
   *Failure:* Type cap.lac in the save dialog: 'Could not save the capture.'
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): saving uses
+  the dialog's FileName.
 
 - **F107** (bug)
   `Software/LogicAnalyzer/TerminalCapture/Program.cs:92`
@@ -3217,6 +3583,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Any menu-action exception: the shell is left in alternate-screen mode, and the
   exit code is 0.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the result
+  is returned, and Shutdown runs in a finally.
+
 - **F108** (bug)
   `Software/LogicAnalyzer/TerminalCapture/Program.cs:62`
 
@@ -3227,6 +3596,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Plausible: Ctrl+C a waiting capture: the exit code is sometimes 0, or a double
   SetResult throws.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): Ctrl+C
+  stops the capture and exits 1.
+
 - **F109** (bug)
   `Software/LogicAnalyzer/TerminalCapture/MainWindow.cs:22`
 
@@ -3234,6 +3606,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   Closing handler, 22-73). Fix: confirm when there is unsaved data.
 
   *Failure:* Capture, then press Esc: the app exits and the capture is gone.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): quitting
+  with an unsaved capture asks first. New, Open and Configure still do not.
 
 - **F110** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/ConfigurationWizard.cs:91`
@@ -3245,6 +3620,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Open a GUI .lac with named channels and regions, change the rate, capture, save:
   names, colours and regions are lost.
+
+  *Fixed in part, 2026-12-20, by an agent, built but not run* (Phase 1, "Progress", step 33):
+  channels keep their names, colours, hidden flags and order. Regions are not kept:
+  SampleRegion is a GUI type, and keeping them is a design choice.
 
 - **F111** (nit)
   `Software/LogicAnalyzer/TerminalCapture/Dialogs/DeviceInfoDialog.cs:23`
@@ -3263,6 +3642,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Device info shows LOGICANALYZER_PICO_V6_0, and failures show no reason.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): all five
+  items; MainWindow.cs is now UTF-8 (converted from Windows-1252).
+
 ### Host: GUI
 
 - **F112** (bug)
@@ -3275,6 +3657,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Close the app while waiting for a trigger, restart and connect: the handshake
   times out until the device is power-cycled.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): closing the
+  window disposes the driver, which cancels an armed capture (F37).
+
 - **F113** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:896`
 
@@ -3285,6 +3670,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Start the app and left-click the ruler: NullReferenceException, and the process
   terminates.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the edit
+  commands return when there is no session.
 
 - **F114** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:872`
@@ -3297,6 +3685,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Pre 100, Post 1000, 2 bursts; delete 10 samples: 2089 samples against a
   TotalSamples of 4078, an IndexOutOfRange, and the process terminates.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): every edit
+  resets the loop count and clears the bursts.
+
 - **F115** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/CreateSamplesDialog.axaml.cs:63`
 
@@ -3306,6 +3697,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Insert (default 10 samples) into an 11+ channel capture with generators on
   channels 1-10, then Accept: IndexOutOfRange, and the process terminates.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): one array
+  per channel; New takes its count from the session.
 
 - **F116** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:195`
@@ -3318,6 +3712,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Click the bootloader icon, click Close device, then Yes: NullReferenceException in
   async void, and the process terminates.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): message
+  boxes are modal to their window; Bootloader re-checks the driver after confirming.
+
 - **F117** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/SampleViewer.axaml.cs:58`
 
@@ -3327,6 +3724,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* With 8+ channels, press on the waveform and drag one channel height up onto the
   ruler: IndexOutOfRange, and the process terminates.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F118** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/AnnotationViewer.axaml.cs:63`
 
@@ -3335,6 +3734,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* With decoded annotations, drag 24 px upward from the strip: IndexOutOfRange, and
   the process terminates.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F119** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:758`
@@ -3348,6 +3749,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Copy from 8 channels, capture 16, Paste: InvalidOperationException after channels
   0-7 were modified, and the process terminates.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): Copy keeps
+  a copy keyed by channel number; Paste matches by number and refuses a missing channel; a new
+  session clears it.
+
 - **F120** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1342`
 
@@ -3357,6 +3762,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Unplug the device, click Capture, then Copy and Paste: ArgumentNullException in
   async void, and the process terminates.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the session
+  is replaced when the capture completes, not when it starts.
 
 - **F121** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/NetworkSettingsDialog.axaml.cs:48`
@@ -3368,6 +3776,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Network settings: fill SSID and password, leave the address empty, Accept:
   ArgumentNullException, and the process terminates.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F122** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/ShiftChannelsDialog.axaml.cs:51`
 
@@ -3377,6 +3787,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Shift channels: clear the amount and Accept: InvalidOperationException in async
   void, and the process terminates.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): a cleared
+  number box is invalid input.
 
 - **F123** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/CreateSamplesDialog.axaml.cs:107`
@@ -3389,6 +3802,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* After a capture that fills the buffer, Insert and Accept: new byte[0][] throws
   IndexOutOfRange, and the process terminates.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the
+  generators get the clamped count; Accept checks the range; Insert into a full buffer is
+  refused.
+
 - **F124** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/SignalComposerDialog.axaml.cs:197`
 
@@ -3398,6 +3815,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Save over a read-only .sdl: UnauthorizedAccessException, and the process
   terminates.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F125** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/CaptureDialog.axaml.cs:571`
@@ -3409,6 +3828,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Run from a read-only folder and Accept a capture: UnauthorizedAccessException, and
   the process terminates.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the stray
+  file write is removed.
+
 - **F126** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:932`
 
@@ -3418,6 +3840,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Connect a WiFi unit over USB, unplug it, then Accept network settings: the process
   terminates.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F127** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/MultiComposeDialog.axaml.cs:76`
@@ -3430,6 +3854,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Select a device, unplug it, click Cancel: after a 10 s freeze the process
   terminates.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): StopBlink
+  failures are caught, and a failed Blink disposes the driver. The 10 s wait on an unplugged
+  device remains.
+
 - **F128** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1456`
 
@@ -3439,6 +3867,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Capture 3 measured bursts, Save, reopen: an 'Unhandled exception' box and a
   half-loaded window.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): Save uses
+  the session's own pre-trigger and loop counts.
 
 - **F129** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1455`
@@ -3450,6 +3881,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Pre 512, Post 1024, delete 10 samples, Save, reopen: the last 512 samples and the
   trigger position are lost.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): as F128.
+
 - **F130** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:801`
 
@@ -3458,6 +3891,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   Count).
 
   *Failure:* Select 10 samples and Delete: 11 are removed, and later regions end up off by one.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F131** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:775`
@@ -3469,6 +3904,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Total 1536, select 1500-1600 and Delete: Post becomes 923, and 65 samples drop out
   of view and export.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): both ends
+  of the selection are checked.
 
 - **F132** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:832`
@@ -3482,6 +3920,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Region [100,200): select 100-200 and Delete: a 1-sample region with its label is
   left at sample 99.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): regions use
+  the exclusive end and shrink by the count removed.
+
 - **F133** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1390`
 
@@ -3492,6 +3933,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Start a capture, open a .lac, let the trigger fire: the file's regions vanish and
   the capture is lost.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F134** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1001`
@@ -3504,6 +3947,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Unplug the device mid-capture: Capture, Repeat and Open stay disabled until Abort
   is pressed.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F135** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:627`
 
@@ -3513,6 +3958,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Connect on COM5, open a file, click Capture: it fails; after Close, COM5 can't be
   reopened until GC.
+
+  *Not fixed, 2026-12-20* (Phase 1, "Progress", step 33): closing the device on Open or New, or
+  keeping the emulator apart from the connected driver, is a design choice for Bob.
 
 - **F136** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:600`
@@ -3524,6 +3972,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Capture measured bursts, then open another .lac: the old burst lines appear, and
   Save corrupts its LoopCount.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F137** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1483`
 
@@ -3534,6 +3984,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Open a .lac with no Settings, then click the ruler: NullReferenceException, and
   the process terminates.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F138** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1485`
 
@@ -3542,6 +3994,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   catch hides the failure. Fix: restore the fallback.
 
   *Failure:* Open a V3.5 file: nothing loads and no error is shown; V5.1 opens it.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the V3.x
+  fallback is restored from `02a6aab^`; not tried on a V3 file.
 
 - **F139** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/ChannelViewer.axaml.cs:48`
@@ -3554,6 +4009,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Hide channel 3, then Repeat: 8 labels for 7 traces, misaligned from channel 3
   down.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F140** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:871`
 
@@ -3563,6 +4020,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Pre 1000/Post 10000, delete ~5000 post samples, Repeat: the device captures
   1000+5000 without notice.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): Repeat
+  restores each session's own pre, post and loop counts.
 
 - **F141** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:876`
@@ -3574,6 +4034,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Marker at 5000, delete 1000-1999, Shift+click at 6000: Measure, Copy or Delete act
   on the wrong span.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F142** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:869`
 
@@ -3583,6 +4045,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Delete 1000 samples: the totals, tooltips and annotations still reflect the
   pre-edit data.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F143** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:960`
@@ -3595,6 +4059,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Capture channels 3 and 7: the headers say Channel 1 and 2 while the screen says 4
   and 8; a name containing a comma shifts every column.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the GUI's
+  part (headers by channel number + 1, quoted names, the writer disposed).
+
 - **F144** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:173`
 
@@ -3605,6 +4072,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Click Forget during an armed capture: the units stay armed (USB units then
   desync), and Open stays disabled until Abort.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F145** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1094`
 
@@ -3613,6 +4082,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Unplug mid-capture: two error boxes appear, and every successful capture is
   processed twice.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F146** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/LogicAnalyzer.csproj:65`
@@ -3623,6 +4094,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Run from Visual Studio with Python installed: no decoders.
 
+  *Fixed 2026-12-20 by an agent* (Phase 1, "Progress", step 33): a build target copies the
+  decoders (133 entries in bin\Debug).
+
 - **F147** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/AnnotationViewer.axaml.cs:92`
 
@@ -3630,6 +4104,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   continues to the next group with the same row index (92-96). Fix: stop at the hovered group.
 
   *Failure:* Hover decoder A's row where only B has a segment: B's text is shown.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F148** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/ChannelMeasures.axaml.cs:73`
@@ -3639,6 +4115,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* A 10/10 square wave measured mid-high to mid-high: average width 7.5, frequency
   f/17.5.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the clipped
+  first and last runs are ignored, which changes the pulse counts shown.
 
 - **F149** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/SampleMarker.axaml.cs:483`
@@ -3650,6 +4129,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* With A=[10,20] and B=[20,30], right-click column 20 and choose Delete region: A is
   deleted.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F150** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Extensions/WindowExtensions.cs:83`
 
@@ -3660,6 +4141,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Close the bootloader confirm with X: the device reboots into BOOTSEL.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F151** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/CaptureDialog.axaml.cs:370`
 
@@ -3669,6 +4152,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Capture at 200 MHz, then connect a 100 MHz Pico: 'Jitter: ∞%', and Accept fails.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F152** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/CaptureDialog.axaml.cs:517`
 
@@ -3677,6 +4162,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* First channel 16 with pattern '01': the dialog accepts it, and the capture fails
   with a generic error.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F153** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Classes/PersistableWindowBase.cs:27`
@@ -3688,6 +4175,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Open the Signal Composer: the editor is not focused, and Opened handlers never
   run.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F154** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/ShiftChannelsDialog.axaml.cs:87`
 
@@ -3695,6 +4184,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   relative to the scrolled panel (82, 87, 101, 103). Fix: hit-test with TranslatePoint.
 
   *Failure:* With 12+ channels, scroll down and Ctrl-drag: other items toggle.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F155** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Extensions/WindowExtensions.cs:109`
@@ -3706,6 +4197,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Close the main window from the taskbar while minimized: the next launch restores
   it off-screen.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F156** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/ShiftChannelsDialog.axaml.cs:71`
 
@@ -3715,6 +4208,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* In a 4-sample session, Low/High shifts produce a 10-sample array.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F157** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/AboutDialog.axaml.cs:59`
 
@@ -3723,6 +4218,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Fedora: clicking a link shows 'Cannot start the default browser'.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F158** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1093`
 
@@ -3730,6 +4227,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   stale while idle. Fix: re-arm the timer in its callback.
 
   *Failure:* An idle WiFi unit shows its voltage from 30 s after connecting, indefinitely.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F159** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1190`
@@ -3741,6 +4240,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* A failed known-set connect, then Forget with another device connected: that device
   is closed.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F160** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1117`
 
@@ -3750,6 +4251,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Plausible, not reproduced: an IOException in async void after connecting ends the
   process.
 
+  *Fixed 2026-12-20 by F51* (Phase 1, "Progress", step 33): GetVoltageStatus no longer throws.
+
 - **F161** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/AnnotationViewer.axaml.cs:76`
 
@@ -3758,6 +4261,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   the list length.
 
   *Failure:* Plausible: a decoder emits an empty value list; hovering it ends the process.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F162** (bug; security)
   `Software/LogicAnalyzer/LogicAnalyzer/Classes/AppSettingsManager.cs:14`
@@ -3769,6 +4274,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible: whoever can write the user's settings file gets arbitrary types
   constructed; the shipped sample's 'Avalonia.Visuals' names already fail to load.
+
+  *Fixed 2026-12-20 by an agent* (Phase 1, "Progress", step 33): an allow-list binder; known
+  devices, a capture session and window settings round-tripped in a throwaway test, and old
+  Avalonia.Visuals names load.
 
 - **F163** (nit)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:1112`
@@ -3788,6 +4297,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* After Close, the stale Forget icon closes a later connection, and Measure shows
   channels 5 and 9 as 1 and 2.
 
+  *Fixed in part, 2026-12-20, by an agent, built but not run* (Phase 1, "Progress", step 33).
+  Left: Insert and Paste with no driver still do nothing; reporting it or using the emulator's
+  limits is a choice.
+
 - **F164** (nit)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/CaptureDialog.axaml.cs:41`
 
@@ -3803,6 +4316,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   version string.
 
   *Failure:* In Fast mode a 10-character pattern can be typed, and is rejected only on Accept.
+
+  *Fixed in part, 2026-12-20, by an agent, built but not run* (Phase 1, "Progress", step 33).
+  Left: Styles/ToolWindow.axaml, to fix or delete.
 
 - **F165** (nit)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/SamplePreviewer.axaml.cs:79`
@@ -3824,6 +4340,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* In a 48-channel multi-device session, channels 25-48 never appear in the preview.
 
+  *Fixed in part, 2026-12-20, by an agent, built but not run* (Phase 1, "Progress", step 33):
+  hover intervals, the name column's tooltips, the preview's paint objects. Left: the preview's
+  decimation and 24-channel limit, wide segment labels, and ChannelMeasures' property owner.
+
 ### Host: GUI's sigrok decoder support
 
 - **F166** (bug)
@@ -3838,6 +4358,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Leave uart.bak in decoders: no decoders load, and typing in the filter ends the
   process.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the module
+  name is the whole folder name; dotted folders are skipped and logged; a failure is cached.
+
 - **F167** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokPythonEngine.cs:127`
 
@@ -3848,6 +4371,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   writable folder.
 
   *Failure:* Installed under Program Files and run as a standard user: no decoders.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): the log and
+  sigrokdecode.py go to %APPDATA%\LogicAnalyzer.
 
 - **F168** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokDecoderBase.cs:443`
@@ -3860,6 +4386,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Decode LIN 2 with defaults: every frame shows 'Checksum invalid'.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): reset(),
+  then metadata(), then start().
+
 - **F169** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokDecoderBase.cs:828`
 
@@ -3868,6 +4397,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   fails (828, 682, 859) and the error is swallowed (463). Fix: convert keys as integers.
 
   *Failure:* Ubuntu 22.04: decode SD card SD mode: no output and no error.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F170** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokDecoderBase.cs:452`
@@ -3880,6 +4411,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* uart with baudrate 0: ZeroDivisionError, and the previous annotations stay with no
   message.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): decoder
+  errors are caught per decoder, logged and shown; only EOFError is swallowed from decode().
+
 - **F171** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokPythonEngine.cs:65`
 
@@ -3887,6 +4421,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   load it (3.14+), instead of trying the next. Fix: prefer supported versions, or fall back.
 
   *Failure:* python is 3.14 and python3 is 3.12: decoders are disabled.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): Python
+  3.7-3.13 preferred, then the highest.
 
 - **F172** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/PythonInstallation.cs:26`
@@ -3900,6 +4437,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Debian without python3-dev: detection prints nothing and decoders are disabled.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): venvs,
+  INSTSONAME and the multiarch folder; a missing library counts as failure; `py -3` on Windows.
+
 - **F173** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokPythonEngine.cs:50`
 
@@ -3909,6 +4449,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Write python.cfg as the error dialog suggests, with a final newline: the load
   fails.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F174** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/sigrokdecode.py:28`
 
@@ -3916,6 +4458,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   decoders like parallel never emit their last item. Fix: raise EOFError.
 
   *Failure:* Decode a parallel bus: the final word is never emitted.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): raises
+  EOFError. samplenum is not moved to the end first.
 
 - **F175** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokPythonEngine.cs:103`
@@ -3926,6 +4471,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* With python-can installed, the CAN decoder is missing.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F176** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokDecoderBase.cs:172`
 
@@ -3934,6 +4481,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* xy2-100 is missing from the list, with no message.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): pythonnet's
+  own import.
+
 - **F177** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/SigrokDecoderManager.axaml.cs:198`
 
@@ -3941,6 +4491,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   801, 814), so the window freezes for the whole decode. Fix: decode on a worker thread.
 
   *Failure:* Add UART to a 1M-sample capture: the GUI is unresponsive until decoding finishes.
+
+  *Not fixed, 2026-12-20* (Phase 1, "Progress", step 33): moving decoding off the UI thread
+  needs the GIL released and taken around every Python access, and overlapping runs handled; a
+  design change.
 
 - **F178** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokDecoderBase.cs:437`
@@ -3951,6 +4505,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Re-run em4305: the first gap starts at the previous run's end, and spurious bits
   can appear.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F179** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/SigrokDecoderOptions.axaml.cs:320`
 
@@ -3959,6 +4515,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   and reject fractions for integers.
 
   *Failure:* Enter 2.048: the decoder gets 2.05.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F180** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/SigrokDecoderOptions.axaml.cs:202`
@@ -3969,6 +4527,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* RX on channel 2 in capture {2,3}, then capture {0,2,3}: RX now reads channel 0.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
+
 - **F181** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/SigrokDecoderManager.axaml.cs:92`
 
@@ -3976,6 +4536,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   nothing for inputs such as I2C. Fix: use OrdinalIgnoreCase.
 
   *Failure:* In a Turkish locale, filtering on I2C shows nothing.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33).
 
 - **F182** (nit)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/SigrokDecoderOptions.axaml.cs:462`
@@ -3993,6 +4555,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Adding and removing decoders repeatedly makes every options change do extra work;
   output is unaffected.
 
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): all four
+  parts.
+
 ### Host: Signal Description Language
 
 - **F183** (bug)
@@ -4006,6 +4571,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Enter `{<a>,[a]}1;[a];` in the Signal Composer and click Validate: the process
   dies.
 
+  *Fixed 2026-12-20 by an agent, and tried in a throwaway test* (Phase 1, "Progress", step 33):
+  recursive groups are rejected.
+
 - **F184** (bug)
   `Software/LogicAnalyzer/SignalDescriptionLanguage/Parser.cs:582`
 
@@ -4017,6 +4585,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Enter {b0x41}1; and close the composer: MissingGroupException in async void, and
   the process terminates.
 
+  *Fixed in part, 2026-12-20, by an agent* (Phase 1, "Progress", step 33): the parser half. The
+  try around ToSamples in ChannelSampleMaker is not done.
+
 - **F185** (bug)
   `Software/LogicAnalyzer/SignalDescriptionLanguage/Parser.cs:110`
 
@@ -4027,6 +4598,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Enter h2147483647; and close the composer: OutOfMemoryException, and the process
   terminates.
 
+  *Not fixed, 2026-12-20* (Phase 1, "Progress", step 33): a cap belongs to the caller
+  (ChannelSampleMaker), and its size is a choice.
+
 - **F186** (bug)
   `Software/LogicAnalyzer/SignalDescriptionLanguage/Parser.cs:37`
 
@@ -4035,6 +4609,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   comment can also span two strings. Fix: strip comments in one string-aware pass.
 
   *Failure:* /* see https://x */ H10; /* gap */ L10; yields only 10 low samples, with no error.
+
+  *Fixed 2026-12-20 by an agent, and tried in a throwaway test* (Phase 1, "Progress", step 33).
 
 - **F187** (bug)
   `Software/LogicAnalyzer/SignalDescriptionLanguage/Parser.cs:45`
@@ -4045,6 +4621,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* h5; followed by a trailing space or a // comment gives 'Bad SDL'.
 
+  *Fixed 2026-12-20 by an agent, and tried in a throwaway test* (Phase 1, "Progress", step 33).
+
 - **F188** (bug)
   `Software/LogicAnalyzer/SignalDescriptionLanguage/Parser.cs:435`
 
@@ -4052,6 +4630,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   it, so a brace inside a string vanishes. Fix: tokenise the group body with string awareness.
 
   *Failure:* A group string a}b emits ab.
+
+  *Fixed 2026-12-20 by an agent, and tried in a throwaway test* (Phase 1, "Progress", step 33):
+  items come from the regex's matches, and a stray '}' is now an error.
 
 - **F189** (nit)
   `Software/LogicAnalyzer/SignalDescriptionLanguage/Parser.cs:470`
@@ -4069,6 +4650,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* {h1,l1}0x10; gives a format error, while h0x10; works.
 
+  *Fixed in part, 2026-12-20, by an agent* (Phase 1, "Progress", step 33): hex repeat counts,
+  one-pass escapes, non-ASCII refused. Left: whitespace in brackets (a grammar change) and
+  error positions.
+
 ### Host: build and publishing
 
 - **F190** (bug)
@@ -4082,6 +4667,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Start the GUI from a merged zip: 'Make sure Python is installed', and there are no
   decoders.
 
+  *Fixed 2026-12-20 by an agent, parsed but not run* (Phase 1, "Progress", step 33): the merge
+  keeps the first copy of each file, the GUI's first.
+
 - **F191** (bug)
   `Software/LogicAnalyzer/publish.ps1:11`
 
@@ -4093,6 +4681,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Run from another folder: the builds fail, sibling folders are wiped, and empty
   packages are produced.
 
+  *Fixed 2026-12-20 by an agent, parsed but not run* (Phase 1, "Progress", step 33).
+
 ### Legacy firmware and unbuilt files
 
 - **F192** (bug)
@@ -4102,6 +4692,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   (6), so it fails on case-sensitive file systems. Fix: match the case.
 
   *Failure:* Building BOARD_ZERO on ext4: 'No such file or directory'.
+
+  *Fixed 2026-12-20, built* (Phase 1, "Progress", step 33).
 
 - **F193** (bug)
   `Firmware/LogicAnalyzer/LogicAnalyzer.pio:231`
@@ -4113,6 +4705,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* An out-of-tree build directory gives a fatal 'file not found'.
 
+  *Fixed 2026-12-20, built* (Phase 1, "Progress", step 33): the source folder is already on the
+  include path.
+
 - **F194** (bug)
   `Firmware/LogicAnalyzer/LogicAnalyzer_W2812.c:8`
 
@@ -4121,6 +4716,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   register corruption). Fix: make it static inline or noinline, and declare the clobbers.
 
   *Failure:* A -O0 BOARD_ZERO build: undefined reference to delay_cycles4.
+
+  *Fixed 2026-12-20, built* (Phase 1, "Progress", step 33): `static inline` and declared
+  clobbers, in V2 too. The Zero build had kept the constant 0x55 in r5, which the loop
+  overwrote.
 
 - **F195** (bug)
   `Firmware/LogicAnalyzer/LogicAnalyzer.pio:461`
@@ -4131,6 +4730,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* 8 channels, pre 100, post 100: the tail is 1098 instead of 1099.
 
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): V2's programs and
+  start-position formula are the same, and its single subtraction is the one tested.
+
 - **F196** (bug)
   `Firmware/LogicAnalyzer/LogicAnalyzer.pio:761`
 
@@ -4138,6 +4740,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   1093), although the ring handles them; V2 uses >. Fix: use >.
 
   *Failure:* An 8-channel capture with pre+post = 131072 returns CAPTURE_ERROR.
+
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33).
 
 - **F197** (bug)
   `Firmware/PiMoroni Plus 2 files/rp2_psram.c:21`
@@ -4149,6 +4753,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Init at 150 MHz, then switch to 300 MHz: the PSRAM runs at 150 MHz, above its 133
   MHz rating.
 
+  *Fixed 2026-12-20, compiled only* (Phase 1, "Progress", step 33): psram_set_qmi_timing
+  re-times M1 too.
+
 - **F198** (bug)
   `Firmware/LogicAnalyzer/LogicAnalyzer.pio:589`
 
@@ -4159,6 +4766,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Failure:* Plausible, not reproduced: repeated cancels at 100 MHz misplace a later capture's
   data.
 
+  *Fixed 2026-12-20, built but not run* (Phase 1, "Progress", step 33): `abort_DMAs` clears all
+  four enables, then aborts.
+
 - **F199** (bug)
   `Firmware/PiMoroni Plus 2 files/rp2_psram.c:116`
 
@@ -4168,6 +4778,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Failure:* Plausible, not reproduced: on a cold boot the divide helper isn't cached, and init
   faults.
+
+  *Fixed 2026-12-20, compiled only* (Phase 1, "Progress", step 33): the timing is computed
+  before direct mode.
 
 - **F200** (nit)
   `Firmware/LogicAnalyzer/LogicAnalyzer.pio:1378`
@@ -4182,6 +4795,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   Fix: return `const volatile uint32_t*`, and restore the pin function on failure.
 
   *Failure:* The legacy build emits a compiler warning, with no runtime effect.
+
+  *Fixed 2026-12-20* (Phase 1, "Progress", step 33): GetTimestamps returns `volatile
+  uint32_t*`, as V2's does; the PSRAM code gives the CS pin back its function when no PSRAM is
+  found (compiled only).
 
 ## Appendix B: checked and found sound
 

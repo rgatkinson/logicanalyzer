@@ -3,6 +3,7 @@ using LogicAnalyzer.Controls;
 using LogicAnalyzer.SigrokDecoderBridge;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Python.Runtime;
 using SharedDriver;
 using System;
 using System.Collections.Generic;
@@ -26,7 +27,19 @@ namespace SigrokDecoderBridge
             get 
             {
                 if (decoders == null)
-                    decoders = GetDecoders();
+                {
+                    // Cache a failure as an empty list, so callers such as the decoder filter do not recompile and
+                    // throw on every access; the first caller still sees the exception (F166)
+                    try
+                    {
+                        decoders = GetDecoders();
+                    }
+                    catch
+                    {
+                        decoders = new SigrokDecoderBase[0];
+                        throw;
+                    }
+                }
 
                 return decoders.ToArray();
             }
@@ -38,11 +51,30 @@ namespace SigrokDecoderBridge
             
             var dirs = Directory.GetDirectories(SigrokPythonEngine.DecoderPath);
 
+            HashSet<string> classNames = new HashSet<string>();
+
             foreach (var dir in dirs)
             {
                 if ((Directory.GetFiles(dir, "pd.py")?.Length ?? 0) > 0)
                 {
-                    string decoderCode = string.Format(CodeTemplates.DecoderTemplate, Regex.Replace(Path.GetFileNameWithoutExtension(dir), "[^a-zA-Z0-9_]+", ""), Path.GetFileNameWithoutExtension(dir));
+                    // The module name is the whole folder name. A name with a dot (e.g. uart.bak) cannot be imported as a
+                    // module, and GetFileNameWithoutExtension turned it into a duplicate of another decoder (F166)
+                    string moduleName = Path.GetFileName(dir);
+
+                    if (moduleName.Contains('.'))
+                    {
+                        SigrokPythonEngine.Log($"Skipping decoder folder {moduleName}: not a valid module name.");
+                        continue;
+                    }
+
+                    // Sanitised names can collide (e.g. xy2-100 and xy2100), so make each class name unique (F166)
+                    string className = Regex.Replace(moduleName, "[^a-zA-Z0-9_]+", "");
+                    string uniqueName = className;
+
+                    for (int suffix = 2; !classNames.Add(uniqueName); suffix++)
+                        uniqueName = $"{className}_{suffix}";
+
+                    string decoderCode = string.Format(CodeTemplates.DecoderTemplate, uniqueName, SymbolDisplay.FormatLiteral(moduleName, true));
                     classTemplates.Add(decoderCode);
                 }
             }
@@ -105,7 +137,12 @@ namespace SigrokDecoderBridge
                     else
                         analyzer?.Dispose();
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    // Log why a decoder did not load, instead of dropping it silently (F175)
+                    var cause = ex is TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex;
+                    SigrokPythonEngine.Log($"Cannot load decoder {type.Name}: {cause.Message}");
+                }
             }
 
             return loadedAnalyzers.ToArray();
@@ -145,7 +182,7 @@ namespace SigrokDecoderBridge
             currentOutputs[OutputName] = Output;
         }
 
-        public Dictionary<string, SigrokAnnotation[]>? Execute(int SampleRate, AnalyzerChannel[]? Channels, SigrokDecodingTree Tree)
+        public Dictionary<string, SigrokAnnotation[]>? Execute(int SampleRate, AnalyzerChannel[]? Channels, SigrokDecodingTree Tree, List<string>? Errors = null)
         {
 
             if(Channels == null || Tree.Branches.Count == 0)
@@ -156,13 +193,13 @@ namespace SigrokDecoderBridge
 
             foreach (var branch in Tree.Branches)
             {
-                ExecuteDecodingBranch(branch, SampleRate, Channels, voidInputs, result);
+                ExecuteDecodingBranch(branch, SampleRate, Channels, voidInputs, result, Errors);
             }
 
             return result;
         }
 
-        private void ExecuteDecodingBranch(SigrokDecodingBranch branch, int sampleRate, AnalyzerChannel[]? channels, Dictionary<string, IEnumerable<SigrokOutputValue>> Inputs, Dictionary<string, SigrokAnnotation[]> Results)
+        private void ExecuteDecodingBranch(SigrokDecodingBranch branch, int sampleRate, AnalyzerChannel[]? channels, Dictionary<string, IEnumerable<SigrokOutputValue>> Inputs, Dictionary<string, SigrokAnnotation[]> Results, List<string>? Errors)
         {
             if(!branch.Decoder.ValidateOptions(branch.Options, branch.Channels, channels))
                 return;
@@ -170,7 +207,25 @@ namespace SigrokDecoderBridge
             currentInputs = Inputs;
             currentOutputs = null;
 
-            var result = branch.Decoder.ExecuteAnalysis(sampleRate, branch.Options, branch.Channels, channels);
+            SigrokAnnotation[]? result;
+
+            // A failing decoder must not stop the other decoders: report its error and skip its children, which would
+            // have read its output (F170)
+            try
+            {
+                result = branch.Decoder.ExecuteAnalysis(sampleRate, branch.Options, branch.Channels, channels);
+            }
+            catch (Exception ex)
+            {
+                string message;
+
+                using (Py.GIL())
+                    message = ex is PythonException pyEx ? $"{pyEx.Type.Name}: {pyEx.Message}" : ex.Message;
+
+                Errors?.Add($"{branch.Name}: {message}");
+                SigrokPythonEngine.Log($"Decoder {branch.Name} failed: {message}");
+                return;
+            }
 
             if(result != null)
                 Results[branch.Name] = result;
@@ -182,7 +237,7 @@ namespace SigrokDecoderBridge
 
             foreach(var child in branch.Children)
             {
-                ExecuteDecodingBranch(child, sampleRate, channels, newOutputs, Results);
+                ExecuteDecodingBranch(child, sampleRate, channels, newOutputs, Results, Errors);
             }
         }
 

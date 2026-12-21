@@ -54,14 +54,23 @@ namespace LogicAnalyzer.Controls
             List<int> posLengths= new List<int>();
             List<int> negLengths = new List<int>();
 
+            // The first run may have begun before the selection and the last may go on after it, so neither is a whole pulse:
+            // counted, they shortened the average widths and raised the frequency. Only the runs between them are counted (F148)
+            bool firstRun = true;
+
             for (int buc = 0; buc < channelSamples.Length; buc++)
             {
                 if (channelSamples[buc] != currentPulse)
                 {
-                    if (currentPulse == 1)
-                        posLengths.Add(currentCount);
-                    else if (currentPulse == 0)
-                        negLengths.Add(currentCount);
+                    if (currentPulse != -1)
+                    {
+                        if (firstRun)
+                            firstRun = false;
+                        else if (currentPulse == 1)
+                            posLengths.Add(currentCount);
+                        else if (currentPulse == 0)
+                            negLengths.Add(currentCount);
+                    }
 
                     currentPulse = channelSamples[buc];
                     currentCount = 1;
@@ -69,11 +78,6 @@ namespace LogicAnalyzer.Controls
                 else
                     currentCount++;
             }
-
-            if (currentPulse == 1)
-                posLengths.Add(currentCount);
-            else if (currentPulse == 0)
-                negLengths.Add(currentCount);
 
             var posGrouped = posLengths.GroupBy(p => p).OrderBy(g => g.Count()).ToArray();
             var posOrderedByCount = posGrouped.SelectMany(g => g.ToArray()).ToArray();

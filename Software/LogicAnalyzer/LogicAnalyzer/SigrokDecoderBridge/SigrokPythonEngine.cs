@@ -31,6 +31,30 @@ namespace SigrokDecoderBridge
             }
         }
 
+        // Per-user folder (the one AppSettingsManager uses) for the log and sigrokdecode.py, because the working
+        // directory and the install folder can be read-only (F167)
+        public static string DataPath
+        {
+            get
+            {
+                string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.DoNotVerify), "LogicAnalyzer");
+                Directory.CreateDirectory(path);
+                return path;
+            }
+        }
+
+        internal static string LogFilePath
+        {
+            get
+            {
+                return Path.Combine(DataPath, "PythonInitLog.txt");
+            }
+        }
+
+        // Python versions pythonnet 3.0.5 can load; a newer one (3.14+) fails in PythonEngine.Initialize (F171)
+        const int MinSupportedMinorVersion = 7;
+        const int MaxSupportedMinorVersion = 13;
+
         static bool initialized = false;
 
         public static bool EnsureInitialized()
@@ -47,7 +71,8 @@ namespace SigrokDecoderBridge
                     if (File.Exists(cfgFile))
                     {
                         Log("Reading python path from config file...");
-                        pythonPath = File.ReadAllText(cfgFile);
+                        // Trim: editors add a final newline, which would make the DLL load fail (F173)
+                        pythonPath = File.ReadAllText(cfgFile).Trim();
                         Log($"Stablished path: {pythonPath}");
                     }
                     else
@@ -56,13 +81,22 @@ namespace SigrokDecoderBridge
                         PythonInstallation py = new PythonInstallation("python");
                         PythonInstallation py3 = new PythonInstallation("python3");
 
-                        var validInstallations = new[] { py, py3 }.Where(p => p.Success && p.MajorVersion == 3).ToArray();
+                        var candidates = new List<PythonInstallation> { py, py3 };
+
+                        // On Windows the py launcher is often the only thing on the PATH (F172)
+                        if (OperatingSystem.IsWindows())
+                            candidates.Add(new PythonInstallation("py", "-3"));
+
+                        var validInstallations = candidates.Where(p => p.Success && p.MajorVersion == 3).ToArray();
 
                         Log("Valid installations found: " + validInstallations.Length);
 
                         if (validInstallations.Length > 0)
                         {
-                            var selectedVersion = validInstallations.OrderByDescending(p => p.MinorVersion).First();
+                            // Prefer versions pythonnet can load over a newer one it cannot (F171)
+                            var selectedVersion = validInstallations
+                                .OrderByDescending(p => p.MinorVersion >= MinSupportedMinorVersion && p.MinorVersion <= MaxSupportedMinorVersion)
+                                .ThenByDescending(p => p.MinorVersion).First();
                             pythonPath = selectedVersion.Path;
                             Log($"Selected version: {selectedVersion.MajorVersion}.{selectedVersion.MinorVersion}");
                             Log($"Stablished path: {selectedVersion.Path}");
@@ -89,7 +123,8 @@ namespace SigrokDecoderBridge
                     using var stream = Assembly
                         .GetExecutingAssembly()
                         .GetManifestResourceStream($"LogicAnalyzer.SigrokDecoderBridge.sigrokdecode.py")!;
-                    using var output = File.Create(Path.Combine(DecoderPath, "sigrokdecode.py"));
+                    // Written to the per-user folder, not the decoders folder, which can be read-only (F167)
+                    using var output = File.Create(Path.Combine(DataPath, "sigrokdecode.py"));
                     stream.CopyTo(output);
 
 
@@ -100,7 +135,10 @@ namespace SigrokDecoderBridge
 
                     dynamic os = Py.Import("os");
                     dynamic sys = Py.Import("sys");
-                    sys.path.append(DecoderPath);
+                    // Prepend, as libsigrokdecode does, so an installed package of the same name cannot shadow a decoder (F175)
+                    sys.path.insert(0, DecoderPath);
+                    // Ahead of the decoders folder, so a stale sigrokdecode.py left there by an older version is not used (F167)
+                    sys.path.insert(0, DataPath);
 
                     initialized = true;
 
@@ -122,9 +160,14 @@ namespace SigrokDecoderBridge
             return true;
         }
 
-        private static void Log(string message)
+        internal static void Log(string message)
         {
-            File.AppendAllText("PythonInitLog.txt", $"{DateTime.Now.ToShortDateString()} {DateTime.Now.ToShortTimeString()} -> {message}" + Environment.NewLine);
+            // Logged to the per-user folder, and a logging failure must not stop the engine from starting (F167)
+            try
+            {
+                File.AppendAllText(LogFilePath, $"{DateTime.Now.ToShortDateString()} {DateTime.Now.ToShortTimeString()} -> {message}" + Environment.NewLine);
+            }
+            catch { }
         }
 
         public static void EnsureDestroyed()

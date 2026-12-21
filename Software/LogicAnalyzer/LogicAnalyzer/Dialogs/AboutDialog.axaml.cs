@@ -56,7 +56,8 @@ namespace LogicAnalyzer.Dialogs
                 else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
                 {
                     //Process.Start("xdg-open", url);
-                    Process.Start("x-www-browser", url);
+                    // xdg-open, as MainWindow uses: x-www-browser is Debian's alternative, missing elsewhere (Fedora) (F157)
+                    Process.Start("xdg-open", url);
                 }
                 else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
                 {
@@ -71,7 +72,10 @@ namespace LogicAnalyzer.Dialogs
 
         static string GetAppVersion()
         {
-            return Assembly.GetEntryAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion;
+            // The SDK appends '+<commit>' (source-link metadata) to the informational version; only the version is shown (F164)
+            var version = Assembly.GetEntryAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion;
+            int metadata = version.IndexOf('+');
+            return metadata >= 0 ? version.Substring(0, metadata) : version;
         }
     }
 }

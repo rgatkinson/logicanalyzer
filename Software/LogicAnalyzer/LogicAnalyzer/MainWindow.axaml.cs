@@ -41,7 +41,14 @@ namespace LogicAnalyzer
         SigrokProvider? decoderProvider;
         public static MainWindow? Instance { get; private set; }
 
-        IEnumerable<byte[]>? copiedSamples;
+        // The copied samples by channel number, materialised: a lazy query pasted whatever the arrays held at paste time (after
+        // a Cut, the samples that followed it), and pasting by position put data on the wrong channels. Cleared when the session
+        // changes (F119)
+        Dictionary<int, byte[]>? copiedSamples;
+
+        // The session's settings as it was captured or loaded, for Repeat: edits rewrite the session's pre- and post-trigger
+        // counts and loop count, and Repeat captured with the edited ones (F140)
+        CaptureSession? repeatSettings;
 
         MenuItem? mnuRepeatAnalysis;
 
@@ -112,6 +119,10 @@ namespace LogicAnalyzer
                 Dispatcher.UIThread.InvokeAsync(() =>
                 {
                     GetPowerStatus();
+
+                    // The timer is one-shot: re-armed here, the readout follows the device while idle (F158)
+                    if (driver != null && driver.IsNetwork)
+                        tmrPower.Change(30000, Timeout.Infinite);
                 });
             });
 
@@ -124,8 +135,16 @@ namespace LogicAnalyzer
                 });
             });
 
-            this.Closed += (o, e) => 
+            this.Closed += (o, e) =>
             {
+                // The device is closed with the window: an armed capture was left running, and over USB the next connection
+                // then met the firmware still capturing. Dispose cancels an armed capture before closing the connection (F112)
+                if (driver != null)
+                {
+                    driver.Dispose();
+                    driver = null;
+                }
+
                 if(decoderProvider != null)
                     decoderProvider.Dispose();
             };
@@ -142,7 +161,9 @@ namespace LogicAnalyzer
             regionDisplays.Add(sampleMarker);
             regionDisplays.Add(annotationsViewer);
 
-             Task.Run(() => LoadKnownDevices());
+            // Loaded before the window can be used: on a background task, nothing ordered the load against a connection
+            // reading or adding to the list (F163)
+            LoadKnownDevices();
 
             RefreshPorts();
             try
@@ -159,10 +180,18 @@ namespace LogicAnalyzer
 
         private async void LblForget_PointerPressed(object? sender, PointerPressedEventArgs e)
         {
+            // Not during a capture: closing the device then left the units armed and the capture controls disabled (F144)
+            if (driver != null && driver.IsCapturing)
+            {
+                await this.ShowError("Forget device", "Stop the capture before forgetting the device.");
+                return;
+            }
+
             if(currentKnownDevice != null)
             {
 
-                if (await this.ShowConfirm("Forget device", "Are you sure you want to forget this device?"))
+                // Checked again after the confirmation, as the state can change while it is open (F144)
+                if (await this.ShowConfirm("Forget device", "Are you sure you want to forget this device?") && currentKnownDevice != null && !(driver?.IsCapturing ?? false))
                 {
 
                     knownDevices.Remove(currentKnownDevice);
@@ -191,6 +220,10 @@ namespace LogicAnalyzer
 
                 if (await this.ShowConfirm("Bootloader", "Are you sure you want to put the device in bootloader mode?"))
                 {
+
+                    // The device may have been closed, or a capture started, while the confirmation was open (F116)
+                    if (driver == null || driver.IsCapturing)
+                        return;
 
                     if (driver.EnterBootloader())
                     {
@@ -548,6 +581,10 @@ namespace LogicAnalyzer
 
         private async void SampleMarker_ShiftSamples(object? sender, EventArgs e)
         {
+            // The ruler is live before any capture or file is loaded (F113)
+            if (session == null)
+                return;
+
             var dlg = new ShiftChannelsDialog();
             dlg.Initialize(channelViewer.Channels, session.TotalSamples - 1);
 
@@ -591,9 +628,13 @@ namespace LogicAnalyzer
                 }
 
                 sampleViewer.BeginUpdate();
+                // The hover intervals, the decoders and the info panel follow the shifted samples (F142)
+                sampleViewer.SetChannels(session.CaptureChannels, session.Frequency);
                 sampleViewer.EndUpdate();
                 samplePreviewer.UpdateSamples(channelViewer.Channels, session.TotalSamples);
                 samplePreviewer.ViewPosition = sampleViewer.FirstSample;
+                sgManager.SetChannels(session.Frequency, session.CaptureChannels);
+                LoadInfo();
             }
         }
 
@@ -623,15 +664,16 @@ namespace LogicAnalyzer
                 if (samples == null)
                     return;
 
-                session = stn;
+                SetSession(stn);
                 driver = drv;
-                
+
                 for (int chan = 0; chan < stn.CaptureChannels.Length; chan++)
                     stn.CaptureChannels[chan].Samples = samples[chan];
 
                 updateChannels();
 
-                scrSamplePos.Maximum = samples.Length - 1;
+                // samples holds one array per channel (F115): the sample count is the session's
+                scrSamplePos.Maximum = session.TotalSamples - 1;
                 updateSamplesInDisplay(sampleViewer.FirstSample, sampleViewer.VisibleSamples);
 
                 mnuSave.IsEnabled = true;
@@ -639,7 +681,7 @@ namespace LogicAnalyzer
 
                 clearRegions();
 
-                updateSamplesInDisplay(Math.Max(session.PreTriggerSamples - 10, 0), Math.Min(100, samples.Length / 10));
+                updateSamplesInDisplay(Math.Max(session.PreTriggerSamples - 10, 0), Math.Min(100, session.TotalSamples / 10));
 
                 LoadInfo();
             }
@@ -647,14 +689,31 @@ namespace LogicAnalyzer
 
         private async void SampleMarker_SamplesPasted(object? sender, SampleEventArgs e)
         {
-            if (e.Sample > session.TotalSamples)
+            // The ruler is live before any capture or file is loaded (F113)
+            if (session == null)
+                return;
+
+            // The ruler does not clamp the sample under the pointer, so it can be negative too (F131)
+            if (e.Sample < 0 || e.Sample > session.TotalSamples)
             {
                 await this.ShowError("Out of range", "Cannot paste samples beyond the end of the sample range.");
                 return;
             }
 
-            if(copiedSamples != null)
-                await InsertSamples(e.Sample, copiedSamples);
+            var copied = copiedSamples;
+
+            if (copied == null || copied.Count == 0)
+                return;
+
+            // Matched by channel number, not position (F119)
+            if (session.CaptureChannels.Any(c => c.Samples != null && !copied.ContainsKey(c.ChannelNumber)))
+            {
+                await this.ShowError("Cannot paste", "The copied samples do not include all the channels of this capture.");
+                return;
+            }
+
+            int copiedCount = copied.Values.First().Length;
+            await InsertSamples(e.Sample, session.CaptureChannels.Select(c => copied.TryGetValue(c.ChannelNumber, out var s) ? s : new byte[copiedCount]).ToArray());
         }
 
         private async void SampleMarker_SamplesInserted(object? sender, SampleEventArgs e)
@@ -663,7 +722,12 @@ namespace LogicAnalyzer
             if (driver == null)
                 return;
 
-            if (e.Sample > session.TotalSamples)
+            // The ruler is live with a device connected but nothing captured (F113)
+            if (session == null)
+                return;
+
+            // The ruler does not clamp the sample under the pointer, so it can be negative too (F131)
+            if (e.Sample < 0 || e.Sample > session.TotalSamples)
             {
                 await this.ShowError("Out of range", "Cannot insert samples beyond the end of the sample range.");
                 return;
@@ -672,12 +736,21 @@ namespace LogicAnalyzer
             var channels = session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
             var names = session.CaptureChannels.Select(c => c.ChannelName).ToArray();
 
+            int room = driver.GetLimits(channels).MaxTotalSamples - session.TotalSamples;
+
+            // With the buffer full the dialog's count stayed at 0, and Accept crashed (F123)
+            if (room <= 0)
+            {
+                await this.ShowError("No room", "The capture already holds the maximum number of samples for this mode.");
+                return;
+            }
+
             var dlgCreate = new CreateSamplesDialog();
             dlgCreate.InsertMode = true;
             dlgCreate.Initialize(
                 channels,
                 names,
-                driver.GetLimits(channels).MaxTotalSamples - session.TotalSamples,
+                room,
                 10);
 
             var samples = await dlgCreate.ShowDialog<byte[][]?>(this);
@@ -747,32 +820,57 @@ namespace LogicAnalyzer
             UpdateSamples(sample, total, preSamples, finalRegions);
         }
 
+        // Whether a selection lies within the samples, at both ends: the ruler does not clamp the sample under the pointer, so
+        // a selection can start before the data or run past its end, and Delete checked only the start (F131)
+        bool IsInRange(SamplesEventArgs e)
+        {
+            return e.FirstSample >= 0 && e.SampleCount >= 0 && e.FirstSample + e.SampleCount <= session.TotalSamples;
+        }
+
+        // The selection, copied by channel number (F119)
+        Dictionary<int, byte[]> CopySamples(SamplesEventArgs e)
+        {
+            return session.CaptureChannels.Where(c => c.Samples != null).ToDictionary(c => c.ChannelNumber, c => c.Samples!.Skip(e.FirstSample).Take(e.SampleCount).ToArray());
+        }
+
         private async void SampleMarker_SamplesCopied(object? sender, SamplesEventArgs e)
         {
-            if (e.FirstSample + e.SampleCount > session.TotalSamples)
+            // The ruler is live before any capture or file is loaded (F113)
+            if (session == null)
+                return;
+
+            if (!IsInRange(e))
             {
                 await this.ShowError("Out of range", "Selected range outside of the sample bounds.");
                 return;
             }
 
-            copiedSamples = session.CaptureChannels.Select(c => c.Samples.Skip(e.FirstSample).Take(e.SampleCount).ToArray());
+            copiedSamples = CopySamples(e);
         }
 
         private async void SampleMarker_SamplesCutted(object? sender, SamplesEventArgs e)
         {
-            if (e.FirstSample + e.SampleCount > session.TotalSamples)
+            // The ruler is live before any capture or file is loaded (F113)
+            if (session == null)
+                return;
+
+            if (!IsInRange(e))
             {
                 await this.ShowError("Out of range", "Selected range outside of the sample bounds.");
                 return;
             }
 
-            copiedSamples = session.CaptureChannels.Select(c => c.Samples.Skip(e.FirstSample).Take(e.SampleCount).ToArray());
+            copiedSamples = CopySamples(e);
             DeleteSamples(e);
         }
 
         private async void SampleMarker_SamplesDeleted(object? sender, SamplesEventArgs e)
         {
-            if (e.FirstSample >= session.TotalSamples)
+            // The ruler is live before any capture or file is loaded (F113)
+            if (session == null)
+                return;
+
+            if (!IsInRange(e))
             {
                 await this.ShowError("Out of range", "Selected range outside of the sample bounds.");
                 return;
@@ -786,7 +884,8 @@ namespace LogicAnalyzer
             var lastSample = e.FirstSample + e.SampleCount - 1;
             var triggerSample = sampleViewer.PreSamples - 1;
 
-            int nCount = session.TotalSamples - (e.SampleCount + 1); //+1?
+            // The selection [First, First + Count) holds Count samples, as Copy and the regions take it (F130)
+            int nCount = session.TotalSamples - e.SampleCount; //+1? No (F130)
 
             for (int chan = 0; chan < session.CaptureChannels.Length; chan++)
             {
@@ -798,7 +897,7 @@ namespace LogicAnalyzer
 
                 List<byte> finalSamples = new List<byte>();
                 finalSamples.AddRange(cSamples.Take(e.FirstSample));
-                finalSamples.AddRange(cSamples.Skip(e.FirstSample + e.SampleCount + 1));
+                finalSamples.AddRange(cSamples.Skip(e.FirstSample + e.SampleCount));
                 channel.Samples = finalSamples.ToArray();
             }
 
@@ -807,29 +906,33 @@ namespace LogicAnalyzer
             var regions = sampleViewer.Regions;
             List<SampleRegion> finalRegions = new List<SampleRegion>();
 
+            // Regions are [First, Last), and the deleted samples [First, lastSample + 1): the tests below compare with that
+            // exclusive end, as comparing with the last deleted index left regions a sample off, or a 1-sample ghost (F132)
+            var endSample = lastSample + 1;
+
             foreach (var region in regions)
             {
                 int minRegion = Math.Min(region.FirstSample, region.LastSample);
                 int maxRegion = Math.Max(region.FirstSample, region.LastSample);
 
-                if (minRegion >= e.FirstSample && maxRegion <= lastSample) //removed
+                if (minRegion >= e.FirstSample && maxRegion <= endSample) //removed
                     continue;
 
-                if (maxRegion <= e.FirstSample && maxRegion <= lastSample) //Region before delete, do not modify
+                if (maxRegion <= e.FirstSample) //Region before delete, do not modify
                 {
                     finalRegions.Add(region);
                     continue;
                 }
-                else if (minRegion >= e.FirstSample && minRegion >= lastSample) //Region after delete, offset n samples
+                else if (minRegion >= endSample) //Region after delete, offset n samples
                 {
-                    region.FirstSample -= e.SampleCount;
-                    region.LastSample -= e.SampleCount;
+                    region.FirstSample = minRegion - e.SampleCount;
+                    region.LastSample = maxRegion - e.SampleCount;
                     finalRegions.Add(region);
                     continue;
                 }
-                else if (minRegion >= e.FirstSample && maxRegion > lastSample) //Begin of region cropped
+                else if (minRegion >= e.FirstSample && maxRegion > endSample) //Begin of region cropped
                 {
-                    region.FirstSample = lastSample;
+                    region.FirstSample = endSample;
                     region.LastSample = maxRegion;
 
                     if (region.LastSample - region.FirstSample < 1) //Regions smaller than 2 samples are removed
@@ -840,7 +943,7 @@ namespace LogicAnalyzer
                     finalRegions.Add(region);
                     continue;
                 }
-                else if (minRegion < e.FirstSample && maxRegion <= lastSample) //End of region cropped
+                else if (minRegion < e.FirstSample && maxRegion <= endSample) //End of region cropped
                 {
                     region.FirstSample = minRegion;
                     region.LastSample = e.FirstSample;
@@ -853,7 +956,10 @@ namespace LogicAnalyzer
                 }
                 else //Deleted samples are inside region (not possible, just left for sanity)
                 {
-                    region.LastSample -= e.SampleCount;
+                    // Reachable: a region that starts before the deleted samples and ends after them. It shrinks by the
+                    // samples removed (F132)
+                    region.FirstSample = minRegion;
+                    region.LastSample = maxRegion - e.SampleCount;
 
                     if (region.LastSample - region.FirstSample < 1) //Regions smaller than 2 samples are removed
                         continue;
@@ -871,10 +977,22 @@ namespace LogicAnalyzer
             session.PreTriggerSamples = finalPreSamples;
             session.PostTriggerSamples = totalSamples - finalPreSamples;
 
+            // The edited samples are a single run: with the loop count kept, TotalSamples counted the bursts' post-trigger
+            // samples again, past the end of the arrays, and the burst positions no longer match the samples (F114)
+            session.LoopCount = 0;
+            session.Bursts = null;
+
             sampleViewer.BeginUpdate();
             sampleViewer.PreSamples = 0;
             sampleViewer.Bursts = null;
+            // The hover intervals follow the edited samples (F142)
+            sampleViewer.SetChannels(session.CaptureChannels, session.Frequency);
             sampleViewer.EndUpdate();
+
+            // The ruler's burst markers and the user marker no longer mark the same samples (F141)
+            sampleMarker.Bursts = null;
+            sampleMarker.ClearUserMarker();
+            updateUserMarkers(null);
 
             samplePreviewer.UpdateSamples(channelViewer.Channels, session.TotalSamples);
             samplePreviewer.ViewPosition = sampleViewer.FirstSample;
@@ -884,16 +1002,25 @@ namespace LogicAnalyzer
             if (finalRegions.Count > 0)
                 addRegions(finalRegions);
 
-            
+
 
             scrSamplePos.Maximum = totalSamples - 1;
             updateSamplesInDisplay(firstSample - 1, (int)tkInScreen.Value);
+
+            // The decoders and the info panel follow the edited samples (F142)
+            sgManager.SetChannels(session.Frequency, session.CaptureChannels);
+            LoadInfo();
 
         }
 
         private void SampleMarker_UserMarkerSelected(object? sender, UserMarkerEventArgs e)
         {
-            if (e.Position > session.TotalSamples)
+            // The ruler is live before any capture or file is loaded (F113)
+            if (session == null)
+                return;
+
+            // The ruler does not clamp the sample under the pointer (F131)
+            if (e.Position > session.TotalSamples || e.Position < 0)
                 return;
 
             updateUserMarkers(e.Position);
@@ -901,7 +1028,11 @@ namespace LogicAnalyzer
 
         private async void SampleMarker_MeasureSamples(object? sender, SamplesEventArgs e)
         {
-            if (e.FirstSample + e.SampleCount > session.TotalSamples)
+            // The ruler is live before any capture or file is loaded (F113)
+            if (session == null)
+                return;
+
+            if (!IsInRange(e))
             {
                 await this.ShowError("Out of range", "Selected range outside of the sample bounds.");
                 return;
@@ -909,9 +1040,10 @@ namespace LogicAnalyzer
 
             var names = channelViewer.Channels.Select(c => c.ChannelName).ToArray();
 
+            // Named by channel number, as the screen shows them, not by position (F163)
             for (int buc = 0; buc < names.Length; buc++)
                 if (string.IsNullOrWhiteSpace(names[buc]))
-                    names[buc] = (buc + 1).ToString();
+                    names[buc] = (channelViewer.Channels[buc].ChannelNumber + 1).ToString();
 
             MeasureDialog dlg = new MeasureDialog();
             dlg.SetData(names, session.CaptureChannels.Select(c => c.Samples != null ? c.Samples.Skip(e.FirstSample).Take(e.SampleCount).ToArray() : new byte[0]), session.Frequency);
@@ -929,7 +1061,22 @@ namespace LogicAnalyzer
 
             if (await dlg.ShowDialog<bool>(this))
             {
-                bool res = driver.SendNetworkConfig(dlg.AccessPoint, dlg.Password, dlg.Address, dlg.Port);
+                // The device may have gone while the dialog was open, and a device that stops answering throws (IOException,
+                // TimeoutException) out of this async void handler, ending the process (F126)
+                if (driver == null)
+                    return;
+
+                bool res;
+
+                try
+                {
+                    res = driver.SendNetworkConfig(dlg.AccessPoint, dlg.Password, dlg.Address, dlg.Port);
+                }
+                catch (Exception ex)
+                {
+                    await this.ShowError("Error", $"Error updating network settings ({ex.Message}), restart the device and try again.");
+                    return;
+                }
 
                 if (!res)
                     await this.ShowError("Error", "Error updating network settings, restart the device and try again.");
@@ -951,13 +1098,16 @@ namespace LogicAnalyzer
                     if (string.IsNullOrWhiteSpace(file))
                         return;
 
-                    StreamWriter sw = new StreamWriter(File.Create(file));
+                    // Disposed on errors too: the writer leaked, holding the file open (F143)
+                    using StreamWriter sw = new StreamWriter(File.Create(file));
 
                     StringBuilder sb = new StringBuilder();
 
                     for (int buc = 0; buc < channelViewer.Channels.Length; buc++)
                     {
-                        sb.Append(string.IsNullOrWhiteSpace(channelViewer.Channels[buc].ChannelName) ? $"Channel {buc + 1}" : channelViewer.Channels[buc].ChannelName);
+                        // Unnamed columns by channel number, as the screen labels them, not by position; names quoted when they
+                        // hold a comma, quote or line break, which otherwise shifted every column after them (F143)
+                        sb.Append(string.IsNullOrWhiteSpace(channelViewer.Channels[buc].ChannelName) ? $"Channel {channelViewer.Channels[buc].ChannelNumber + 1}" : QuoteCsv(channelViewer.Channels[buc].ChannelName));
 
                         if (buc < channelViewer.Channels.Length - 1)
                             sb.Append(",");
@@ -987,6 +1137,15 @@ namespace LogicAnalyzer
             }
         }
 
+        // A CSV field: quoted, with its quotes doubled, when it holds a separator, a quote or a line break (F143)
+        static string QuoteCsv(string Field)
+        {
+            if (Field.IndexOfAny(new char[] { ',', '"', '\r', '\n' }) < 0)
+                return Field;
+
+            return "\"" + Field.Replace("\"", "\"\"") + "\"";
+        }
+
         private void MnuExit_Click(object? sender, RoutedEventArgs e)
         {
             Close();
@@ -996,29 +1155,41 @@ namespace LogicAnalyzer
         {
             Dispatcher.UIThread.InvokeAsync(async () =>
             {
-                clearRegions();
-
-                if (!e.Success)
-                {
-                    await this.ShowError("Error", "Error capturing samples, try again and if the error persist restart the application and the device.");
-                }
-
-                updateChannels();
-
-                sampleViewer.Bursts = session.Bursts?.Select(b => b.BurstSampleStart).ToArray();
-                sampleMarker.Bursts = session.Bursts;
-
+                // The controls are restored first, so that nothing below can leave the window in its capture state (F134)
                 btnCapture.IsEnabled = true;
                 btnRepeat.IsEnabled = true;
                 btnOpenClose.IsEnabled = true;
                 btnAbort.IsEnabled = false;
-                mnuSave.IsEnabled = true;
-                mnuExport.IsEnabled = true;
+                mnuNew.IsEnabled = true;
+                mnuOpen.IsEnabled = true;
 
                 mnuSettings.IsEnabled = driver?.DriverType == AnalyzerDriverType.Serial && (driver.DeviceVersion?.Contains("WIFI") ?? false);
 
+                if (!e.Success)
+                {
+                    await this.ShowError("Error", "Error capturing samples, try again and if the error persist restart the application and the device.");
+
+                    // The previous capture stays on screen, with its session: the failed one has no samples, and updateChannels
+                    // threw on them (F134)
+                    return;
+                }
+
+                // The session is the captured one only now that it has samples: assigned when the capture started, a capture
+                // that failed, or one still running, left the previous samples on screen with a session that had none (F120).
+                // e.Session is the session the capture was started with
+                SetSession(e.Session);
+
+                clearRegions();
+
+                updateChannels();
+
+                mnuSave.IsEnabled = true;
+                mnuExport.IsEnabled = true;
+
                 scrSamplePos.Maximum = session.TotalSamples - 1;
-                updateSamplesInDisplay(session.PreTriggerSamples - 2, Math.Max(session.PreTriggerSamples - 10, 0));
+                // Opens 100 samples wide (or a tenth of a short capture) from just before the trigger, as Open and New do: the
+                // width given was pre-trigger samples - 10 (F163)
+                updateSamplesInDisplay(Math.Max(session.PreTriggerSamples - 10, 0), Math.Min(100, session.TotalSamples / 10));
 
                 LoadInfo();
                 GetPowerStatus();
@@ -1068,9 +1239,10 @@ namespace LogicAnalyzer
 
                     }
 
+                    // The capture-completed handler is subscribed once, below: subscribed here too, every completion was
+                    // processed twice (F145)
                     if (driver != null)
                     {
-                        driver.CaptureCompleted += Driver_CaptureCompleted;
                         lblBootloader.IsVisible = true;
                         lblInfo.IsVisible = true;
                     }
@@ -1109,8 +1281,10 @@ namespace LogicAnalyzer
                 btnRepeat.IsEnabled = false;
                 mnuSettings.IsEnabled = false;
                 tmrPower.Change(Timeout.Infinite, Timeout.Infinite);
-                lblBootloader.IsVisible = true;
-                lblInfo.IsVisible = true;
+                // Hidden with the device, as is Forget, whose stale icon would close a later connection (F163)
+                lblBootloader.IsVisible = false;
+                lblInfo.IsVisible = false;
+                lblForget.IsVisible = false;
                 currentKnownDevice = null;
             }
 
@@ -1187,12 +1361,16 @@ namespace LogicAnalyzer
 
                     if (knownDevice != null)
                     {
-                        currentKnownDevice = knownDevice;
-                        lblForget.IsVisible = true;
-                        return new MultiAnalyzerDriver(detected
+                        var knownDriver = new MultiAnalyzerDriver(detected
                             .OrderBy(d => knownDevice.Entries.First(e => e.SerialNumber == d.SerialNumber).Order)
                             .Select(d => d.PortName)
                             .ToArray());
+
+                        // Set once connected: set before, a failed connection left them, and a later Forget deleted this
+                        // registration and closed whichever device was connected (F159)
+                        currentKnownDevice = knownDevice;
+                        lblForget.IsVisible = true;
+                        return knownDriver;
                     }
                     else
                     {
@@ -1207,12 +1385,15 @@ namespace LogicAnalyzer
                             {
                                 var cdev = dlg.ComposedDevice;
                                 StoreKnownDevice(cdev);
-                                currentKnownDevice = cdev;
-                                lblForget.IsVisible = true;
-                                return new MultiAnalyzerDriver(detected
+                                var composedDriver = new MultiAnalyzerDriver(detected
                                     .OrderBy(d => dlg.ComposedDevice.Entries.First(e => e.SerialNumber == d.SerialNumber).Order)
                                     .Select(d => d.PortName)
                                     .ToArray());
+
+                                // Set once connected (F159)
+                                currentKnownDevice = cdev;
+                                lblForget.IsVisible = true;
+                                return composedDriver;
 
                             }
                             else
@@ -1324,7 +1505,28 @@ namespace LogicAnalyzer
                 return;
             }
             //preserveSamples = true;
-            await BeginCapture();
+
+            // A new session from the current one (keeping its channel names, colours and hidden channels), with the counts it
+            // was captured with: edits rewrite those on the session, and Repeat captured with the edited ones (F140)
+            var repeat = session.CloneSettings();
+
+            if (repeatSettings != null)
+            {
+                repeat.PreTriggerSamples = repeatSettings.PreTriggerSamples;
+                repeat.PostTriggerSamples = repeatSettings.PostTriggerSamples;
+                repeat.LoopCount = repeatSettings.LoopCount;
+            }
+
+            await BeginCapture(repeat);
+        }
+
+        // Makes a captured, opened or new session the current one. The copied samples belong to the previous one (F119), and
+        // its settings are kept for Repeat (F140)
+        private void SetSession(CaptureSession NewSession)
+        {
+            session = NewSession;
+            repeatSettings = NewSession.CloneSettings();
+            copiedSamples = null;
         }
 
         private async void btnCapture_Click(object? sender, RoutedEventArgs e)
@@ -1339,18 +1541,19 @@ namespace LogicAnalyzer
             if (!await dialog.ShowDialog<bool>(this))
                 return;
 
-            session = dialog.SelectedSettings;
+            // Not made the current session here: it becomes so when the capture completes (F120)
+            var captureSession = dialog.SelectedSettings;
             //preserveSamples = false;
-            
+
             tmrPower.Change(Timeout.Infinite, Timeout.Infinite);
 
             try
             {
-                if(!await BeginCapture())
+                if(!await BeginCapture(captureSession))
                     return;
 
                 var settingsFile = $"cpSettings{driver.DriverType}.json";
-                var settings = session.Clone();
+                var settings = captureSession.Clone();
                 
                 foreach(var channel in settings.CaptureChannels)
                     channel.Samples = null;
@@ -1372,14 +1575,19 @@ namespace LogicAnalyzer
             btnRepeat.IsEnabled = true;
             btnOpenClose.IsEnabled = true;
             btnAbort.IsEnabled = false;
+            // Re-enabled as the capture's completion does: Network settings stayed disabled after an Abort (F163), and Open and
+            // New are disabled during a capture (F133)
+            mnuSettings.IsEnabled = driver?.DriverType == AnalyzerDriverType.Serial && (driver.DeviceVersion?.Contains("WIFI") ?? false);
+            mnuNew.IsEnabled = true;
+            mnuOpen.IsEnabled = true;
         }
 
-        private async Task<bool> BeginCapture()
+        private async Task<bool> BeginCapture(CaptureSession CaptureSession)
         {
             if (driver == null)
                 return false;
 
-            var error = driver.StartCapture(session);
+            var error = driver.StartCapture(CaptureSession);
 
             if (error != CaptureError.None)
             {
@@ -1392,6 +1600,10 @@ namespace LogicAnalyzer
             btnOpenClose.IsEnabled = false;
             btnAbort.IsEnabled = true;
             mnuSettings.IsEnabled = false;
+            // Opening a file or a new document replaced the driver and session, so the device's result was discarded and
+            // Abort stopped the emulator instead of the device (F133)
+            mnuNew.IsEnabled = false;
+            mnuOpen.IsEnabled = false;
             return true;
         }
 
@@ -1451,9 +1663,10 @@ namespace LogicAnalyzer
                     if (string.IsNullOrWhiteSpace(file))
                         return;
 
+                    // The clone carries the session's own pre-trigger count and loop count. They were taken from the viewer,
+                    // whose PreSamples every edit sets to 0, which truncated the file (F129), and from the burst markers, whose
+                    // count is LoopCount + 1 for measured bursts and 0 otherwise, which made the file unopenable (F128)
                     var sets = session.Clone();
-                    sets.PreTriggerSamples = sampleViewer.PreSamples;
-                    sets.LoopCount = sampleViewer.Bursts?.Length ?? 0;
 
                     ExportedCapture ex = new ExportedCapture { Settings = sets, SelectedRegions = sampleViewer.Regions };
 
@@ -1480,16 +1693,34 @@ namespace LogicAnalyzer
                         return;
 
                     ExportedCapture? ex = null;
+                    string content = File.ReadAllText(file);
                     try
                     {
-                        ex = JsonConvert.DeserializeObject<ExportedCapture>(File.ReadAllText(file), new JsonConverter[] { new SampleRegion.SampleRegionConverter() });
+                        ex = JsonConvert.DeserializeObject<ExportedCapture>(content, new JsonConverter[] { new SampleRegion.SampleRegionConverter() });
                     }
-                    catch { }
+                    catch (Exception loadError)
+                    {
+                        // A V3.x capture stores its channels as numbers, with the names apart, which this format cannot read:
+                        // V4 to V5.1 read it through this fallback, which V6 dropped (F138)
+                        ex = LoadOldCapture(content);
 
-                    if (ex == null)
+                        // Load errors are reported: the empty catch hid them, and the file silently did not open (F137)
+                        if (ex == null)
+                        {
+                            await this.ShowError("Cannot open file", $"The file is not a valid capture: {loadError.Message}");
+                            return;
+                        }
+                    }
+
+                    // A file with no settings made the session null, leaving the previous capture on screen with no session,
+                    // and a click on the ruler then crashed the app (F137)
+                    if (ex == null || ex.Settings == null || ex.Settings.CaptureChannels == null)
+                    {
+                        await this.ShowError("Cannot open file", "The file is not a valid capture: it has no capture settings.");
                         return;
+                    }
 
-                    session = ex.Settings;
+                    SetSession(ex.Settings);
 
                     if (ex.Samples != null)
                     {
@@ -1522,6 +1753,55 @@ namespace LogicAnalyzer
             }
         }
 
+        // A capture saved by V3.x, converted as V4 to V5.1 converted it; null if the content is not one (F138)
+        private static ExportedCapture? LoadOldCapture(string Content)
+        {
+            OldExportedCapture? old;
+
+            try
+            {
+                old = JsonConvert.DeserializeObject<OldExportedCapture>(Content, new JsonConverter[] { new SampleRegion.SampleRegionConverter() });
+            }
+            catch
+            {
+                return null;
+            }
+
+            if (old?.Settings == null)
+                return null;
+
+            var oldset = old.Settings;
+
+            AnalyzerChannel[] channels = new AnalyzerChannel[oldset.CaptureChannels.Length];
+            for (int buc = 0; buc < channels.Length; buc++)
+                channels[buc] = new AnalyzerChannel
+                {
+                    ChannelName = (oldset.ChannelTexts?.Length ?? 0) > buc ? oldset.ChannelTexts![buc] : "",
+                    ChannelNumber = (int)oldset.CaptureChannels[buc]
+                };
+
+            var newSettings = new CaptureSession
+            {
+                CaptureChannels = channels,
+                Frequency = oldset.Frequency,
+                PostTriggerSamples = oldset.PostTriggerSamples,
+                PreTriggerSamples = oldset.PreTriggerSamples,
+                LoopCount = 0,
+                TriggerBitCount = oldset.TriggerBitCount,
+                TriggerChannel = oldset.TriggerChannel,
+                TriggerInverted = oldset.TriggerInverted,
+                TriggerPattern = oldset.TriggerPattern,
+                TriggerType = (TriggerType)oldset.TriggerType
+            };
+
+            return new ExportedCapture
+            {
+                Samples = old.Samples,
+                Settings = newSettings,
+                SelectedRegions = old.SelectedRegions
+            };
+        }
+
         void LoadInfo()
         {
 
@@ -1533,7 +1813,8 @@ namespace LogicAnalyzer
             lblSamples.Text = String.Format("{0:n0}", session.TotalSamples);
             lblChannels.Text = session.CaptureChannels.Length.ToString();
             lblTrigger.Text = $"{triggerType}, channel {session.TriggerChannel + 1}";
-            lblValue.Text = session.TriggerType == 0 ? (session.TriggerInverted ? "Negative" : "Positive") : GenerateStringTrigger(session.TriggerPattern, session.TriggerBitCount);
+            // A Blast capture is edge-triggered too: its value showed blank, as a zero-bit pattern (F163)
+            lblValue.Text = session.TriggerType == TriggerType.Edge || session.TriggerType == TriggerType.Blast ? (session.TriggerInverted ? "Negative" : "Positive") : GenerateStringTrigger(session.TriggerPattern, session.TriggerBitCount);
         }
 
         private string GenerateStringTrigger(ushort triggerPattern, int bitCount)
@@ -1607,7 +1888,16 @@ namespace LogicAnalyzer
             sampleViewer.BeginUpdate();
             sampleViewer.PreSamples = session.PreTriggerSamples;
             sampleViewer.SetChannels(session.CaptureChannels, session.Frequency);
+            // The burst markers are the session's, for a capture and for Open and New alike: set only after a capture, the
+            // previous capture's stayed on an opened or new file (F136)
+            sampleViewer.Bursts = session.Bursts?.Select(b => b.BurstSampleStart).ToArray();
             sampleViewer.EndUpdate();
+
+            sampleMarker.Bursts = session.Bursts;
+
+            // The user marker belonged to the previous session's samples (F141)
+            sampleMarker.ClearUserMarker();
+            updateUserMarkers(null);
 
             samplePreviewer.UpdateSamples(session.CaptureChannels, session.TotalSamples);
             samplePreviewer.ViewPosition = sampleViewer.FirstSample;

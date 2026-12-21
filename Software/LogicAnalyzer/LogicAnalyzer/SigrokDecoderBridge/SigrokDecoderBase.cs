@@ -169,8 +169,9 @@ namespace SigrokDecoderBridge
                 thisModule = Py.CreateScope(decoderName + "_bridge");
 
                 //Import the decoder and store reference
-                thisModule.Exec($"import {decoderName}");
-                decoder = thisModule.Eval($"{decoderName}.Decoder()");
+                // Import by name rather than with an 'import' statement: names such as xy2-100 are not Python identifiers (F176)
+                thisModule.Import(decoderName, "_decoder_module");
+                decoder = thisModule.Eval("_decoder_module.Decoder()");
                 decoder.cObj = this.ToPython();
                 decoderObject = decoder;
 
@@ -416,6 +417,9 @@ namespace SigrokDecoderBridge
                 }
 
                 currentState.Clear();
+                // Drop what an earlier run left behind, including one that failed part way (F170)
+                lastState.Clear();
+                indexedChannels.Clear();
 
                 for (int buc = 0; buc < channels.Count; buc++)
                 {
@@ -437,57 +441,84 @@ namespace SigrokDecoderBridge
                 currentSample = -1;
                 registeredOutputs.Clear();
 
+                // Errors propagate to the caller, which reports them per decoder; the finally clears the per-run state (F170)
                 try
                 {
+                    // The decoder object is reused between runs, so restart the position and match state it sees;
+                    // only currentSample used to be reset (F178)
+                    decoder.samplenum = 0;
+                    decoder.matched = PyObject.None;
 
-                    decoder.start();
-                    decoder.reset();
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine(ex.Message);
-                }
-                //Initialize metadata (if needed)
-                if (decoderObject.HasAttr("metadata"))
-                    decoder.metadata(SRD_CONF_SAMPLERATE, SamplingRate);
+                    // libsigrokdecode's order: reset() (here, because the object is reused), metadata(), then start().
+                    // Calling reset() after start() discarded what start() set from the options (F168)
+                    if (decoderObject.HasAttr("reset"))
+                        decoder.reset();
 
-                foreach (var input in Inputs)
-                {
-                    switch (input)
+                    //Initialize metadata (if needed)
+                    if (decoderObject.HasAttr("metadata"))
+                        decoder.metadata(SRD_CONF_SAMPLERATE, SamplingRate);
+
+                    try
                     {
-                        case "logic":
-                            try
-                            {
-                                decoder.decode();
-                            }
-                            catch { }
-                            break;
 
-                        default:
-
-                            var inputValues = provider.GetInput(input);
-
-                            if (inputValues != null)
-                            {
-                                foreach (var inputVal in inputValues)
-                                {
-                                    decoder.decode(inputVal.StartSample, inputVal.EndSample, inputVal.Value);
-                                }
-
-                            }
-                            break;
+                        decoder.start();
                     }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine(ex.Message);
+                        // Do not decode with a decoder whose start() failed (F170)
+                        throw;
+                    }
+
+                    foreach (var input in Inputs)
+                    {
+                        switch (input)
+                        {
+                            case "logic":
+                                try
+                                {
+                                    decoder.decode();
+                                }
+                                // Running out of samples ends decode() with EOFError, as in libsigrokdecode; any other
+                                // exception is a decoder error and propagates (F170, F174)
+                                catch (PythonException ex) when (IsEOFError(ex)) { }
+                                break;
+
+                            default:
+
+                                var inputValues = provider.GetInput(input);
+
+                                if (inputValues != null)
+                                {
+                                    foreach (var inputVal in inputValues)
+                                    {
+                                        decoder.decode(inputVal.StartSample, inputVal.EndSample, inputVal.Value);
+                                    }
+
+                                }
+                                break;
+                        }
+                    }
+
+                    GenerateOutputs();
+
+                    var ann = GenerateAnnotations();
+
+                    return ann;
                 }
-
-                GenerateOutputs();
-
-                var ann = GenerateAnnotations();
-
-                currentState.Clear();
-                indexedChannels.Clear();
-
-                return ann;
+                finally
+                {
+                    currentState.Clear();
+                    indexedChannels.Clear();
+                }
             }
+        }
+
+        private static bool IsEOFError(PythonException ex)
+        {
+            using var builtins = Py.Import("builtins");
+            using var eofError = builtins.GetAttr("EOFError");
+            return ex.Type.IsSubclass(eofError);
         }
 
         private void GenerateOutputs()
@@ -734,6 +765,19 @@ namespace SigrokDecoderBridge
                     }
                 }
 
+                // In libsigrokdecode wait([]) waits for the next sample, like wait(); an empty list never matched (F182)
+                if (cnd.Count == 0)
+                {
+                    var nCond = new WaitCondition();
+                    nCond.AddParameter(new WaitConditionParameter
+                    {
+                        Channel = 1,
+                        ConditionType = WaitConditionType.Skip
+                    });
+
+                    cnd.Add(nCond);
+                }
+
                 if (cnd.Any(cnd => cnd.IsZeroSkip()))
                 {
                     PyTuple output;
@@ -828,6 +872,13 @@ namespace SigrokDecoderBridge
             var keys = (string[])GetKeys(condition.keys());
             var values = (string[])GetKeys(condition.values());
 
+            // Channel keys are converted as integers, not parsed from str(): on Python 3.7-3.10 str() of an IntEnum
+            // key such as Pin.CLK is 'Pin.CLK' (F169)
+            var keyObjects = new List<PyObject>();
+
+            foreach (PyObject keyObject in condition.keys())
+                keyObjects.Add(keyObject);
+
             for (int buc = 0; buc < keys.Length; buc++)
             {
                 string key = keys[buc];
@@ -856,7 +907,7 @@ namespace SigrokDecoderBridge
                     {
                         param = new WaitConditionParameter
                         {
-                            Channel = int.Parse(key)
+                            Channel = new PyInt(keyObjects[buc]).ToInt32()
                         };
 
                         switch (val)
@@ -877,6 +928,10 @@ namespace SigrokDecoderBridge
                                 param.ConditionType = WaitConditionType.Edge;
                                 break;
                             case "s":
+                                param.ConditionType = WaitConditionType.Stable;
+                                break;
+                            // 'n' (no edge) is libsigrokdecode's name for a stable pin; it fell through to Skip (F182)
+                            case "n":
                                 param.ConditionType = WaitConditionType.Stable;
                                 break;
                             default:

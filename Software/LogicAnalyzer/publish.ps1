@@ -7,8 +7,11 @@ param (
 $projectNames = @("LogicAnalyzer", "TerminalCapture")
 $mergedName = "all-in-one_$packageVersion"
 
+# Paths are relative to this script's folder, not the current directory, so running it from elsewhere
+# neither fails the builds nor wipes that folder's siblings (F191).
+
 # Crear la carpeta de paquetes si no existe
-$packagesDir = "..\Packages"
+$packagesDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\Packages"))
 if (-not (Test-Path $packagesDir)) {
     New-Item -ItemType Directory -Path $packagesDir
 }
@@ -17,7 +20,7 @@ if (-not (Test-Path $packagesDir)) {
 Get-ChildItem -Path $packagesDir -Directory | Remove-Item -Recurse -Force
 
 # Crea la carpeta de mezcla si no existe
-$mergedDir = "..\Merged"
+$mergedDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\Merged"))
 if (-not (Test-Path $mergedDir)) {
     New-Item -ItemType Directory -Path $mergedDir
 }
@@ -34,14 +37,14 @@ foreach($projectName in $projectNames)
     $packageName = $projectName.ToLower() + "_" + $packageVersion
 
     # Ruta al archivo .csproj del proyecto que deseas publicar
-    $projectPath = ".\$projectName\$projectName.csproj"
+    $projectPath = Join-Path $PSScriptRoot "$projectName\$projectName.csproj"
 
     # Leer la versión del framework desde el archivo .csproj
     [xml]$csproj = Get-Content $projectPath
     $targetFramework = $csproj.Project.PropertyGroup.TargetFramework
 
     # Ruta a la carpeta de publicación
-    $publishDir = ".\$projectName\bin\Release\$targetFramework\publish"
+    $publishDir = Join-Path $PSScriptRoot "$projectName\bin\Release\$targetFramework\publish"
 
     # Limpiar la carpeta de publicación
     if (Test-Path $publishDir) {
@@ -50,15 +53,19 @@ foreach($projectName in $projectNames)
 
     # Compilar el proyecto
     dotnet build $projectPath -c Release
+    # Stop on a failed build rather than packaging an empty or stale output (F191).
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build failed for $projectName (exit code $LASTEXITCODE)" }
 
     # Obtener todos los perfiles de publicación
-    $profiles = Get-ChildItem -Path ".\$projectName\" -Recurse -Filter "*.pubxml" | Select-Object -ExpandProperty FullName
+    $profiles = Get-ChildItem -Path (Join-Path $PSScriptRoot $projectName) -Recurse -Filter "*.pubxml" | Select-Object -ExpandProperty FullName
 
     # Publicar usando cada perfil
     foreach ($profile in $profiles) {
         $profileName = [System.IO.Path]::GetFileNameWithoutExtension($profile)
         Write-Host "Publicando perfil: $profileName"
         dotnet publish $projectPath -c Release -p:PublishProfile=$profileName
+        # Stop on a failed publish (F191).
+        if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $projectName, profile $profileName (exit code $LASTEXITCODE)" }
     }
 
     # Empaquetar los resultados
@@ -70,7 +77,18 @@ foreach($projectName in $projectNames)
         Write-Host "Copia de $subDir a $mergedDir\$architecture"
 
         # Copiar los archivos a la carpeta de mezcla
-        Copy-Item -Recurse -Force $subDir.FullName $mergedDir
+        # Without overwriting: a file already merged from an earlier project is kept. Otherwise TerminalCapture's
+        # Roslyn 4.10 DLLs (via Terminal.Gui) replace the GUI's 4.12 ones and the decoders fail to load. Keep
+        # LogicAnalyzer first in $projectNames so the GUI's copies win; 4.12 also satisfies TerminalCapture (F190).
+        $mergedArchDir = Join-Path $mergedDir $architecture
+        Get-ChildItem -LiteralPath $subDir.FullName -Recurse -File | ForEach-Object {
+            $relativePath = $_.FullName.Substring($subDir.FullName.Length).TrimStart('\', '/')
+            $mergedFile = Join-Path $mergedArchDir $relativePath
+            if (-not (Test-Path -LiteralPath $mergedFile)) {
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mergedFile) | Out-Null
+                Copy-Item -LiteralPath $_.FullName -Destination $mergedFile
+            }
+        }
 
         Write-Host "Empaquetando $subDir en $zipPath"
 
@@ -86,7 +104,9 @@ foreach($projectName in $projectNames)
             $wslZipPath = wsl -e bash -c "wslpath -a '$zipPath'"
 
             # Usar WSL para empaquetar y establecer el atributo de ejecutable
-            wsl -e bash -c "cd $wslPath && chmod +x $projectName && zip -r $wslZipPath ."
+            # Paths quoted so spaces survive bash, and a failed zip stops the script (F191).
+            wsl -e bash -c "cd '$wslPath' && chmod +x '$projectName' && zip -r '$wslZipPath' ."
+            if ($LASTEXITCODE -ne 0) { throw "Packaging $zipPath failed (exit code $LASTEXITCODE)" }
         } else {
             Compress-Archive -Path "$($subDir.FullName)\*" -DestinationPath $zipPath
         }
@@ -114,8 +134,10 @@ foreach ($subDir in $mergedSubDirs) {
         $wslZipPath = wsl -e bash -c "wslpath -a '$zipPath'"
 
         # Usar WSL para empaquetar y establecer el atributo de ejecutable de todos los archivos que coincidan con el nombre del proyecto
-        wsl -e bash -c "cd $wslPath && chmod +x $projectNames && zip -r $wslZipPath ."
-        
+        # Paths quoted so spaces survive bash, and a failed zip stops the script (F191).
+        wsl -e bash -c "cd '$wslPath' && chmod +x $projectNames && zip -r '$wslZipPath' ."
+        if ($LASTEXITCODE -ne 0) { throw "Packaging $zipPath failed (exit code $LASTEXITCODE)" }
+
     } else {
         Compress-Archive -Path "$($subDir.FullName)\*" -DestinationPath $zipPath
     }

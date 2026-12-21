@@ -10,9 +10,11 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
 
-Regex regAddressPort = new Regex("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+\\:[0-9]+");
-Regex regAddress = new Regex("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+");
-LogicAnalyzerDriver? driver = null;
+// Anchored, and each octet 0-255: unanchored, they let junk such as '1.2.3.4:5000' through as an address (F68)
+Regex regAddressPort = new Regex("^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}\\:[0-9]+$");
+Regex regAddress = new Regex("^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$");
+// The capture's driver: a LogicAnalyzerDriver, or for chained devices a MultiAnalyzerDriver (I20)
+AnalyzerDriverBase? driver = null;
 
 TaskCompletionSource<CaptureEventArgs> captureCompletedTask;
 
@@ -32,7 +34,27 @@ async Task<int> Capture(CLCaptureOptions opts)
     bool isNetworkAddress = regAddressPort.IsMatch(opts.AddressPort);
     var ports = SerialPort.GetPortNames();
 
-    if (!isNetworkAddress && !ports.Any(p => p.ToLower() == opts.AddressPort.ToLower()))
+    // Chained devices (I20): their serial ports, the master first, captured through MultiAnalyzerDriver
+    string[] chainPorts = opts.AddressPort.Split(",", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    bool chained = chainPorts.Length > 1;
+
+    if (chained)
+    {
+        if (chainPorts.Length > 5)
+        {
+            Console.WriteLine("At most 5 devices can be chained.");
+            return -1;
+        }
+
+        var missing = chainPorts.Where(c => !ports.Any(p => p.ToLower() == c.ToLower())).ToArray();
+
+        if (missing.Length > 0)
+        {
+            Console.WriteLine($"Cannot find the serial port(s) {string.Join(", ", missing)}; chained devices are given by their serial ports.");
+            return -1;
+        }
+    }
+    else if (!isNetworkAddress && !ports.Any(p => p.ToLower() == opts.AddressPort.ToLower()))
     {
         Console.WriteLine("Cannot find specified serial port or address has an incorrect format.");
         return -1;
@@ -83,7 +105,8 @@ async Task<int> Capture(CLCaptureOptions opts)
 
         channels = opts.Channels?.Split(",", StringSplitOptions.RemoveEmptyEntries).Select(c => new CLChannel(c)).ToArray();
 
-        if (channels == null || channels.Any(c => c.ChannelNumber < 1 || c.ChannelNumber > 24))
+        // 24 a device, chained devices numbered on from the master's (MultiAnalyzerDriver)
+        if (channels == null || channels.Any(c => c.ChannelNumber < 1 || c.ChannelNumber > 24 * chainPorts.Length))
         {
             Console.WriteLine("Specified capture channels out of range.");
             return -1;
@@ -209,6 +232,29 @@ async Task<int> Capture(CLCaptureOptions opts)
         return -1;
     }
 
+    // MultiAnalyzerDriver's conditions (I20): the master's trigger starts every device, through its trigger output, which
+    // only a Complex or Fast trigger drives, or in a history capture an Edge trigger too; no bursts; and each device keeps
+    // its own system clock
+    if (chained)
+    {
+        string? problem = null;
+
+        if (!opts.History && trigger.TriggerType != TriggerType.Complex && trigger.TriggerType != TriggerType.Fast)
+            problem = "A chained capture takes a Complex or Fast trigger, on the master's channels 1-16 (a history capture an Edge trigger too).";
+        else if (opts.History && trigger.TriggerType == TriggerType.Blast)
+            problem = "A chained history capture takes an Edge, Complex or Fast trigger on the master's channels.";
+        else if (opts.BurstCount > 1)
+            problem = "A chained capture cannot be taken in bursts.";
+        else if (opts.SystemClockHz > 0)
+            problem = "A chained capture cannot set the system clock.";
+
+        if (problem != null)
+        {
+            Console.WriteLine(problem);
+            return -1;
+        }
+    }
+
     CaptureSession session = new CaptureSession();
     session.Frequency = opts.SamplingFrequency;
     session.PreTriggerSamples = opts.PreSamples;
@@ -238,9 +284,16 @@ async Task<int> Capture(CLCaptureOptions opts)
 
     Console.WriteLine($"Opening logic analyzer in {opts.AddressPort}...");
 
+    // The driver as what it is, for the Breadbox extensions: the single device's, or the chained devices' (I20)
+    LogicAnalyzerDriver? single = null;
+    MultiAnalyzerDriver? multi = null;
+
     try
     {
-        driver = new LogicAnalyzerDriver(opts.AddressPort);
+        if (chained)
+            driver = multi = new MultiAnalyzerDriver(chainPorts);
+        else
+            driver = single = new LogicAnalyzerDriver(opts.AddressPort);
     }
     catch (Exception ex)
     {
@@ -255,9 +308,18 @@ async Task<int> Capture(CLCaptureOptions opts)
     Console.WriteLine($"Device buffer size: {driver.BufferSize}");
 
     // The Breadbox extensions, if the device has them (I13): the capture then ends with the device's status block, and can
-    // have a timeout. Over USB only; --stock keeps to the stock protocol
+    // have a timeout. Over USB only; --stock keeps to the stock protocol. Chained, every device must have them, and the
+    // master's are shown (I20)
     string deviceVersion = driver.DeviceVersion ?? "";
-    BreadboxInfo? breadboxInfo = !opts.Stock && !isNetworkAddress && driver.EnableBreadboxExtensions() ? driver.Breadbox : null;
+    BreadboxInfo? breadboxInfo = null;
+
+    if (!opts.Stock && !isNetworkAddress)
+    {
+        if (single != null && single.EnableBreadboxExtensions())
+            breadboxInfo = single.Breadbox;
+        else if (multi != null && multi.EnableBreadboxExtensions())
+            breadboxInfo = multi.Breadbox;
+    }
 
     if (breadboxInfo != null)
         Console.WriteLine($"Breadbox extensions: protocol {breadboxInfo.Protocol}, system clock {breadboxInfo.SystemClockHz} Hz, serial {breadboxInfo.Serial}");
@@ -271,7 +333,10 @@ async Task<int> Capture(CLCaptureOptions opts)
             return -1;
         }
 
-        driver.CaptureTimeoutMs = opts.TimeoutMs;
+        if (multi != null)
+            multi.CaptureTimeoutMs = opts.TimeoutMs;
+        else
+            single!.CaptureTimeoutMs = opts.TimeoutMs;
     }
 
     // A system clock other than the nominal (I15): set before the rates are checked, since they follow it
@@ -284,7 +349,7 @@ async Task<int> Capture(CLCaptureOptions opts)
             return -1;
         }
 
-        if (!driver.SetSystemClock(opts.SystemClockHz))
+        if (!single!.SetSystemClock(opts.SystemClockHz))
         {
             driver.Dispose();
             Console.WriteLine($"The device did not set its system clock to {opts.SystemClockHz} Hz: it takes {breadboxInfo.SystemClockMinHz}-{breadboxInfo.SystemClockMaxHz} Hz, in whole kHz its PLL makes exactly.");
@@ -295,25 +360,31 @@ async Task<int> Capture(CLCaptureOptions opts)
     }
 
     int[] channelNumbers = session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
-    var limits = opts.History ? driver.GetHistoryLimits(channelNumbers) : driver.GetLimits(channelNumbers);
+    // A history capture's conditions, from the single device's driver or the chained devices' (I20)
+    bool supportsHistory = multi != null ? multi.SupportsHistory : single!.SupportsHistory;
+    Func<int[], CaptureLimits> historyLimits = multi != null ? multi.GetHistoryLimits : single!.GetHistoryLimits;
+    Func<int[], int> historyMaxFrequency = multi != null ? multi.GetHistoryMaxFrequency : single!.GetHistoryMaxFrequency;
+    Func<int, int> historyMaxPostSamples = multi != null ? multi.GetHistoryMaxPostSamples : single!.GetHistoryMaxPostSamples;
+    var limits = opts.History ? historyLimits(channelNumbers) : driver.GetLimits(channelNumbers);
 
     if (opts.History)
     {
         // A history capture (I16): the driver's conditions (LogicAnalyzerDriver.ValidateSettings), each with its message
         string? problem = null;
-        int maxPost = driver.GetHistoryMaxPostSamples(opts.SamplingFrequency);
+        int maxPost = historyMaxPostSamples(opts.SamplingFrequency);
 
-        if (!driver.SupportsHistory)
-            problem = "History captures need the device's Breadbox extensions at protocol 3 or later, over USB, which are not in use.";
+        if (!supportsHistory)
+            problem = chained ? "Chained history captures need every device's Breadbox extensions at protocol 6 or later, over USB, which are not in use." :
+                                "History captures need the device's Breadbox extensions at protocol 3 or later, over USB, which are not in use.";
         else if (session.TriggerType == TriggerType.Blast)
             problem = "A history capture takes an Edge, Complex or Fast trigger, not Blast.";
         else if (session.TriggerType == TriggerType.Edge && session.TriggerChannel > driver.ChannelCount - 1)
             problem = $"A history capture's Edge trigger must be on a channel (1-{driver.ChannelCount}), not the external trigger.";
         else if (session.LoopCount != 0)
             problem = "History captures cannot be taken in bursts.";
-        else if (opts.SamplingFrequency > driver.GetHistoryMaxFrequency(channelNumbers) || opts.SamplingFrequency < driver.MinFrequency)
+        else if (opts.SamplingFrequency > historyMaxFrequency(channelNumbers) || opts.SamplingFrequency < driver.MinFrequency)
             problem = $"Requested sampling frequency out of the device's history capture range for these channels " +
-                      $"({driver.MinFrequency}-{driver.GetHistoryMaxFrequency(channelNumbers)}; above {driver.MaxFrequency}, channels 1-14 only).";
+                      $"({driver.MinFrequency}-{historyMaxFrequency(channelNumbers)}; above {driver.MaxFrequency}, channels 1-14 only).";
         else if (session.PostTriggerSamples < limits.MinPostSamples || session.TotalSamples > limits.MaxTotalSamples)
             problem = $"A history capture of these channels takes at least {limits.MinPostSamples} post-trigger samples and at most {limits.MaxTotalSamples} in all.";
         else if (session.PostTriggerSamples > maxPost)
@@ -681,13 +752,14 @@ int Configure(CLNetworkOptions opts)
         return -1;
     }
 
-    if (opts.AccessPoint.Length > 32)
+    // ASCII only: the device stores bytes, and any other character arrived as '?' (F54)
+    if (opts.AccessPoint.Length > 32 || opts.AccessPoint.Any(c => c > 0x7F))
     {
         Console.WriteLine("Invalid access point name.");
         return -1;
     }
 
-    if (opts.Password.Length > 63)
+    if (opts.Password.Length > 63 || opts.Password.Any(c => c > 0x7F))
     {
         Console.WriteLine("Invalid password.");
         return -1;

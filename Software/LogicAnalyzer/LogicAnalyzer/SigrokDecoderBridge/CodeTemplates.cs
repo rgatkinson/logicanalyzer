@@ -20,10 +20,12 @@ namespace SigrokDynamicDecoders
 }}
 
 ";
+        // {1} is a complete, escaped C# string literal (quotes included), so an odd folder name cannot break the
+        // generated code (F166)
         public const string DecoderTemplate = @"
 public class Decoder{0} : SigrokDecoderBase
 {{
-    protected override string decoderName => ""{1}"";
+    protected override string decoderName => {1};
 }}
 ";
     }

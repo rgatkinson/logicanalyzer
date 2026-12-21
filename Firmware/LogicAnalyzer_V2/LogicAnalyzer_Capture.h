@@ -33,6 +33,7 @@ typedef struct
     uint32_t armedMicros;           //Time from the start of the capture to its end
     bool tailUnknown;               //GetBuffer could not place the samples, and returned none (F2)
     bool triggerNotFound;           //SetFindTrigger asked GetBuffer to find the trigger in the samples, and it could not (I21)
+    int32_t triggerInputOffset;     //A history capture's: samples from the trigger sample to the first with the trigger input (GPIO1, the chain line) set; -1 otherwise (I20)
 
 } CAPTURE_STATUS;
 
@@ -49,7 +50,8 @@ bool StartCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, co
 //The trigger of a history capture (I16)
 typedef enum
 {
-    HISTORY_TRIGGER_EDGE,       //An edge of one channel: triggerPinBase, its value 1 for a falling edge
+    HISTORY_TRIGGER_EDGE,       //An edge of one channel: triggerPinBase, its value 1 for a falling edge. Or, with triggerPinBase
+                                //MAX_CHANNELS, the trigger input itself rising: a chained board's (I20), which drives nothing
     HISTORY_TRIGGER_COMPLEX,    //A pattern of up to 16 channels, as StartCaptureComplex's
     HISTORY_TRIGGER_FAST        //A pattern of up to 5 channels, as StartCaptureFast's
 

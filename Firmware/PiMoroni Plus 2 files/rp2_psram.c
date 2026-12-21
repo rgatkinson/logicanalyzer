@@ -2,11 +2,51 @@
 #include "hardware/structs/qmi.h"
 #include "hardware/structs/xip_ctrl.h"
 #include "hardware/sync.h"
+#include "hardware/clocks.h"
+#include "hardware/gpio.h"
 #include "rp2_psram.h"
 
 //Add module "hardware_structs and hardware_sync"
 
+// The QMI's M1 (PSRAM) timing for the current system clock. It calls clock_get_hz and divides
+// (64-bit, by a library helper), which may run from flash, so it must not be called while the QMI
+// is in direct mode: XIP is unavailable then, and a cache miss faults (F199).
+static uint32_t psram_m1_timing() {
+    // Set PSRAM timing for APS6404
+    //
+    // Using an rxdelay equal to the divisor isn't enough when running the APS6404 close to 133MHz.
+    // So: don't allow running at divisor 1 above 100MHz (because delay of 2 would be too late),
+    // and add an extra 1 to the rxdelay if the divided clock is > 100MHz (i.e. sys clock > 200MHz).
+    const int max_psram_freq = 133000000;
+    const int clock_hz = clock_get_hz(clk_sys);
+    int divisor = (clock_hz + max_psram_freq - 1) / max_psram_freq;
+    if (divisor == 1 && clock_hz > 100000000) {
+        divisor = 2;
+    }
+    int rxdelay = divisor;
+    if (clock_hz / divisor > 100000000) {
+        rxdelay += 1;
+    }
+
+    // - Max select must be <= 8us.  The value is given in multiples of 64 system clocks.
+    // - Min deselect must be >= 18ns.  The value is given in system clock cycles - ceil(divisor / 2).
+    const int clock_period_fs = 1000000000000000ll / clock_hz;
+    const int max_select = (125 * 1000000) / clock_period_fs;  // 125 = 8000ns / 64
+    const int min_deselect = (18 * 1000000 + (clock_period_fs - 1)) / clock_period_fs - (divisor + 1) / 2;
+
+    return 1 << QMI_M1_TIMING_COOLDOWN_LSB |
+        QMI_M1_TIMING_PAGEBREAK_VALUE_1024 << QMI_M1_TIMING_PAGEBREAK_LSB |
+        max_select << QMI_M1_TIMING_MAX_SELECT_LSB |
+        min_deselect << QMI_M1_TIMING_MIN_DESELECT_LSB |
+        rxdelay << QMI_M1_TIMING_RXDELAY_LSB |
+        divisor << QMI_M1_TIMING_CLKDIV_LSB;
+}
+
 void __no_inline_not_in_flash_func(psram_set_qmi_timing)() {
+    // Re-time the PSRAM window as well, or a clock increase after psram_init would run the PSRAM
+    // above its rating (F197). Computed first, before the flash is re-timed below.
+    const uint32_t m1_timing = psram_m1_timing();
+
     // Make sure flash is deselected - QMI doesn't appear to have a busy flag(!)
     while ((ioqspi_hw->io[1].status & IO_QSPI_GPIO_QSPI_SS_STATUS_OUTTOPAD_BITS) != IO_QSPI_GPIO_QSPI_SS_STATUS_OUTTOPAD_BITS) {
         ;
@@ -21,6 +61,8 @@ void __no_inline_not_in_flash_func(psram_set_qmi_timing)() {
     qmi_hw->m[0].timing = (1 << QMI_M0_TIMING_COOLDOWN_LSB) |
         rxdelay << QMI_M1_TIMING_RXDELAY_LSB |
         divisor << QMI_M1_TIMING_CLKDIV_LSB;
+
+    qmi_hw->m[1].timing = m1_timing;
 
     // Force a read through XIP to ensure the timing is applied
     volatile uint32_t *ptr = (volatile uint32_t *)0x14000000;
@@ -102,15 +144,19 @@ size_t __no_inline_not_in_flash_func(psram_detect)() {
 }
 
 size_t __no_inline_not_in_flash_func(psram_init)(uint cs_pin) {
+    gpio_function_t cs_function = gpio_get_function(cs_pin);
     gpio_set_function(cs_pin, GPIO_FUNC_XIP_CS1);
 
     size_t psram_size = psram_detect();
 
     if (!psram_size) {
+        // No PSRAM: give the pin back its previous function (F200)
+        gpio_set_function(cs_pin, cs_function);
         return 0;
     }
 
     psram_set_qmi_timing();
+    const uint32_t m1_timing = psram_m1_timing();
 
     // Enable direct mode, PSRAM CS, clkdiv of 10.
     qmi_hw->direct_csr = 10 << QMI_DIRECT_CSR_CLKDIV_LSB | \
@@ -128,34 +174,8 @@ size_t __no_inline_not_in_flash_func(psram_init)(uint cs_pin) {
         ;
     }
 
-    // Set PSRAM timing for APS6404
-    //
-    // Using an rxdelay equal to the divisor isn't enough when running the APS6404 close to 133MHz.
-    // So: don't allow running at divisor 1 above 100MHz (because delay of 2 would be too late),
-    // and add an extra 1 to the rxdelay if the divided clock is > 100MHz (i.e. sys clock > 200MHz).
-    const int max_psram_freq = 133000000;
-    const int clock_hz = clock_get_hz(clk_sys);
-    int divisor = (clock_hz + max_psram_freq - 1) / max_psram_freq;
-    if (divisor == 1 && clock_hz > 100000000) {
-        divisor = 2;
-    }
-    int rxdelay = divisor;
-    if (clock_hz / divisor > 100000000) {
-        rxdelay += 1;
-    }
-
-    // - Max select must be <= 8us.  The value is given in multiples of 64 system clocks.
-    // - Min deselect must be >= 18ns.  The value is given in system clock cycles - ceil(divisor / 2).
-    const int clock_period_fs = 1000000000000000ll / clock_hz;
-    const int max_select = (125 * 1000000) / clock_period_fs;  // 125 = 8000ns / 64
-    const int min_deselect = (18 * 1000000 + (clock_period_fs - 1)) / clock_period_fs - (divisor + 1) / 2;
-
-    qmi_hw->m[1].timing = 1 << QMI_M1_TIMING_COOLDOWN_LSB |
-        QMI_M1_TIMING_PAGEBREAK_VALUE_1024 << QMI_M1_TIMING_PAGEBREAK_LSB |
-        max_select << QMI_M1_TIMING_MAX_SELECT_LSB |
-        min_deselect << QMI_M1_TIMING_MIN_DESELECT_LSB |
-        rxdelay << QMI_M1_TIMING_RXDELAY_LSB |
-        divisor << QMI_M1_TIMING_CLKDIV_LSB;
+    // Set PSRAM timing for APS6404, computed before direct mode was entered
+    qmi_hw->m[1].timing = m1_timing;
 
     // Set PSRAM commands and formats
     qmi_hw->m[1].rfmt =

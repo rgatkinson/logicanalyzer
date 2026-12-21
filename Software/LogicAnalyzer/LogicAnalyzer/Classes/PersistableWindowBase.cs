@@ -26,6 +26,9 @@ namespace LogicAnalyzer.Classes
 
         protected override void OnOpened(EventArgs e)
         {
+            // Window.OnOpened raises Opened: without it, Opened handlers never ran, and the Signal Composer's editor never got focus (F153)
+            base.OnOpened(e);
+
             var userProps = PersistProperties;
 
             if (userProps != null)

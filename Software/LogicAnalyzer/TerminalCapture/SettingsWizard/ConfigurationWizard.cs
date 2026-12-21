@@ -18,6 +18,9 @@ namespace TerminalCapture.SettingsWizard
         bool _back = false;
         AnalyzerDeviceInfo? _info;
 
+        // The configuration being edited, whose channels' names, colours and Hidden flags are kept (F110)
+        CaptureSession? _original;
+
         public bool Success { get; private set; }
 
         public CaptureSession? Configuration { get; private set; }
@@ -29,6 +32,7 @@ namespace TerminalCapture.SettingsWizard
             Title = "Configuration Wizard";
 
             _info = Info; ;
+            _original = Config;
 
             _basicParameters = new BasicParametersStep(_info);
             _triggerType = new TriggerTypeStep();
@@ -48,12 +52,20 @@ namespace TerminalCapture.SettingsWizard
                     _edgeTrigger.Channel = Config.TriggerChannel;
                     _edgeTrigger.NegativeEdge = Config.TriggerInverted;
                     _edgeTrigger.Blast = Config.TriggerType == TriggerType.Blast;
+
+                    // Burst mode, restored as the GUI does: LoopCount is the bursts after the first (F98)
+                    _edgeTrigger.Burst = Config.LoopCount > 0;
+                    _edgeTrigger.Bursts = Config.LoopCount > 0 ? Config.LoopCount + 1 : 1;
+                    _edgeTrigger.Measure = Config.LoopCount > 0 && Config.MeasureBursts;
                 }
                 else
                 {
                     _triggerType.SelectedTrigger = TriggerTypeStep.TriggerType.Pattern;
                     _patternTrigger.Channel = Config.TriggerChannel;
                     _patternTrigger.Pattern = PatternToString(Config.TriggerPattern, Config.TriggerBitCount);
+
+                    // Or a Fast configuration was saved back as Complex (F99)
+                    _patternTrigger.Fast = Config.TriggerType == TriggerType.Fast;
                 }
             }
 
@@ -65,6 +77,10 @@ namespace TerminalCapture.SettingsWizard
             MovingNext += ConfigurationWizard_MovingNext;
             MovingBack += ConfigurationWizard_MovingBack;
             Finished += ConfigurationWizard_Finished;
+
+            // A Back that moved clears the flag: only a Back that fails passes its Accept on to the default (Next) button,
+            // which the flag exists to swallow; set by every Back, it swallowed the next real Next (F102)
+            StepChanged += (s, e) => { _back = false; };
         }
 
         private void ConfigurationWizard_MovingBack(object? sender, WizardButtonEventArgs e)
@@ -88,15 +104,34 @@ namespace TerminalCapture.SettingsWizard
                         Frequency = _basicParameters.SampleRate,
                         PreTriggerSamples = _basicParameters.PreSamples,
                         PostTriggerSamples = _basicParameters.PostSamples,
-                        CaptureChannels = _basicParameters.SelectedChannels.Select(x => new AnalyzerChannel() { ChannelNumber = x }).ToArray()
+                        CaptureChannels = BuildChannels(_basicParameters.SelectedChannels)
                     };
 
                     if (_triggerType.SelectedTrigger == TriggerTypeStep.TriggerType.Edge)
                     {
                         if (_edgeTrigger.Blast)
+                        {
                             Configuration.TriggerType = TriggerType.Blast;
+
+                            // The driver takes a blast capture only at the blast frequency and with no pre-trigger samples,
+                            // as the GUI sets them; the typed rate and pre-samples failed with BadParams (F96). Without
+                            // device info the blast frequency is unknown, and the typed rate is kept
+                            Configuration.PreTriggerSamples = 0;
+
+                            if (_info != null)
+                                Configuration.Frequency = _info.BlastFrequency;
+                        }
                         else
+                        {
                             Configuration.TriggerType = TriggerType.Edge;
+
+                            // Burst mode, as the GUI sets it: the bursts after the first, edge (not blast) only (F98)
+                            if (_edgeTrigger.Burst)
+                            {
+                                Configuration.LoopCount = _edgeTrigger.Bursts - 1;
+                                Configuration.MeasureBursts = _edgeTrigger.Measure;
+                            }
+                        }
 
                         Configuration.TriggerInverted = _edgeTrigger.NegativeEdge;
                         Configuration.TriggerChannel = _edgeTrigger.Channel;
@@ -132,6 +167,23 @@ namespace TerminalCapture.SettingsWizard
                 oldStepValidate.OnValidate(args);
                 e.Cancel = !args.IsValid;
             }
+        }
+
+        // The selected channels, in the edited configuration's order, keeping its channels' names, colours and Hidden
+        // flags (without their samples); new channels follow, bare. Rebuilt bare from the checkboxes, a reconfigured
+        // file lost them (F110)
+        private AnalyzerChannel[] BuildChannels(int[] selected)
+        {
+            var kept = (_original?.CaptureChannels ?? []).Where(c => selected.Contains(c.ChannelNumber)).Select(c =>
+            {
+                var channel = c.Clone();
+                channel.Samples = null;
+                return channel;
+            });
+
+            var added = selected.Where(n => _original == null || !_original.CaptureChannels.Any(c => c.ChannelNumber == n)).Select(n => new AnalyzerChannel() { ChannelNumber = n });
+
+            return kept.Concat(added).ToArray();
         }
 
         private ushort StringToPattern(string pattern)

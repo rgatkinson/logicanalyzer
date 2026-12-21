@@ -139,6 +139,10 @@ namespace LogicAnalyzer.Controls
 
             boxes = newBoxes.ToArray();
 
+            // The rows were built visible, while the sample viewer leaves hidden channels out: after Repeat, or opening a file
+            // with hidden channels, the labels sat beside the wrong waveforms (F139)
+            UpdateChannelVisibility();
+
             //ChannelGrid.EndBatchUpdate();
         }
 

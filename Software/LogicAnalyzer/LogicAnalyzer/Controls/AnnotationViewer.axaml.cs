@@ -62,9 +62,17 @@ namespace LogicAnalyzer.Controls
 
             int row = (int)(pos.Position.Y / ANNOTATION_HEIGHT);
 
+            // Dragged above the strip (onto the ruler) the row is negative (F118); over the name column there is no sample,
+            // and the sample computed there would show a segment's tooltip (F165)
+            if (pos.Position.Y < 0 || row < 0 || pos.Position.X < ANNOTATION_NAME_WIDTH)
+            {
+                ToolTip.SetIsOpen(this, false);
+                return;
+            }
+
             //Debug.WriteLine($"{ovrSample} - {row}");
 
-            for (int buc = 0; buc < annotations.Count; buc++) 
+            for (int buc = 0; buc < annotations.Count; buc++)
             {
                 if (row < annotations[buc].Annotations.Length)
                 {
@@ -73,7 +81,8 @@ namespace LogicAnalyzer.Controls
 
                     if (segment != null)
                     {
-                        var text = segment.Value[0];
+                        // A decoder can put an annotation with no values (F161)
+                        var text = segment.Value.Length > 0 ? segment.Value[0] : "";
                         if (ToolTip.GetTip(this)?.ToString() != text || lastTooltipSegment != segment || !ToolTip.GetIsOpen(this))
                         {
 
@@ -95,6 +104,8 @@ namespace LogicAnalyzer.Controls
                         //Debug.WriteLine($"Close");
                     }
 
+                    // The hovered row is this group's: going on would look at the next group's row of the same index (F147)
+                    return;
                 }
                 else
                     row -= annotations[buc].Annotations.Length;

@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.LogicalTree;
@@ -15,7 +16,7 @@ namespace LogicAnalyzer.Dialogs
     {
         bool selecting = false;
 
-        List<ListBoxItem> updatedItems = new List<ListBoxItem>();
+        List<ListBoxItem?> updatedItems = new List<ListBoxItem?>();
 
         public int ShiftAmmount { get; private set; }
         public ShiftDirection ShiftDirection { get; private set; }
@@ -47,6 +48,13 @@ namespace LogicAnalyzer.Dialogs
                 return;
             }
 
+            // A cleared box has no value (F122)
+            if (nudShift.Value == null)
+            {
+                await this.ShowError("No amount", "Specify the number of samples to shift.");
+                return;
+            }
+
             ShiftedChannels = selected;
             ShiftAmmount = (int)nudShift.Value;
 
@@ -69,6 +77,10 @@ namespace LogicAnalyzer.Dialogs
         {
             lstChannels.ItemsSource = Channels;
             nudShift.Maximum = MaxShift;
+
+            // The default of 10 is not clipped to a smaller maximum, and a short session was shifted by more than its length (F156)
+            if (nudShift.Value > MaxShift)
+                nudShift.Value = MaxShift;
         }
 
         private void LstChannels_PointerReleased(object? sender, Avalonia.Input.PointerReleasedEventArgs e)
@@ -84,7 +96,7 @@ namespace LogicAnalyzer.Dialogs
             if (!pos.Properties.IsLeftButtonPressed || !e.KeyModifiers.HasFlag(Avalonia.Input.KeyModifiers.Control))
                 return;
 
-            var item = (ListBoxItem)lstChannels.GetLogicalChildren().Where(c => (c as ListBoxItem).Bounds.Contains(pos.Position)).FirstOrDefault();
+            var item = ItemAt(pos.Position);
 
             updatedItems.Add(item);
 
@@ -100,7 +112,7 @@ namespace LogicAnalyzer.Dialogs
 
             var pos = e.GetCurrentPoint(lstChannels);
 
-            var item = (ListBoxItem)lstChannels.GetLogicalChildren().Where(c => (c as ListBoxItem).Bounds.Contains(pos.Position)).FirstOrDefault();
+            var item = ItemAt(pos.Position);
 
             if (!updatedItems.Contains(item))
             {
@@ -109,6 +121,17 @@ namespace LogicAnalyzer.Dialogs
 
                 updatedItems.Add(item);
             }
+        }
+
+        // The item under a point in the list's coordinates. An item's Bounds are relative to the scrolled panel, so with the
+        // list scrolled they matched another item; the point is translated into each item instead (F154)
+        private ListBoxItem? ItemAt(Point Position)
+        {
+            return lstChannels.GetLogicalChildren().OfType<ListBoxItem>().FirstOrDefault(i =>
+            {
+                var local = lstChannels.TranslatePoint(Position, i);
+                return local.HasValue && new Rect(i.Bounds.Size).Contains(local.Value);
+            });
         }
     }
 

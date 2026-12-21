@@ -17,11 +17,13 @@ namespace SharedDriver
 
         public override int BufferSize { get { return 1024 * 1024; } }
 
+        // No blast mode: 0, as MultiAnalyzerDriver reports. The device-info icon reads it (GetDeviceInfo), and the throw
+        // here ended the process (F50)
         public override int BlastFrequency
         {
             get
             {
-                throw new NotImplementedException();
+                return 0;
             }
         }
 

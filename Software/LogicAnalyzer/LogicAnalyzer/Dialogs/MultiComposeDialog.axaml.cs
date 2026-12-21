@@ -69,14 +69,26 @@ public partial class MultiComposeDialog : Window
         btnSave.Click += BtnSave_Click;
     }
 
-    private async void BtnSave_Click(object? sender, RoutedEventArgs e)
+    // Stops the blinking device and closes it. StopBlink reads the device's reply, which throws if it was unplugged: thrown
+    // from these handlers, that ended the process (F127)
+    private void StopBlinking()
     {
-        if (driver != null)
+        if (driver == null)
+            return;
+
+        try
         {
             driver.StopBlink();
-            driver.Dispose();
-            driver = null;
         }
+        catch { }
+
+        driver.Dispose();
+        driver = null;
+    }
+
+    private async void BtnSave_Click(object? sender, RoutedEventArgs e)
+    {
+        StopBlinking();
 
         for (int buc = 0; buc < Devices!.Length; buc++)
         {
@@ -98,24 +110,14 @@ public partial class MultiComposeDialog : Window
 
     private void BtnCancel_Click(object? sender, RoutedEventArgs e)
     {
-        if (driver != null)
-        {
-            driver.StopBlink();
-            driver.Dispose();
-            driver = null;
-        }
+        StopBlinking();
 
         this.Close(false);
     }
 
     private async void LstDevices_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if(driver != null)
-        {
-            driver.StopBlink();
-            driver.Dispose();
-            driver = null;
-        }
+        StopBlinking();
 
         if (closed)
             return;
@@ -127,8 +129,15 @@ public partial class MultiComposeDialog : Window
                 driver = new LogicAnalyzerDriver(device.PortName);
                 driver.Blink();
             }
-            catch 
+            catch
             {
+                // A failed Blink left the driver open (F127)
+                if (driver != null)
+                {
+                    driver.Dispose();
+                    driver = null;
+                }
+
                 await this.ShowError("Error", $"Could not open device {device.SerialNumber}");
             }
         }
@@ -138,11 +147,6 @@ public partial class MultiComposeDialog : Window
     {
         closed = true;
         base.OnClosing(e);
-        if(driver != null)
-        {
-            driver.StopBlink();
-            driver.Dispose();
-            driver = null;
-        }
+        StopBlinking();
     }
 }

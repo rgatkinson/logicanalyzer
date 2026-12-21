@@ -30,11 +30,13 @@ namespace SharedDriver
     // The STATUS_BLOCK that ends a CMD_BREADBOX_CAPTURE capture's reply. Little-endian, natural alignment:
     // u16 length, u8 version, u8 overrun, u32 systemClockHz, u32 samplePeriod256, u32 sampleCount, u32 triggerIndex,
     // u32 validPreSamples, u32 armedMicros, i16 temperatureCentiC, u8 stampCount, u8 reserved, u32 crc32, then (version
-    // 2) u32 flags. A later version may only append fields, so a block is read by its length.
+    // 2) u32 flags, then (version 6) i32 triggerInputOffset. A later version may only append fields, so a block is read by
+    // its length.
     public class CaptureStatus
     {
         public const int Version1Length = 36;
         public const int Version2Length = 40;
+        public const int Version6Length = 44;
         public const uint FlagTimeout = 0x1;
         public const uint FlagTailUnknown = 0x2;
         public const uint FlagTriggerNotFound = 0x4;    // Version 4 (I21): asked to find the trigger in the samples, the device could not
@@ -52,6 +54,10 @@ namespace SharedDriver
         public int StampCount { get; set; }
         public uint Crc32 { get; set; }
         public uint Flags { get; set; }
+
+        // Version 6 (I20): a history capture's samples from the trigger sample to the first with the trigger input (GPIO1,
+        // the chain line) set, which chained boards all record; -1 for other captures, null before version 6
+        public int? TriggerInputOffset { get; set; }
 
         public bool TimedOut => (Flags & FlagTimeout) != 0;
         public bool TailUnknown => (Flags & FlagTailUnknown) != 0;
@@ -97,6 +103,14 @@ namespace SharedDriver
                     throw new InvalidDataException($"Status block version {status.Version} of {block.Length} bytes; version 2 has {Version2Length}");
 
                 status.Flags = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(36));
+            }
+
+            if (status.Version >= 6)
+            {
+                if (block.Length < Version6Length)
+                    throw new InvalidDataException($"Status block version {status.Version} of {block.Length} bytes; version 6 has {Version6Length}");
+
+                status.TriggerInputOffset = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(40));
             }
 
             return status;

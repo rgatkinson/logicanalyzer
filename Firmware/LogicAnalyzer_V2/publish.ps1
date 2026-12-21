@@ -1,14 +1,19 @@
 param (
-    [Parameter(Mandatory=$true)]
+    # Optional, so the default below is used instead of prompting (F81).
+    [Parameter(Mandatory=$false)]
     [string]$packageName = "LogicAnalyzer"
 )
+
+# Paths are relative to this script's folder, not the current directory, so running it from elsewhere does not wipe
+# that folder's publish and build directories (F81).
+$originalLocation = Get-Location
 
 # Define board types and turbo mode options
 $boardTypes = @("BOARD_PICO", "BOARD_PICO_W", "BOARD_PICO_W_WIFI", "BOARD_ZERO", "BOARD_PICO_2")
 $turboModes = @("0", "1")
 
 # Path to the build settings file
-$buildSettingsFile = "LogicAnalyzer_Build_Settings.cmake"
+$buildSettingsFile = Join-Path $PSScriptRoot "LogicAnalyzer_Build_Settings.cmake"
 
 # Paths from settings.json
 $cmakePath = "${env:USERPROFILE}/.pico-sdk/cmake/v3.28.6/bin/cmake"
@@ -32,7 +37,8 @@ function Update-BuildSettings {
 $processorCount = [Environment]::ProcessorCount
 
 # Create the publish directory if it doesn't exist
-$publishDir = ".\publish"
+$publishDir = Join-Path $PSScriptRoot "publish"
+$buildDir = Join-Path $PSScriptRoot "build"
 if (-Not (Test-Path -Path $publishDir)) {
     New-Item -ItemType Directory -Path $publishDir
 } else {
@@ -52,9 +58,9 @@ foreach ($boardType in $boardTypes) {
         Update-BuildSettings -boardType $boardType -turboMode $turboMode
 
         # Clean the build directory
-        Remove-Item -Recurse -Force "build"
-        New-Item -ItemType Directory -Path "build"
-        Set-Location -Path "build"
+        Remove-Item -Recurse -Force $buildDir
+        New-Item -ItemType Directory -Path $buildDir
+        Set-Location -Path $buildDir
 
         # Set environment variables
         $env:PICO_SDK_PATH = $picoSdkPath
@@ -63,9 +69,20 @@ foreach ($boardType in $boardTypes) {
 
         # Run the CMake configuration command
         & $cmakePath -G "Ninja" ..
+        # Stop on failure with a non-zero exit code, back in the caller's folder (F81).
+        if ($LASTEXITCODE -ne 0) {
+            Set-Location -Path $originalLocation
+            Write-Host "Error: CMake configuration failed for $boardType with Turbo $turboMode"
+            exit 1
+        }
 
         # Run the CMake build command
         & $cmakePath --build . --config Release -- -j $processorCount
+        if ($LASTEXITCODE -ne 0) {
+            Set-Location -Path $originalLocation
+            Write-Host "Error: build failed for $boardType with Turbo $turboMode"
+            exit 1
+        }
 
         # Check if the .uf2 file exists before moving it
         $uf2File = "LogicAnalyzer.uf2"
@@ -78,13 +95,17 @@ foreach ($boardType in $boardTypes) {
             }
 
             # Move the generated .uf2 file
-            Move-Item -Path $uf2File -Destination "..\$publishDir\$binaryName"
+            Move-Item -Path $uf2File -Destination (Join-Path $publishDir $binaryName)
         } else {
             Write-Host "Error: $uf2File not found for $boardType with Turbo $turboMode"
+            # A missing image is a failed build too (F81).
+            Set-Location -Path $originalLocation
+            exit 1
         }
 
         # Return to the root directory
-        Set-Location -Path ".."
+        # (the caller's folder, which need not be the script's (F81))
+        Set-Location -Path $originalLocation
     }
 }
 

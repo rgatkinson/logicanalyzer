@@ -13,6 +13,8 @@ namespace TerminalCapture.Dialogs
     {
         public string? SelectedDevice { get; private set; }
 
+        string? _highlightedDevice;
+
         ObservableCollection<string> devices;
 
         public DeviceSelectorDialog(bool AllowNetwork = true)
@@ -30,9 +32,11 @@ namespace TerminalCapture.Dialogs
             deviceList.CanFocus = true;
             deviceList.ColorScheme = Colors.ColorSchemes["EditableControl"];
 
+            // The highlighted device becomes the selection only on Ok: Esc closes the dialog without the Cancel handler,
+            // and the highlight was returned as if chosen (F101)
             deviceList.SelectedItemChanged += (o, e) =>
             {
-                SelectedDevice = this.devices![deviceList.SelectedItem];
+                _highlightedDevice = this.devices![deviceList.SelectedItem];
             };
 
             devices = new ObservableCollection<string>(SerialPort.GetPortNames());
@@ -43,16 +47,18 @@ namespace TerminalCapture.Dialogs
             deviceList.SetSource(devices);
 
             var okButton = new Button() { Text = "Ok" };
-            okButton.Accepting += (o, e) => 
+            okButton.Accepting += (o, e) =>
             {
-                if (SelectedDevice == null)
+                string? selected = _highlightedDevice;
+
+                if (selected == null)
                 {
                     MessageBox.ErrorQuery(50, 10, "Error", "You must select a device", "Ok");
                     e.Cancel = true;
                     return;
                 }
 
-                if(SelectedDevice == "Network")
+                if(selected == "Network")
                 {
                     using var dlgAddr = new InputBox("Network Address", "Enter network address (IP:Port):", 40, 9);
                     Application.Run(dlgAddr);
@@ -61,10 +67,11 @@ namespace TerminalCapture.Dialogs
                         e.Cancel = true;
                         return;
                     }
-                    SelectedDevice = dlgAddr.Value;
+                    selected = dlgAddr.Value;
                 }
 
-                RequestStop(); 
+                SelectedDevice = selected;
+                RequestStop();
             };
             okButton.X = Pos.Percent(50) - 10;
             okButton.Y = Pos.Percent(100) - 2;

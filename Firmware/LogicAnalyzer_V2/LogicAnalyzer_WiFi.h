@@ -18,7 +18,7 @@
         } WIFI_STATE_MACHINE;
 
         void runWiFiCore();
-        bool getVsysState();
+        //getVsysState was declared here but never defined: VSYS is read by getPowerStatus (F35)
     #endif
 
 #endif

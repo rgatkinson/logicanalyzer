@@ -542,7 +542,7 @@ int main()
                 uint8_t* buffer = GetBuffer(&length, &first, &mode);
 
                 uint8_t stampsLength;
-                uint32_t* timestamps = GetTimestamps(&stampsLength);
+                volatile uint32_t* timestamps = GetTimestamps(&stampsLength);
 
                 //Send the data to the host
                 uint8_t* lengthPointer = (uint8_t*)&length;

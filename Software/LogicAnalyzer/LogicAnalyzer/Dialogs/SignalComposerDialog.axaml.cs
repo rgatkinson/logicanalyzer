@@ -194,7 +194,15 @@ namespace LogicAnalyzer.Dialogs
                 if (string.IsNullOrWhiteSpace(file))
                     return;
 
-                File.WriteAllText(file, editSignal.Document.Text);
+                // An unwritable file threw out of this async void handler, ending the process (F124)
+                try
+                {
+                    File.WriteAllText(file, editSignal.Document.Text);
+                }
+                catch (Exception ex)
+                {
+                    await this.ShowError("Error", $"Cannot save the file: {ex.Message}");
+                }
             }
         }
 
@@ -209,7 +217,19 @@ namespace LogicAnalyzer.Dialogs
                 if (string.IsNullOrWhiteSpace(file))
                     return;
 
-                string data = File.ReadAllText(file);
+                // An unreadable file threw out of this async void handler, ending the process (F124)
+                string data;
+
+                try
+                {
+                    data = File.ReadAllText(file);
+                }
+                catch (Exception ex)
+                {
+                    await this.ShowError("Error", $"Cannot open the file: {ex.Message}");
+                    return;
+                }
+
                 editSignal.Document = new AvaloniaEdit.Document.TextDocument(data);
 
             }

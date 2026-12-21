@@ -20,6 +20,7 @@
     void event_machine_init(EVENT_MACHINE* machine, EVENT_HANDLER handler, uint8_t args_size, uint8_t queue_depth);
     bool event_has_events(EVENT_MACHINE* machine);
     void event_push(EVENT_MACHINE* machine, void* event);
+    bool event_try_push(EVENT_MACHINE* machine, void* event);
     void event_process_queue(EVENT_MACHINE* machine, void* event_buffer, uint8_t max_events);
     void event_clear(EVENT_MACHINE* machine);
     void event_free(EVENT_MACHINE* machine);

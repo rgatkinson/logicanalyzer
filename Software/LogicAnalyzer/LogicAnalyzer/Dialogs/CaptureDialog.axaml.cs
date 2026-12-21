@@ -38,7 +38,8 @@ namespace LogicAnalyzer.Dialogs
 
         public bool DisableFast 
         {
-            get { return ckFastTrigger.IsEnabled; }
+            // Disabled is the checkbox not enabled: the getter returned the opposite of what the setter set (F164)
+            get { return !ckFastTrigger.IsEnabled; }
             set
             {
                 ckFastTrigger.IsEnabled =! value;
@@ -56,7 +57,11 @@ namespace LogicAnalyzer.Dialogs
             rbTriggerTypeEdge.IsCheckedChanged += rbTriggerTypeEdge_CheckedChanged;
             nudFrequency.ValueChanged += NudFrequency_ValueChanged;
             ckBlast.IsCheckedChanged += ckBlast_CheckedChanged;
-            
+
+            // The handler that limits the pattern's length was never subscribed, so the box had no limit (F164)
+            ckFastTrigger.IsCheckedChanged += ckFastTrigger_CheckedChanged;
+            ckFastTrigger_CheckedChanged(ckFastTrigger, EventArgs.Empty);
+
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -333,6 +338,10 @@ namespace LogicAnalyzer.Dialogs
 
                 if (nudPreSamples.Value > limits.MaxPreSamples)
                     nudPreSamples.Value = limits.MaxPreSamples;
+
+                // Restored values are clamped at both ends (F151)
+                if (nudPreSamples.Value < limits.MinPreSamples)
+                    nudPreSamples.Value = limits.MinPreSamples;
             }
 
             nudPostSamples.Minimum = limits.MinPostSamples;
@@ -340,7 +349,10 @@ namespace LogicAnalyzer.Dialogs
 
             if (nudPostSamples.Value > limits.MaxPostSamples)
                 nudPostSamples.Value = limits.MaxPostSamples;
-            
+
+            if (nudPostSamples.Value < limits.MinPostSamples)
+                nudPostSamples.Value = limits.MinPostSamples;
+
         }
 
         private void LoadSettings(AnalyzerDriverType DriverType)
@@ -367,7 +379,9 @@ namespace LogicAnalyzer.Dialogs
                 }
                 else
                 {
-                    nudFrequency.Value = settings.Frequency;
+                    // Clamped to this device's range: the file may come from a faster device (serial devices share one
+                    // file), and a rate above the maximum divided by zero in the jitter readout and failed on Accept (F151)
+                    nudFrequency.Value = Math.Min(Math.Max(settings.Frequency, nudFrequency.Minimum), nudFrequency.Maximum);
                     nudPreSamples.Value = settings.PreTriggerSamples;
                     nudPostSamples.Value = settings.PostTriggerSamples;
                     ckBlast.IsChecked = false;
@@ -514,7 +528,8 @@ namespace LogicAnalyzer.Dialogs
                         return;
                     }
 
-                    if ((trigger - 1) + patternChars.Length > 16)
+                    // trigger is 0-based: the pattern takes channels trigger to trigger + length - 1, which must be within the first 16 (F152)
+                    if (trigger + patternChars.Length > 16)
                     {
                         await this.ShowError("Error", "Only first 16 channels can be used in a pattern trigger.");
                         return;
@@ -567,8 +582,9 @@ namespace LogicAnalyzer.Dialogs
             settings.MeasureBursts = measure;
             settings.TriggerInverted = ckNegativeTrigger.IsChecked == true;
             settings.CaptureChannels = channelsToCapture.ToArray();
-            
-            File.WriteAllText(settingsFile, JsonConvert.SerializeObject(settings));
+
+            // No copy is written to the working directory: nothing read it (LoadSettings reads AppData's, which MainWindow
+            // writes once the capture starts), and an unwritable directory crashed the app here (F125)
             SelectedSettings = settings;
             this.Close(true);
         }

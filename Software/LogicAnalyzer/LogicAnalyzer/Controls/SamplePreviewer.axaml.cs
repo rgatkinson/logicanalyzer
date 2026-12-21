@@ -84,6 +84,10 @@ namespace LogicAnalyzer.Controls
                 }
             }
 
+            // The paints hold native memory (F165)
+            foreach (var paint in colors)
+                paint.Dispose();
+
             using var encoded = skb.Encode(SKEncodedImageFormat.Png, 1);
             using var stream = encoded.AsStream();
 

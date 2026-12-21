@@ -19,6 +19,7 @@
             "bne 1b\r\n"
             :
             : [input_loops] "r" (loops)
+            : "r0", "cc"    // the loop overwrites r0 and the flags (F194, F35)
         );
     }
 

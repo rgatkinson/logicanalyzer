@@ -31,18 +31,84 @@ namespace SignalDescriptionLanguage
         static Regex commentReg = new Regex("//.*$", RegexOptions.Multiline);
         static Regex commentBlockReg = new Regex("/\\*.*?\\*/");
 
+        /// <summary>
+        /// Removes // and /* */ comments in a single pass that knows about strings, so a comment
+        /// marker inside a string is kept, "//" inside a block comment does not hide its "*/", and
+        /// a block comment cannot start inside one string and end inside another (F186).
+        /// An unterminated block comment is left in place so that it is reported as an invalid token.
+        /// </summary>
+        private static string StripComments(string Input)
+        {
+            StringBuilder result = new StringBuilder(Input.Length);
+            bool inString = false;
+            int pos = 0;
+
+            while (pos < Input.Length)
+            {
+                char c = Input[pos];
+
+                if (inString)
+                {
+                    result.Append(c);
+
+                    if (c == '\\' && pos + 1 < Input.Length)
+                    {
+                        result.Append(Input[pos + 1]);
+                        pos += 2;
+                        continue;
+                    }
+
+                    if (c == '"')
+                        inString = false;
+
+                    pos++;
+                    continue;
+                }
+
+                if (c == '/' && pos + 1 < Input.Length && Input[pos + 1] == '/')
+                {
+                    int end = Input.IndexOf('\n', pos);
+                    pos = end < 0 ? Input.Length : end;
+                    continue;
+                }
+
+                if (c == '/' && pos + 1 < Input.Length && Input[pos + 1] == '*')
+                {
+                    int end = Input.IndexOf("*/", pos + 2, StringComparison.Ordinal);
+
+                    if (end < 0)
+                    {
+                        result.Append(Input, pos, Input.Length - pos);
+                        break;
+                    }
+
+                    pos = end + 2;
+                    continue;
+                }
+
+                if (c == '"')
+                    inString = true;
+
+                result.Append(c);
+                pos++;
+            }
+
+            return result.ToString();
+        }
+
         public static IToken[] GetTokens(string Input)
         {
 
-            string clean = commentReg.Replace(Input, "");
+            // Comments are stripped in one string-aware pass (F186); commentReg and commentBlockReg are no longer used here.
+            string clean = StripComments(Input);
             clean = clean.Replace("\r", "").Replace("\n", "");
-            clean = commentBlockReg.Replace(clean, "");
 
             string semicolonScape = Guid.NewGuid().ToString();
 
             var escaped = clean.Replace("\\;", semicolonScape);
 
-            string[] sTokens = escaped.Split(';', StringSplitOptions.RemoveEmptyEntries);
+            // Trim before discarding empties, so a whitespace-only segment (e.g. after the last ';') is skipped (F187).
+            string[] sTokens = escaped.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
             for (int buc = 0; buc < sTokens.Length; buc++)
                 sTokens[buc] = sTokens[buc].Trim().Replace(semicolonScape, "\\;");
@@ -151,17 +217,42 @@ namespace SignalDescriptionLanguage
 
         private static string UnescapeString(string Value)
         {
-            return Value.Replace("\\a", "\a")
-                .Replace("\\b", "\b")
-                .Replace("\\f", "\f")
-                .Replace("\\n", "\n")
-                .Replace("\\r", "\r")
-                .Replace("\\t", "\t")
-                .Replace("\\v", "\v")
-                .Replace("\\\\", "\\")
-                .Replace("\\\"", "\"")
-                .Replace("\\;", ";")
-                .Replace("\\,", ",");
+            // One pass, so an escaped backslash followed by 'n' stays a backslash and an 'n' (F189).
+            // Unknown escapes are kept as they are, as the chained Replace calls did.
+            StringBuilder result = new StringBuilder(Value.Length);
+
+            for (int buc = 0; buc < Value.Length; buc++)
+            {
+                char c = Value[buc];
+
+                if (c != '\\' || buc + 1 >= Value.Length)
+                {
+                    result.Append(c);
+                    continue;
+                }
+
+                char next = Value[buc + 1];
+
+                switch (next)
+                {
+                    case 'a': result.Append('\a'); break;
+                    case 'b': result.Append('\b'); break;
+                    case 'f': result.Append('\f'); break;
+                    case 'n': result.Append('\n'); break;
+                    case 'r': result.Append('\r'); break;
+                    case 't': result.Append('\t'); break;
+                    case 'v': result.Append('\v'); break;
+                    case '\\': result.Append('\\'); break;
+                    case '"': result.Append('"'); break;
+                    case ';': result.Append(';'); break;
+                    case ',': result.Append(','); break;
+                    default: result.Append(c).Append(next); break;
+                }
+
+                buc++;
+            }
+
+            return result.ToString();
         }
 
         private static bool[] GetByteSamples(byte Value, bool LSBtoMSB, IEnumerable<GroupToken> NamedGroups, ref bool SignalState)
@@ -392,6 +483,10 @@ namespace SignalDescriptionLanguage
                 string valType = Input.Substring(0, 1);
                 string val = Input.Substring(2,Input.Length - 3);
 
+                // Strings are sent as ASCII bytes; reject other characters rather than silently sending '?' (F189).
+                if (UnescapeString(val).Any(ch => ch > 127))
+                    throw new InvalidTokenException($"String contains non-ASCII characters (\"{Input}\").");
+
                 if (valType == "s")
                     StringType = StringTokenType.StringLM;
                 else
@@ -429,13 +524,18 @@ namespace SignalDescriptionLanguage
 
                 var match = groupReg.Match(Input);
 
-                string commaScape = Guid.NewGuid().ToString();
-                string escaped = match.Groups[3].Value.Replace("\\,", commaScape);
+                // Take the items from the regex's own captures instead of deleting every '}' and splitting
+                // on ',', so a '}' or ',' inside a string stays in the string (F188). Group 4 is one
+                // item with its separator, group 5 the item alone. Only the last separator may be '}'.
+                var itemSeparators = match.Groups[4].Captures;
 
-                string[] internalTokens = escaped.Replace("}", "").Split(',');
+                for (int buc = 0; buc < itemSeparators.Count - 1; buc++)
+                {
+                    if (itemSeparators[buc].Value.EndsWith("}"))
+                        throw new InvalidGroupException($"Unexpected \"}}\" inside group (\"{Input}\").");
+                }
 
-                for(int buc = 0; buc < internalTokens.Length;buc++)
-                    internalTokens[buc] = internalTokens[buc].Trim().Replace(commaScape, "\\,");
+                string[] internalTokens = match.Groups[5].Captures.Select(c => c.Value.Trim()).ToArray();
 
                 if (!string.IsNullOrWhiteSpace(match.Groups[2].Value))
                     GroupName = match.Groups[2].Value.Replace("<", "").Replace(">", "").Replace(",", "");
@@ -467,7 +567,8 @@ namespace SignalDescriptionLanguage
                 if(tokens.Count == 0)
                     throw new InvalidGroupException($"Group contains no tokens (\"{Input}\").");
 
-                Repeats = int.Parse(match.Groups[13].Value);
+                // NumberParse, so a hex repeat count (accepted by the regex) works as it does elsewhere (F189).
+                Repeats = NumberParse(match.Groups[13].Value);
                 Tokens = tokens.ToArray();
                 Source = Input;
             }
@@ -579,7 +680,9 @@ namespace SignalDescriptionLanguage
                     throw new MissingGroupException($"Missing named groups: {missingString}");
                 }
 
-                var needsBitGroups = (Bytes != null && Bytes.Length > 0) || (Strings != null && Strings.Length > 0);
+                // Bytes and strings inside groups need the bit groups too, not only top-level ones (F184).
+                var needsBitGroups = (Bytes != null && Bytes.Length > 0) || (Strings != null && Strings.Length > 0) ||
+                    groups.Any(g => g.Tokens.Any(t => t.TokenType == TokenType.Byte || t.TokenType == TokenType.String));
 
                 if (needsBitGroups)
                 {
@@ -594,6 +697,60 @@ namespace SignalDescriptionLanguage
 
                 if (duplicatedNames != null && duplicatedNames.Length > 0)
                     throw new DuplicatedGroupException($"Found duplicated named groups: {string.Join(", ", duplicatedNames)}");
+
+                // A group that references itself, directly or through others, would recurse forever in ToSamples (F183).
+                CheckGroupCycles(namedGroups);
+            }
+
+            /// <summary>
+            /// Rejects named groups that reference themselves, directly or through other groups (F183).
+            /// A byte or string token references groups "0" and "1", because GetByteSamples expands them.
+            /// Must run after the missing and duplicated group checks, so every name resolves to one group.
+            /// </summary>
+            private static void CheckGroupCycles(GroupToken[] namedGroups)
+            {
+                var byName = namedGroups.ToDictionary(g => g.GroupName!);
+                var finished = new HashSet<string>();
+                var path = new List<string>();
+
+                IEnumerable<string> References(GroupToken group)
+                {
+                    foreach (var token in group.Tokens)
+                    {
+                        if (token.TokenType == TokenType.GroupName)
+                            yield return ((GroupNameToken)token).Name;
+                        else if (token.TokenType == TokenType.Byte || token.TokenType == TokenType.String)
+                        {
+                            yield return "0";
+                            yield return "1";
+                        }
+                    }
+                }
+
+                void Visit(string name)
+                {
+                    if (finished.Contains(name) || !byName.TryGetValue(name, out var group))
+                        return;
+
+                    int index = path.IndexOf(name);
+
+                    if (index >= 0)
+                    {
+                        string cycle = string.Join(" -> ", path.Skip(index).Append(name));
+                        throw new InvalidGroupException($"Recursive group reference: {cycle}");
+                    }
+
+                    path.Add(name);
+
+                    foreach (var reference in References(group))
+                        Visit(reference);
+
+                    path.RemoveAt(path.Count - 1);
+                    finished.Add(name);
+                }
+
+                foreach (var group in namedGroups)
+                    Visit(group.GroupName!);
             }
             public bool[] ToSamples(bool? InitialValue = null)
             {

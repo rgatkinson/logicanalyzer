@@ -42,6 +42,14 @@ if((BOARD_TYPE STREQUAL "BOARD_PICO_W") OR (BOARD_TYPE STREQUAL "BOARD_PICO_W_WI
     set(PICO_BOARD pico_w CACHE STRING "Board type" FORCE)
     message(STATUS "Forcing Debug for W build")
     set(CMAKE_BUILD_TYPE Debug)
+    # A Debug build leaves NDEBUG undefined, which turns on the CYW43 driver's and lwIP's
+    # diagnostic printf output. stdio goes to the USB CDC port, the same stream as the protocol's
+    # replies and sample data, so a message such as "connect status: ..." would corrupt them
+    # (F77). Define NDEBUG to compile that output out while keeping the Debug build type. TinyUSB
+    # chooses its own debug level from the build type instead (CFG_TUSB_DEBUG=1 in Debug, which
+    # prints "ASSERT FAILED" lines); LOG is its override, read during pico_sdk_init.
+    add_compile_definitions(NDEBUG)
+    set(LOG 0)
     if(TURBO_MODE)
         message(FATAL_ERROR "Cannot enable turbo mode for the Pico W")
     endif()

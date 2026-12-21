@@ -228,7 +228,7 @@ LOCK:
 ;    jmp LOCK                    ;block program
 
 % c-sdk {
-#include "../LogicAnalyzer_Board_Settings.h"
+#include "LogicAnalyzer_Board_Settings.h"
 #include "hardware/gpio.h"
 #include "hardware/dma.h"
 #include "hardware/irq.h"
@@ -457,10 +457,12 @@ uint32_t find_capture_tail()
     //Ok, now we need to know at which transfer the DMA is. The value equals to MAX_TRANSFERS - TRANSFERS_LEFT - 1 (DMA channel decrements transfer_count when it starts :/).
     int32_t transfer = transferCount - dma_channel_hw_addr(busy_channel)->transfer_count - 1;
 
-    //Now compute the last capture position
-    transfer = (transfer + busy_offset) - 1;
+    //Now compute the last capture position. The - 1 above already makes it the index of the last
+    //written sample, as in V2; subtracting 1 again here dropped the last post-trigger sample (F195).
+    transfer = transfer + busy_offset;
 
-    //Wrap around?
+    //Wrap around? (only when the first channel has not written anything yet: the last sample is
+    //then the last one of the whole buffer)
     if(transfer < 0)
         transfer = (transferCount * 4) - 1;
 
@@ -480,6 +482,23 @@ void disable_gpios()
         gpio_deinit(lastCapturePins[i]);
 }
 
+//Stop the four chained capture DMA channels. The PIO may still be pushing samples, so a channel
+//aborted on its own could be restarted by the chain from the one before it and run a stale count
+//in the next capture. Clear every channel's enable first, then abort them (F198; V2's abort_DMAs
+//does the same).
+void abort_DMAs()
+{
+    hw_clear_bits(&dma_hw->ch[dmaPingPong0].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    hw_clear_bits(&dma_hw->ch[dmaPingPong1].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    hw_clear_bits(&dma_hw->ch[dmaPingPong2].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    hw_clear_bits(&dma_hw->ch[dmaPingPong3].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+
+    dma_channel_abort(dmaPingPong0);
+    dma_channel_abort(dmaPingPong1);
+    dma_channel_abort(dmaPingPong2);
+    dma_channel_abort(dmaPingPong3);
+}
+
 #ifdef SUPPORTS_COMPLEX_TRIGGER
 
 //Triggered when a fast capture ends
@@ -494,10 +513,7 @@ void fast_capture_completed()
     lastTail = find_capture_tail();
 
     //Abort DMA channels
-    dma_channel_abort(dmaPingPong0);
-    dma_channel_abort(dmaPingPong1);
-    dma_channel_abort(dmaPingPong2);
-    dma_channel_abort(dmaPingPong3);
+    abort_DMAs();
 
     //Clear PIO interrupt 0 and unhook handler
     pio_interrupt_clear(capturePIO, 0);
@@ -541,10 +557,7 @@ void complex_capture_completed()
     lastTail = find_capture_tail();
 
     //Abort DMA channels
-    dma_channel_abort(dmaPingPong0);
-    dma_channel_abort(dmaPingPong1);
-    dma_channel_abort(dmaPingPong2);
-    dma_channel_abort(dmaPingPong3);
+    abort_DMAs();
 
     //Clear PIO interrupt 0 and unhook handler
     pio_interrupt_clear(capturePIO, 0);
@@ -586,10 +599,7 @@ void simple_capture_completed()
     lastTail = find_capture_tail();
 
     //Abort DMA channels
-    dma_channel_abort(dmaPingPong0);
-    dma_channel_abort(dmaPingPong1);
-    dma_channel_abort(dmaPingPong2);
-    dma_channel_abort(dmaPingPong3);
+    abort_DMAs();
 
     //Clear PIO interrupt 0 and unhook handler
     pio_interrupt_clear(capturePIO, 0);
@@ -758,7 +768,7 @@ bool startCaptureFast(uint32_t freq, uint32_t preLength, uint32_t postLength, co
     }
 
     //Too many samples requested?
-    if(preLength + postLength >= maxSamples)
+    if(preLength + postLength > maxSamples)
         return false;
 
     //Frequency too high?
@@ -927,7 +937,7 @@ bool startCaptureComplex(uint32_t freq, uint32_t preLength, uint32_t postLength,
     }
 
     //Too many samples requested?
-    if(preLength + postLength >= maxSamples)
+    if(preLength + postLength > maxSamples)
         return false;
 
     //Frequency too high?
@@ -1090,7 +1100,7 @@ bool startCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, 
     }
 
     //Too many samples requested?
-    if(preLength + (postLength * (loopCount + 1)) >= maxSamples)
+    if(preLength + (postLength * (loopCount + 1)) > maxSamples)
         return false;
 
     //Frequency too high?
@@ -1373,7 +1383,7 @@ uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* ca
     return captureBuffer;
 }
 
-uint32_t* GetTimestamps(uint8_t* length)
+volatile uint32_t* GetTimestamps(uint8_t* length)
 {
     *length = timestampIndex;
     return loopTimestamp;

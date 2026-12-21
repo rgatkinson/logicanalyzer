@@ -20,7 +20,8 @@ namespace TerminalCapture.Classes
                 {
                     return JsonConvert.DeserializeObject<CaptureSession>(json);
                 }
-                else if (FileName.EndsWith(".lac"))
+                // Case-insensitive, as the open dialog's filter is: CAPTURE.LAC passed it, then failed here (F105)
+                else if (FileName.EndsWith(".lac", StringComparison.OrdinalIgnoreCase))
                 {
                     var envelope = JsonConvert.DeserializeObject<LACEnvelope>(json);
                     return envelope?.Settings;

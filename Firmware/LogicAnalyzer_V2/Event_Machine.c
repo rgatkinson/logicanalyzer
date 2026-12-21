@@ -9,13 +9,20 @@ void event_machine_init(EVENT_MACHINE* machine, EVENT_HANDLER handler, uint8_t e
 
 bool event_has_events(EVENT_MACHINE* machine)
 {
-    return &machine->queue.wptr !=  &machine->queue.rptr;
+    //The queue's contents, not the addresses of its two pointers, which always differ (F35)
+    return !queue_is_empty(&machine->queue);
 }
 
 //Adds an event to the machine
 void event_push(EVENT_MACHINE* machine, void* event)
 {
     queue_add_blocking(&machine->queue, event);
+}
+
+//Adds an event to the machine if there is room, without waiting; false if the queue was full (F83, F89)
+bool event_try_push(EVENT_MACHINE* machine, void* event)
+{
+    return queue_try_add(&machine->queue, event);
 }
 
 //Processes the pending events

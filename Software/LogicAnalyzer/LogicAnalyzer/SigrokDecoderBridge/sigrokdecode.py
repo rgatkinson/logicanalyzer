@@ -26,7 +26,8 @@ class Decoder:
 	def wait(self, conds = None):
 		result = self.cObj.Wait(conds)
 		if result == None:
-			raise Exception("Terminated")
+			# libsigrokdecode raises EOFError when the samples run out; decoders such as parallel catch it to emit their last item (F174)
+			raise EOFError("samples exhausted")
 		return result
 
 	def put(self, startsample, endsample, output_id, data):
