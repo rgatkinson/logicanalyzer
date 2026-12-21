@@ -7,7 +7,15 @@
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR cortex-m7)
 
-set(ARM_TOOLCHAIN_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../Breadbox/toolcache/arm-gnu-toolchain-15.3.rel2"
+# Breadbox's tool cache, one per user, where its build downloads the toolchain: the folder
+# BREADBOX_TOOLCACHE names, or else %LOCALAPPDATA%\Breadbox\toolcache (Breadbox's
+# platform/toolchain/ArmGnuToolchain.cmake, which chooses it so).
+if(NOT "$ENV{BREADBOX_TOOLCACHE}" STREQUAL "")
+    file(TO_CMAKE_PATH "$ENV{BREADBOX_TOOLCACHE}" BREADBOX_TOOLCACHE)
+else()
+    file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}/Breadbox/toolcache" BREADBOX_TOOLCACHE)
+endif()
+set(ARM_TOOLCHAIN_ROOT "${BREADBOX_TOOLCACHE}/arm-gnu-toolchain-15.3.rel2"
     CACHE PATH "Arm GNU Toolchain folder (with bin/arm-none-eabi-gcc)")
 set(ARM_PREFIX "${ARM_TOOLCHAIN_ROOT}/bin/arm-none-eabi-")
 

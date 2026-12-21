@@ -4,7 +4,7 @@
 # TeensyDuino's stock core (600 MHz, "Faster", USB Serial): the flags are boards.txt's teensy41
 # ones, and the core, its startup and its linker script are PJRC's, from Breadbox's TeensyDuino
 # snapshot, used read-only. The "upload" target programs the Teensy named by TEENSY_SERIAL, and
-# no other, through Breadbox's tools/Upload-Teensy.ps1.
+# no other, through Breadbox's platform/teensy/tools/Upload-Teensy.ps1.
 #
 #   cmake -S tools/teensy_signal -B <build folder> -G Ninja -DTEENSY_SERIAL=<serial>
 #   cmake --build <build folder> --target upload
@@ -62,7 +62,7 @@ set(TEENSY_SERIAL "" CACHE STRING "Serial number of the Teensy to program (requi
 file(TO_CMAKE_PATH "$ENV{SystemRoot}" WINDOWS_ROOT)
 add_custom_target(upload
     COMMAND "${WINDOWS_ROOT}/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass
-            -File "${BREADBOX_ROOT}/tools/Upload-Teensy.ps1" -HexFile "${CMAKE_CURRENT_BINARY_DIR}/teensy_signal.hex"
+            -File "${BREADBOX_ROOT}/platform/teensy/tools/Upload-Teensy.ps1" -HexFile "${CMAKE_CURRENT_BINARY_DIR}/teensy_signal.hex"
             -Serial "${TEENSY_SERIAL}"
     DEPENDS teensy_signal.elf
     COMMENT "Uploading teensy_signal.hex to Teensy ${TEENSY_SERIAL}" VERBATIM)

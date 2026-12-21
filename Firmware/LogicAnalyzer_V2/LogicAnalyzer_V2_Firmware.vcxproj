@@ -12,8 +12,9 @@
       filled in), pico-sdk-tools-<version>\pioasm and picotool-<version>\picotool, for the
       versions named below. doc\planning\Engine Review and Improvement Plan.md, Phase 0, says
       where they were downloaded from.
-    - ArmGccPath: an Arm GNU Toolchain (arm-none-eabi). By default it is the one Breadbox
-      downloads into its toolcache, in a Breadbox clone beside this repository.
+    - ArmGccPath: an Arm GNU Toolchain (arm-none-eabi). By default it is the one Breadbox's
+      build downloads into its tool cache, one per user: the folder BREADBOX_TOOLCACHE names,
+      or else %LOCALAPPDATA%\Breadbox\toolcache.
     - CMake and Ninja: Visual Studio's own, from its "C++ CMake tools for Windows" component.
   - The VS Code extension's route is separate and unchanged: CMakeLists.txt includes
     %USERPROFILE%\.pico-sdk\cmake\pico-vscode.cmake when it exists, and publish.ps1 and
@@ -66,7 +67,9 @@
     <PicoSdkVersion>2.0.0</PicoSdkVersion>
     <PicotoolVersion>2.0.0</PicotoolVersion>
     <PicoToolsRoot Condition="'$(PicoToolsRoot)'==''">D:\RaspberryPi</PicoToolsRoot>
-    <ArmGccPath Condition="'$(ArmGccPath)'==''">$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\..\Breadbox\toolcache\arm-gnu-toolchain-15.3.rel2'))</ArmGccPath>
+    <BreadboxToolcache Condition="'$(BREADBOX_TOOLCACHE)'!=''">$(BREADBOX_TOOLCACHE)</BreadboxToolcache>
+    <BreadboxToolcache Condition="'$(BREADBOX_TOOLCACHE)'==''">$(LOCALAPPDATA)\Breadbox\toolcache</BreadboxToolcache>
+    <ArmGccPath Condition="'$(ArmGccPath)'==''">$(BreadboxToolcache)\arm-gnu-toolchain-15.3.rel2</ArmGccPath>
     <PicoSdkPath>$(PicoToolsRoot)\pico-sdk-$(PicoSdkVersion)</PicoSdkPath>
     <PioasmDir>$(PicoToolsRoot)\pico-sdk-tools-$(PicoSdkVersion)\pioasm</PioasmDir>
     <PicotoolDir>$(PicoToolsRoot)\picotool-$(PicotoolVersion)\picotool</PicotoolDir>
