@@ -113,7 +113,8 @@ namespace LogicAnalyzer.Dialogs
                 channel.TotalSamples = (int)nudSamples.Value;
         }
 
-        public void Initialize(int[] channelNumbers, string[] channelNames, int maxSamples, int initialSamples)
+        // maxSignalSamples is the device's buffer size, the most samples a channel's SDL may generate (F185)
+        public void Initialize(int[] channelNumbers, string[] channelNames, int maxSamples, int initialSamples, int maxSignalSamples)
         {
             nudSamples.Maximum = maxSamples;
             nudSamples.Value = initialSamples;
@@ -129,6 +130,7 @@ namespace LogicAnalyzer.Dialogs
                 // The clamped count: the clamp above changed the box before the generators existed, so they kept the
                 // initial count and Accept found them generating the wrong number of samples (F123)
                 channel.TotalSamples = (int)(nudSamples.Value ?? initialSamples);
+                channel.MaxSamples = maxSignalSamples;
                 channels.Add(channel);
                 pnlControls.Children.Add(channel);
             }

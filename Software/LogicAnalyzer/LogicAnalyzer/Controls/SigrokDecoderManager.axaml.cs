@@ -291,7 +291,9 @@ public partial class SigrokDecoderManager : UserControl
             if (child.Decoder == null)
                 continue;
 
-            var childBranch = new SigrokDecodingBranch() { Name = child.OptionsName, Decoder = child.Decoder, Channels = child.SelectedChannels.ToArray(), Options = child.Values.ToArray() };
+            // Channels mapped to '<- None ->' (capture index -1) are dropped, as for a root decoder: kept, the decoder read
+            // Captures[-1]
+            var childBranch = new SigrokDecodingBranch() { Name = child.OptionsName, Decoder = child.Decoder, Channels = child.SelectedChannels.Where(c => c.CaptureIndex != -1).ToArray(), Options = child.Values.ToArray() };
 
             branch.Children.Add(childBranch);
 

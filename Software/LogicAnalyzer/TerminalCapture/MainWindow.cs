@@ -82,6 +82,13 @@ namespace TerminalCapture
             };
         }
 
+        // New, Open and Configure replace the session, and with it a capture not yet saved: ask first, as quitting does
+        // (F109). False when the user keeps the capture (Cancel or Esc)
+        private bool ConfirmDiscard(string action)
+        {
+            return !_unsaved || MessageBox.Query(50, 10, "Unsaved capture", $"\nThe capture has not been saved. {action} anyway?", action, "Cancel") == 0;
+        }
+
         private void SaveSettings()
         {
             if (_currentSession == null)
@@ -171,6 +178,10 @@ namespace TerminalCapture
                 MessageBox.ErrorQuery(50, 10, "Error", "\nCannot open a new session while capturing", "Ok");
                 return;
             }
+
+            if (!ConfirmDiscard("Open"))
+                return;
+
             using var dialog = new OpenDialog();
             dialog.Title = "Open capture settings";
             dialog.AllowedTypes.Add(new AllowedType("Capture settings", ".tcs"));
@@ -203,6 +214,10 @@ namespace TerminalCapture
                 MessageBox.ErrorQuery(50, 10, "Error", "\nCannot create a new session while capturing", "Ok");
                 return;
             }
+
+            if (!ConfirmDiscard("Discard"))
+                return;
+
             _currentSession = null;
             _captured = false;
             _unsaved = false;
@@ -230,6 +245,9 @@ namespace TerminalCapture
 
         private void Configure()
         {
+            if (!ConfirmDiscard("Configure"))
+                return;
+
             if (_deviceInfo == null)
             {
                 MessageBox.Query(50, 10, "Warning", "\nLimits have not been read, no restriction will be enforced and the resulting configuration may not work on your device.", "Ok");
@@ -259,6 +277,10 @@ namespace TerminalCapture
 
             if (dialog.SelectedDevice != null)
             {
+                // Set from before the driver starts the capture until the dialog has closed, which stops any capture still
+                // running (F93); the finally clears it on every way out: refused, failed, cancelled, closed or thrown
+                _isCapturing = true;
+
                 try
                 {
                     using var captureDialog = new Dialogs.CaptureDialog(dialog.SelectedDevice, _currentSession);
@@ -284,6 +306,10 @@ namespace TerminalCapture
                     }
                 }
                 catch (Exception ex) { MessageBox.ErrorQuery("Error", $"Error starting capture: {ex.Message}", "Ok"); } // with the reason (F111)
+                finally
+                {
+                    _isCapturing = false;
+                }
             }
         }
 
@@ -370,9 +396,11 @@ namespace TerminalCapture
         {
             try
             {
-                LogicAnalyzerDriver driver = new LogicAnalyzerDriver(SerialPort);
-                _deviceInfo = driver.GetDeviceInfo();
-                driver.Dispose();
+                // Disposed however GetDeviceInfo ends: when it threw, the driver and its port were left open. Before the
+                // message box, so the port is not held while it waits
+                using (var driver = new LogicAnalyzerDriver(SerialPort))
+                    _deviceInfo = driver.GetDeviceInfo();
+
                 MessageBox.Query("Success", "Device info read successfully.", "Ok");
             }
             catch (Exception ex)

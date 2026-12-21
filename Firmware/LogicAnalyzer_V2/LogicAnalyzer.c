@@ -123,6 +123,9 @@ bool captureWithStatus = false;
 //True if the host asked for the samples run-length encoded (CAPTURE_FLAG_RLE, I18)
 bool captureRunLength = false;
 
+//True if the host asked for 8-byte burst stamps (CAPTURE_FLAG_WIDE_STAMPS, F64)
+bool captureWideStamps = false;
+
 //The timeout of the capture running (0: none), and when it expires (I12)
 uint32_t captureTimeoutMs = 0;
 absolute_time_t captureDeadline;
@@ -374,6 +377,29 @@ static int16_t readTemperatureCentiC()
         return (int16_t)(celsius * 100.0f);
 
     #endif
+}
+
+/// @brief Sends a capture's burst stamps over USB, after their count: none unless there are more than one, as
+/// upstream's hosts expect (F35); 4 bytes each, or 8 with CAPTURE_FLAG_WIDE_STAMPS, the wraps above the 4-byte
+/// stamp's 8 bits added (F64)
+static void sendStamps(volatile uint32_t* timestamps, uint8_t count)
+{
+    if(count <= 1)
+        return;
+
+    if(!captureWideStamps)
+    {
+        cdc_transfer((unsigned char*)timestamps, count * 4);
+        return;
+    }
+
+    volatile uint32_t* high = GetTimestampsHigh();
+
+    for(int buc = 0; buc < count; buc++)
+    {
+        uint32_t stamp[2] = { timestamps[buc], high[buc] };
+        cdc_transfer((unsigned char*)stamp, sizeof(stamp));
+    }
 }
 
 /// @brief Sends the STATUS_BLOCK that ends a CMD_BREADBOX_CAPTURE capture's data (I10), over USB
@@ -842,6 +868,7 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             captureFromUSB = !fromWiFi;
                             captureWithStatus = withStatus;
                             captureRunLength = withStatus && (requestFlags & CAPTURE_FLAG_RLE) != 0;
+                            captureWideStamps = withStatus && (requestFlags & CAPTURE_FLAG_WIDE_STAMPS) != 0;
                             captureTimeoutMs = requestTimeoutMs;
                             captureDeadline = make_timeout_time_ms(requestTimeoutMs);
                             armStart = get_absolute_time();
@@ -1345,9 +1372,7 @@ int main()
                             cdc_transfer(buffer + first, length);
 
                         cdc_transfer(&stampsLength, 1);
-
-                        if(stampsLength > 1)
-                            cdc_transfer((unsigned char*)timestamps, stampsLength * 4);
+                        sendStamps(timestamps, stampsLength);
 
                         if(captureWithStatus)
                             sendStatusBlock(buffer, first, length, sampleCount, stampsLength, 0);
@@ -1366,9 +1391,7 @@ int main()
                         cdc_transfer(buffer + first, length);
 
                     cdc_transfer(&stampsLength, 1);
-
-                    if(stampsLength > 1)
-                        cdc_transfer((unsigned char*)timestamps, stampsLength * 4);
+                    sendStamps(timestamps, stampsLength);
 
                     if(captureWithStatus)
                         sendStatusBlock(buffer, first, length, sampleCount, stampsLength, 0);

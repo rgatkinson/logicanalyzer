@@ -333,6 +333,11 @@ public partial class SigrokDecoderOptions : UserControl
 
                         nud.ValueChanged += (o, e) =>
                         {
+                            // A cleared box has no value, and the casts threw on it: the option keeps its last value until a
+                            // number is entered
+                            if (nud.Value == null)
+                                return;
+
                             optValue.Value = option.OptionType == SigrokOptionType.Integer ? (object)(int)nud.Value : (object)(double)nud.Value;
                             OptionsUpdated?.Invoke(this, EventArgs.Empty);
                         };

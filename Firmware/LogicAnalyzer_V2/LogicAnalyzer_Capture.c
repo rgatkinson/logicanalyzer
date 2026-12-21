@@ -76,8 +76,11 @@ static bool captureProcessed;
 
 //NEW//
 static volatile uint32_t loopTimestamp[256];
+//Each stamp's SysTick wraps beyond the 8 bits loopTimestamp holds (loops >> 8), for CAPTURE_FLAG_WIDE_STAMPS (F64)
+static volatile uint32_t loopTimestampHigh[256];
 static volatile uint8_t timestampIndex;
-static volatile uint8_t systickLoops;
+//32 bits, so that a gap of more than 255 wraps (2^32 ticks, 10.7 s at 400 MHz) can still be told (F64)
+static volatile uint32_t systickLoops;
 static exception_handler_t oldNMIHandler;
 static exception_handler_t oldSysTickHandler;
 static bool burstsMeasured;                                 //True while the NMI and SysTick handlers are hooked for burst timestamps
@@ -1761,9 +1764,11 @@ void __not_in_flash_func(loopEndHandler)()
         counter = systick_hw->cvr;
     } while(pending != (scb_hw->icsr & SYSTICK_PENDING_BIT));
 
-    uint32_t loops = (uint32_t)systickLoops + (pending ? 1 : 0);
+    uint32_t loops = systickLoops + (pending ? 1 : 0);
 
-    //Save timestamp (loops shifted as unsigned: an int shift is undefined from 128 loops on)
+    //Save timestamp (loops shifted as unsigned: an int shift is undefined from 128 loops on), and the wraps above its 8
+    //bits apart (F64)
+    loopTimestampHigh[timestampIndex] = loops >> 8;
     loopTimestamp[timestampIndex++] = counter | ((loops & 0xFF) << 24);
     //Clear PIO interrupt
     capturePIO->irq = (1u << 1);
@@ -2264,4 +2269,9 @@ volatile uint32_t* GetTimestamps(uint8_t* length)
 {
     *length = timestampIndex;
     return loopTimestamp;
+}
+
+volatile uint32_t* GetTimestampsHigh()
+{
+    return loopTimestampHigh;
 }

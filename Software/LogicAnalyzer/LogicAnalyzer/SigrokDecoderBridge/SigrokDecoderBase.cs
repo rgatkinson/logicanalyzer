@@ -694,7 +694,9 @@ namespace SigrokDecoderBridge
                 {
                     annotations.Add(new AnnotationRow
                     {
-                        Index = 0,
+                        // The row after the decoder's own rows: index 0 is the first of those, and GenerateAnnotations, which
+                        // groups segments by row index, merged the unnamed annotations into it
+                        Index = rowIndex,
                         Id = decoder.id,
                         Name = decoder.name,
                         Types = anonTypes.ToArray()

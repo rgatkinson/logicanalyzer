@@ -66,6 +66,8 @@ OVERRUN_STATE GetCaptureOverrun();
 void GetCaptureStatus(CAPTURE_STATUS* status);
 uint8_t* GetBuffer(uint32_t* bufferSize, uint32_t* firstSample, CHANNEL_MODE* captureMode);
 volatile uint32_t* GetTimestamps(uint8_t* length);
+//Each stamp's SysTick wraps above the 8 bits in its GetTimestamps entry (CAPTURE_FLAG_WIDE_STAMPS, F64)
+volatile uint32_t* GetTimestampsHigh();
 void check_fast_interrupt();
 
 #endif

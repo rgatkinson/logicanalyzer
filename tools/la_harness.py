@@ -310,9 +310,10 @@ CMD_BREADBOX_INFO = 0x40
 CMD_BREADBOX_CAPTURE = 0x41
 CMD_BREADBOX_SET_CLOCK = 0x42   # Protocol 3 (I15): u32 kHz, little-endian; replies CLOCK:<Hz> or ERR_CLOCK
 
-BREADBOX_PROTOCOL_VERSION = 6
+BREADBOX_PROTOCOL_VERSION = 7
 CAPTURE_FLAG_FIND_TRIGGER = 0x00000002  # Protocol 4 (I21): CAPTURE_OPTIONS' flags, the trigger found in the samples
 CAPTURE_FLAG_RLE = 0x00000004           # Protocol 5 (I18): the samples may be sent as runs (decode_runs)
+CAPTURE_FLAG_WIDE_STAMPS = 0x00000008   # Protocol 7 (F64): burst stamps of 8 bytes (counter, then 32 bits of wraps)
 SAMPLE_ENCODING_RAW = 0
 SAMPLE_ENCODING_RLE = 1
 

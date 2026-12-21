@@ -115,6 +115,12 @@ namespace SharedDriver
         //ChannelCount, rising), for a chained board, which then drives nothing; and the status block's TriggerInputOffset
         const int BreadboxChainProtocol = 6;
 
+        //Version 7: CAPTURE_FLAG_WIDE_STAMPS (F64), burst stamps of 8 bytes, whose SysTick wraps do not run out at 8 bits, so
+        //that a gap of more than 2^32 ticks (10.7 s at 400 MHz) is measured rather than silently wrapped. Always asked for
+        //when the device has it
+        const int BreadboxWideStampsProtocol = 7;
+        const uint CaptureFlagWideStamps = 0x8;
+
         //The Complex and Fast triggers' lag, as measured on board 1 (plan, Phase 1 "Progress", step 28), in periods of
         //MaxFrequency (two system clock cycles, so that it follows the clock): Complex 23 ns, Fast 16 ns at 400 MHz. The
         //trigger sample most often comes round(lag / sample period + 0.5) samples after the pattern's first, which this
@@ -252,6 +258,9 @@ namespace SharedDriver
 
         //Whether the device is asked to send the samples as runs (I18)
         bool SendsRuns => breadbox != null && breadbox.Protocol >= BreadboxRunLengthProtocol;
+
+        //Whether the device is asked to send 8-byte burst stamps (F64)
+        bool SendsWideStamps => breadbox != null && breadbox.Protocol >= BreadboxWideStampsProtocol;
 
         //How many samples after a Complex or Fast trigger's pattern began a capture's trigger sample most often comes, at
         //this sample rate: round(lag / sample period + 0.5), the lag being ComplexTriggerLagPeriods or FastTriggerLagPeriods
@@ -556,7 +565,7 @@ namespace SharedDriver
                 // u32 flags (LogicAnalyzer_Structs.h)
                 bool withStatus = breadbox != null;
                 uint flags = (Session.History ? CaptureFlagHistory : 0) | (FindsTrigger(Session) ? CaptureFlagFindTrigger : 0) |
-                             (SendsRuns ? CaptureFlagRunLength : 0);
+                             (SendsRuns ? CaptureFlagRunLength : 0) | (SendsWideStamps ? CaptureFlagWideStamps : 0);
 
                 OutputPacket pack = new OutputPacket();
                 pack.AddByte(withStatus ? CmdBreadboxCapture : (byte)1);
@@ -584,7 +593,8 @@ namespace SharedDriver
                     capturing = true;
                     int generation = Interlocked.Increment(ref captureGeneration);
                     bool runs = withStatus && (flags & CaptureFlagRunLength) != 0;
-                    readTask = Task.Run(() => ReadCapture(Session, requestedSamples, mode, withStatus, runs, generation, CaptureCompletedHandler));
+                    bool wideStamps = withStatus && (flags & CaptureFlagWideStamps) != 0;
+                    readTask = Task.Run(() => ReadCapture(Session, requestedSamples, mode, withStatus, runs, wideStamps, generation, CaptureCompletedHandler));
                     return CaptureError.None;
                 }
                 return CaptureError.HardwareError;
@@ -592,7 +602,8 @@ namespace SharedDriver
             catch { return CaptureError.HardwareError; }
         }
 
-        private void ReadCapture(CaptureSession Session, int Samples, CaptureMode Mode, bool WithStatus, bool Runs, int Generation, Action<CaptureEventArgs>? CaptureCompletedHandler)
+        private void ReadCapture(CaptureSession Session, int Samples, CaptureMode Mode, bool WithStatus, bool Runs, bool WideStamps, int Generation,
+                                 Action<CaptureEventArgs>? CaptureCompletedHandler)
         {
             CaptureStatus? status = null;
 
@@ -607,11 +618,12 @@ namespace SharedDriver
 
                 int expectedStamps = Session.LoopCount == 0 || !Session.MeasureBursts ? 0 : Session.LoopCount + 2;
                 int bytesPerSample = Mode == CaptureMode.Channels_8 ? 1 : (Mode == CaptureMode.Channels_16 ? 2 : 4);
+                int bytesPerStamp = WideStamps ? 8 : 4;
 
                 // The reply has begun, and the rest of it comes straight after: the sample count, the samples, the stamp
                 // count, the stamps and, with the extensions, the status block, read by one deadline sized from their
                 // length (I11)
-                long replyBytes = 4 + (long)Samples * bytesPerSample + 1 + expectedStamps * 4 + (WithStatus ? CaptureStatus.Version2Length : 0);
+                long replyBytes = 4 + (long)Samples * bytesPerSample + 1 + expectedStamps * bytesPerStamp + (WithStatus ? CaptureStatus.Version2Length : 0);
                 long deadline = Environment.TickCount64 + DataTimeoutMarginMs + replyBytes * 1000 / MinBytesPerSecond;
 
                 byte[] head = new byte[4];
@@ -692,11 +704,11 @@ namespace SharedDriver
                 // more than one, over the network when there are more than none (F35)
                 int stampsSent = isNetwork ? stampLength : (stampLength > 1 ? stampLength : 0);
 
-                using BinaryReader rdStamps = new BinaryReader(new MemoryStream(ReadExactly(stream, port, stampsSent * 4, deadline)));
+                using BinaryReader rdStamps = new BinaryReader(new MemoryStream(ReadExactly(stream, port, stampsSent * bytesPerStamp, deadline)));
                 UInt64[] timestamps = new UInt64[stampsSent];
 
                 for (int buc = 0; buc < stampsSent; buc++)
-                    timestamps[buc] = rdStamps.ReadUInt32();
+                    timestamps[buc] = WideStamps ? rdStamps.ReadUInt64() : rdStamps.ReadUInt32();
 
                 if (stampsSent != expectedStamps)
                     throw new InvalidDataException($"The device sent {stampsSent} burst stamps; {expectedStamps} were expected");
@@ -730,7 +742,7 @@ namespace SharedDriver
                     {
                         Debug.WriteLine(timestamps[buc].ToString("X8"));
                         UInt64 tt = timestamps[buc];
-                        tt = (tt & 0xFF000000) | (0x00FFFFFF - (tt & 0x00FFFFFF));
+                        tt = (tt & ~0x00FFFFFFUL) | (0x00FFFFFF - (tt & 0x00FFFFFF));
                         timestamps[buc] = tt;
                     }
 
@@ -743,11 +755,15 @@ namespace SharedDriver
                     //ticks happen per burst
                     double ticksPerBurst = nsPerBurst / nsPerTick;
 
+                    //A 4-byte stamp's wraps are counted in 8 bits, so it rolls over at 2^32 ticks, which is corrected for once
+                    //below; an 8-byte stamp does not roll over (F64)
+                    ulong stampModulus = WideStamps ? 0UL : 0x100000000UL;
+
                     for (int buc = 1; buc < timestamps.Length; buc++)
                     {
 
                         //In case of rollback, we need to adjust the timestamps: by 2^32, the counter's modulus, not 2^32 - 1 (F65)
-                        ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + 0x100000000UL : timestamps[buc];
+                        ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + stampModulus : timestamps[buc];
 
                         //If the difference between the timestamps is less than the ticks per burst, we adjust the timestamps
                         if (top - timestamps[buc - 1] <= ticksPerBurst)
@@ -768,7 +784,7 @@ namespace SharedDriver
                     for (int buc = 2; buc < timestamps.Length; buc++)
                     {
                         //In case of rollback, we need to adjust the timestamps: by 2^32, the counter's modulus, not 2^32 - 1 (F65)
-                        ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + 0x100000000UL : timestamps[buc];
+                        ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + stampModulus : timestamps[buc];
                         delays[buc - 2] = (UInt64)(((top - timestamps[buc - 1]) - ticksPerBurst) * nsPerTick);
                         Debug.WriteLine(delays[buc - 2]);
                     }

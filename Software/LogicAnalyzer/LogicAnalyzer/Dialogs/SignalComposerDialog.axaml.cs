@@ -46,6 +46,9 @@ namespace LogicAnalyzer.Dialogs
         TokenizedSDL sdl;
         public TokenizedSDL SDL { get { return sdl; } set { sdl = value; editSignal.Document.Text = sdl?.Source ?? ""; } }
 
+        // The most samples an SDL may generate, the device's buffer size: a longer one is refused (F185)
+        public int MaxSamples { get; set; } = int.MaxValue;
+
         bool confirmed = false;
         MenuItem cutMenu;
         MenuItem copyMenu;
@@ -138,13 +141,30 @@ namespace LogicAnalyzer.Dialogs
 
             await Task.Yield();
 
-            try 
+            try
             {
-                sdl = new TokenizedSDL(editSignal.Document.Text);
+                var parsed = new TokenizedSDL(editSignal.Document.Text);
+
+                // Refused here, where it can still be corrected, and counted without generating the samples: a huge repeat
+                // count hung or crashed the GUI once the composer closed (F185)
+                long count = parsed.SampleCount();
+
+                if (count > MaxSamples)
+                {
+                    string length = count == long.MaxValue ? "more samples than can be counted" : $"{count:n0} samples";
+                    confirmed = await this.ShowConfirm("SDL too long", $"This SDL generates {length}, more than the {MaxSamples:n0} that the device can hold. Are you sure you want to close the editor? The content will be lost.");
+
+                    if (confirmed)
+                        this.Close();
+
+                    return;
+                }
+
+                sdl = parsed;
                 confirmed = true;
                 this.Close();
 
-            } catch 
+            } catch
             {
                 confirmed = await this.ShowConfirm("Bad SDL", "Warning! This SDL contains errors, are you sure you want to close the editor? The content will be lost.");
 
@@ -174,7 +194,8 @@ namespace LogicAnalyzer.Dialogs
             try
             {
                 var sdl = new SDLParser.TokenizedSDL(text);
-                await this.ShowInfo("SDL validation", $"{sdl.ToSamples().Length} samples generated.");
+                // Limited as on closing, so a too-long SDL is reported before its samples are generated (F185)
+                await this.ShowInfo("SDL validation", $"{sdl.ToSamples(null, MaxSamples).Length} samples generated.");
             }
             catch(Exception ex) 
             {

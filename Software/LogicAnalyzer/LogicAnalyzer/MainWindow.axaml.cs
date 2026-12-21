@@ -35,8 +35,17 @@ namespace LogicAnalyzer
 {
     public partial class MainWindow : PersistableWindowBase
     {
+        // The connected device, or null
         AnalyzerDriverBase? driver;
         CaptureSession session;
+
+        // The emulator that File > New and Open use for their documents' limits and sample generation, kept apart from the
+        // connected device: they replaced the device's driver with it, so the device stayed connected but unusable, with its
+        // port held, Capture failing, and the button closing the emulator instead (F135)
+        readonly EmulatedAnalyzerDriver emulator = new EmulatedAnalyzerDriver(5);
+
+        // The device that captured the current session, or null if the session came from New or Open (F135)
+        AnalyzerDriverBase? sessionDevice;
 
         SigrokProvider? decoderProvider;
         public static MainWindow? Instance { get; private set; }
@@ -238,6 +247,12 @@ namespace LogicAnalyzer
                         btnRepeat.IsEnabled = false;
                         mnuSettings.IsEnabled = false;
                         tmrPower.Change(Timeout.Infinite, Timeout.Infinite);
+                        // Hidden with the device, as Close does (F163): they stayed, and a later Forget deleted this device's
+                        // registration and closed whichever device was connected by then
+                        lblBootloader.IsVisible = false;
+                        lblInfo.IsVisible = false;
+                        lblForget.IsVisible = false;
+                        currentKnownDevice = null;
                         await this.ShowInfo("Bootloader", "Device entered bootloader mode.");
                     }
                     else
@@ -641,31 +656,31 @@ namespace LogicAnalyzer
         private async void MnuNew_Click(object? sender, RoutedEventArgs e)
         {
             var dlg = new CaptureDialog();
-            var drv = new EmulatedAnalyzerDriver(5);
-            dlg.Initialize(drv);
+            // The emulator's limits, and the connected device is left as it is (F135)
+            dlg.Initialize(emulator);
 
             if(await dlg.ShowDialog<bool>(this))
             {
                 var stn = dlg.SelectedSettings;
                 var channels = stn.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
                 var names = stn.CaptureChannels.Select(c => c.ChannelName).ToArray();
-                var limits = drv.GetLimits(channels);
+                var limits = emulator.GetLimits(channels);
 
                 var dlgCreate = new CreateSamplesDialog();
                 dlgCreate.InsertMode = false;
                 dlgCreate.Initialize(
                     channels,
-                    names, 
+                    names,
                     stn.PreTriggerSamples + stn.PostTriggerSamples,
-                    stn.PreTriggerSamples + stn.PostTriggerSamples);
-                
+                    stn.PreTriggerSamples + stn.PostTriggerSamples,
+                    limits.MaxTotalSamples);
+
                 var samples = await dlgCreate.ShowDialog<byte[][]?>(this);
 
                 if (samples == null)
                     return;
 
-                SetSession(stn);
-                driver = drv;
+                SetSession(stn, null);
 
                 for (int chan = 0; chan < stn.CaptureChannels.Length; chan++)
                     stn.CaptureChannels[chan].Samples = samples[chan];
@@ -718,9 +733,8 @@ namespace LogicAnalyzer
 
         private async void SampleMarker_SamplesInserted(object? sender, SampleEventArgs e)
         {
-
-            if (driver == null)
-                return;
+            // No device is needed: the limits come from SessionLimitsDriver, which falls back to the emulator. Insert needed
+            // one, and silently did nothing without it (F163)
 
             // The ruler is live with a device connected but nothing captured (F113)
             if (session == null)
@@ -736,7 +750,8 @@ namespace LogicAnalyzer
             var channels = session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
             var names = session.CaptureChannels.Select(c => c.ChannelName).ToArray();
 
-            int room = driver.GetLimits(channels).MaxTotalSamples - session.TotalSamples;
+            int maxSamples = SessionLimitsDriver.GetLimits(channels).MaxTotalSamples;
+            int room = maxSamples - session.TotalSamples;
 
             // With the buffer full the dialog's count stayed at 0, and Accept crashed (F123)
             if (room <= 0)
@@ -751,7 +766,8 @@ namespace LogicAnalyzer
                 channels,
                 names,
                 room,
-                10);
+                10,
+                maxSamples);
 
             var samples = await dlgCreate.ShowDialog<byte[][]?>(this);
 
@@ -762,14 +778,15 @@ namespace LogicAnalyzer
             
         }
 
+        // The driver whose limits apply to the current session: the device that captured it while it is still connected, else
+        // the emulator, whose limits New and Open use (F135). There is always one, so Insert and Paste no longer do nothing
+        // with no device connected (F163)
+        AnalyzerDriverBase SessionLimitsDriver => sessionDevice != null && sessionDevice == driver ? sessionDevice : emulator;
+
         private async Task InsertSamples(int sample, IEnumerable<byte[]> newSamples)
         {
-
-            if (driver == null)
-                return;
-
             var chans = session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
-            var maxSamples = driver.GetLimits(chans).MaxTotalSamples;
+            var maxSamples = SessionLimitsDriver.GetLimits(chans).MaxTotalSamples;
 
             int nCount = newSamples.First().Count();
 
@@ -806,7 +823,9 @@ namespace LogicAnalyzer
                 int minRegion = Math.Min(region.FirstSample, region.LastSample);
                 int maxRegion = Math.Max(region.FirstSample, region.LastSample);
 
-                if (minRegion < sample && maxRegion >= sample)
+                // A region's end is exclusive, so samples inserted at its end lie after it and leave it unchanged (it grew by
+                // them). Samples inserted inside it grow it, and samples inserted before it move it
+                if (minRegion < sample && maxRegion > sample)
                     region.LastSample += nCount;
                 else if (maxRegion > sample)
                 {
@@ -882,7 +901,6 @@ namespace LogicAnalyzer
         void DeleteSamples(SamplesEventArgs e)
         {
             var lastSample = e.FirstSample + e.SampleCount - 1;
-            var triggerSample = sampleViewer.PreSamples - 1;
 
             // The selection [First, First + Count) holds Count samples, as Copy and the regions take it (F130)
             int nCount = session.TotalSamples - e.SampleCount; //+1? No (F130)
@@ -901,7 +919,11 @@ namespace LogicAnalyzer
                 channel.Samples = finalSamples.ToArray();
             }
 
-            var finalPreSamples = e.FirstSample > triggerSample ? session.PreTriggerSamples : session.PreTriggerSamples - e.SampleCount;
+            // The pre-trigger samples [0, PreTriggerSamples) lose those deleted from among them. Taken from the session: the
+            // viewer's PreSamples, used before, is set to 0 by the first edit, so later deletes left the count unchanged; and a
+            // delete straddling the trigger was counted as wholly before it
+            int deletedPreSamples = Math.Max(0, Math.Min(e.FirstSample + e.SampleCount, session.PreTriggerSamples) - e.FirstSample);
+            var finalPreSamples = session.PreTriggerSamples - deletedPreSamples;
 
             var regions = sampleViewer.Regions;
             List<SampleRegion> finalRegions = new List<SampleRegion>();
@@ -1177,7 +1199,7 @@ namespace LogicAnalyzer
                 // The session is the captured one only now that it has samples: assigned when the capture started, a capture
                 // that failed, or one still running, left the previous samples on screen with a session that had none (F120).
                 // e.Session is the session the capture was started with
-                SetSession(e.Session);
+                SetSession(e.Session, driver);
 
                 clearRegions();
 
@@ -1521,10 +1543,11 @@ namespace LogicAnalyzer
         }
 
         // Makes a captured, opened or new session the current one. The copied samples belong to the previous one (F119), and
-        // its settings are kept for Repeat (F140)
-        private void SetSession(CaptureSession NewSession)
+        // its settings are kept for Repeat (F140). Device is the device that captured it, null for New and Open (F135)
+        private void SetSession(CaptureSession NewSession, AnalyzerDriverBase? Device)
         {
             session = NewSession;
+            sessionDevice = Device;
             repeatSettings = NewSession.CloneSettings();
             copiedSamples = null;
         }
@@ -1600,8 +1623,9 @@ namespace LogicAnalyzer
             btnOpenClose.IsEnabled = false;
             btnAbort.IsEnabled = true;
             mnuSettings.IsEnabled = false;
-            // Opening a file or a new document replaced the driver and session, so the device's result was discarded and
-            // Abort stopped the emulator instead of the device (F133)
+            // Opening a file or a new document during a capture replaced the driver and session, so the device's result was
+            // discarded and Abort stopped the emulator instead of the device (F133). Since F135 they leave the driver alone,
+            // but they still replace the session, which the capture's completion would then overwrite
             mnuNew.IsEnabled = false;
             mnuOpen.IsEnabled = false;
             return true;
@@ -1720,7 +1744,7 @@ namespace LogicAnalyzer
                         return;
                     }
 
-                    SetSession(ex.Settings);
+                    SetSession(ex.Settings, null);
 
                     if (ex.Samples != null)
                     {
@@ -1733,7 +1757,8 @@ namespace LogicAnalyzer
                     mnuSave.IsEnabled = true;
                     mnuExport.IsEnabled = true;
 
-                    driver = new EmulatedAnalyzerDriver(5);
+                    // The connected device is kept: the file's limits come from the emulator (SessionLimitsDriver), and
+                    // replacing the device's driver with it left the device connected but unusable (F135)
 
                     clearRegions();
 

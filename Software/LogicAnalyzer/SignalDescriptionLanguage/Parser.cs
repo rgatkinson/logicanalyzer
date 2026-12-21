@@ -312,6 +312,13 @@ namespace SignalDescriptionLanguage
                             throw new InvalidTokenException($"Found invalid token in group: \"{token.Source}\"");
                     }
                 }
+
+                // A body that generates no samples only changes the signal state, and any change of a two-valued state
+                // (keep, set, clear or invert) done an odd number of times equals doing it once, and an even number twice.
+                // So the body runs at most twice: a huge repeat count such as {h0}2147483647 spun for billions of passes
+                // (F185). A body's length does not depend on the state, so one empty pass means every pass is empty
+                if (samples.Count == 0 && (Group.Repeats % 2 == 1 || buc == 1))
+                    break;
             }
 
             return samples.ToArray();
@@ -752,8 +759,126 @@ namespace SignalDescriptionLanguage
                 foreach (var group in namedGroups)
                     Visit(group.GroupName!);
             }
-            public bool[] ToSamples(bool? InitialValue = null)
+            /// <summary>
+            /// The number of samples ToSamples generates, computed without generating them, so that an
+            /// SDL too long for the device can be refused before a huge repeat count hangs the GUI or
+            /// runs it out of memory (F185). Saturates at long.MaxValue.
+            /// </summary>
+            public long SampleCount()
             {
+                var namedGroups = NamedGroups;
+                var groupLengths = new Dictionary<GroupToken, long>();
+                long count = 0;
+
+                foreach (var token in Tokens)
+                {
+                    // Named groups are definitions, which generate nothing until referenced, as in ToSamples
+                    if (token.TokenType == TokenType.Group && !string.IsNullOrWhiteSpace(((GroupToken)token).GroupName))
+                        continue;
+
+                    count = SaturatingAdd(count, TokenLength(token, namedGroups, groupLengths));
+                }
+
+                return count;
+            }
+
+            // A token's sample count; GroupLengths remembers each group's, so a group referenced many times is counted once
+            private static long TokenLength(IToken Token, GroupToken[] NamedGroups, Dictionary<GroupToken, long> GroupLengths)
+            {
+                switch (Token.TokenType)
+                {
+                    case TokenType.Value:
+                        return ((ValueToken)Token).Value;
+                    case TokenType.Byte:
+                        return ByteLength(((ByteToken)Token).Value, NamedGroups, GroupLengths);
+                    case TokenType.String:
+                        {
+                            long count = 0;
+
+                            foreach (byte b in Encoding.ASCII.GetBytes(UnescapeString(((StringToken)Token).Value)))
+                                count = SaturatingAdd(count, ByteLength(b, NamedGroups, GroupLengths));
+
+                            return count;
+                        }
+                    case TokenType.GroupName:
+                        {
+                            var name = ((GroupNameToken)Token).Name;
+                            var group = NamedGroups.FirstOrDefault(g => g.GroupName == name);
+
+                            if (group == null)
+                                throw new MissingGroupException($"Cannot find a group named \"{name}\".");
+
+                            return GroupLength(group, NamedGroups, GroupLengths);
+                        }
+                    case TokenType.Group:
+                        return GroupLength((GroupToken)Token, NamedGroups, GroupLengths);
+                    default:
+                        return 0;
+                }
+            }
+
+            private static long GroupLength(GroupToken Group, GroupToken[] NamedGroups, Dictionary<GroupToken, long> GroupLengths)
+            {
+                if (GroupLengths.TryGetValue(Group, out long known))
+                    return known;
+
+                long body = 0;
+
+                foreach (var token in Group.Tokens)
+                    body = SaturatingAdd(body, TokenLength(token, NamedGroups, GroupLengths));
+
+                // A repeat count that parsed as negative (a hex count with the top bit set) runs no passes in GetSamples
+                long length = SaturatingMultiply(body, Math.Max(Group.Repeats, 0));
+                GroupLengths[Group] = length;
+                return length;
+            }
+
+            // A byte is eight bits, each the length of group "0" or "1", as GetByteSamples expands it. The bit order does not
+            // change the count
+            private static long ByteLength(byte Value, GroupToken[] NamedGroups, Dictionary<GroupToken, long> GroupLengths)
+            {
+                var zeroGroup = NamedGroups.FirstOrDefault(g => g.GroupName == "0");
+                var oneGroup = NamedGroups.FirstOrDefault(g => g.GroupName == "1");
+
+                if (zeroGroup == null || oneGroup == null)
+                    throw new MissingGroupException("Found byte/string value but groups \"0\"/\"1\" are missing.");
+
+                int ones = System.Numerics.BitOperations.PopCount(Value);
+
+                return SaturatingAdd(SaturatingMultiply(GroupLength(oneGroup, NamedGroups, GroupLengths), ones),
+                    SaturatingMultiply(GroupLength(zeroGroup, NamedGroups, GroupLengths), 8 - ones));
+            }
+
+            // Both are never negative
+            private static long SaturatingAdd(long A, long B)
+            {
+                return A > long.MaxValue - B ? long.MaxValue : A + B;
+            }
+
+            private static long SaturatingMultiply(long A, long B)
+            {
+                if (A == 0 || B == 0)
+                    return 0;
+
+                return A > long.MaxValue / B ? long.MaxValue : A * B;
+            }
+
+            /// <summary>
+            /// Generates the samples. An SDL that would generate more than MaxSamples is refused with a
+            /// SampleLimitException before any sample is generated (F185).
+            /// </summary>
+            public bool[] ToSamples(bool? InitialValue = null, int MaxSamples = int.MaxValue)
+            {
+                // No array can hold more than Array.MaxLength
+                int limit = Math.Min(MaxSamples, Array.MaxLength);
+                long count = SampleCount();
+
+                if (count > limit)
+                {
+                    string length = count == long.MaxValue ? "more samples than can be counted" : $"{count:n0} samples";
+                    throw new SampleLimitException($"The signal has {length}, more than the {limit:n0} allowed.");
+                }
+
                 bool currentState = InitialValue ?? (this.InitialValue ?? false);
                 var namedGroups = NamedGroups;
                 List<bool> samples = new List<bool>();
@@ -811,6 +936,11 @@ namespace SignalDescriptionLanguage
         public class InvalidNumberException : Exception
         {
             public InvalidNumberException(string message) : base(message) { }
+        }
+        // An SDL longer than the caller allows (F185)
+        public class SampleLimitException : Exception
+        {
+            public SampleLimitException(string message) : base(message) { }
         }
         #endregion
     }

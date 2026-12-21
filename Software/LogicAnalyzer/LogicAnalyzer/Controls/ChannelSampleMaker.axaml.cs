@@ -4,6 +4,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using LogicAnalyzer.Classes;
 using LogicAnalyzer.Dialogs;
+using LogicAnalyzer.Extensions;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -19,6 +20,13 @@ namespace LogicAnalyzer.Controls
 
         int totalSamples = 0;
         public int TotalSamples { get { return totalSamples; } set { totalSamples = value; GenerateImage(); }  }
+
+        // The most samples the SDL may generate, the device's buffer size: a longer one is refused before its samples are
+        // generated, as a huge repeat count hung the GUI or ran it out of memory (F185)
+        public int MaxSamples { get; set; } = int.MaxValue;
+
+        // Why the last generation failed, or null (F184)
+        string? sampleError;
 
         RenderTargetBitmap? renderTarget;
 
@@ -48,16 +56,43 @@ namespace LogicAnalyzer.Controls
         {
             if(e.InitialPressMouseButton == Avalonia.Input.MouseButton.Left)
             {
+                var owner = this.Parent.Parent.Parent.Parent as Window;
                 var dlg = new SignalComposerDialog();
                 dlg.SDL = sdl;
-                await dlg.ShowDialog(this.Parent.Parent.Parent.Parent as Window);
+                dlg.MaxSamples = MaxSamples;
+                await dlg.ShowDialog(owner);
+
+                var previous = sdl;
                 SDL = dlg.SDL;
+
+                // The error is shown, and the previous signal kept: the exception ended the process from this async void
+                // handler (F184)
+                if (sampleError != null)
+                {
+                    string error = sampleError;
+                    SDL = previous;
+
+                    if (owner != null)
+                        await owner.ShowError("Invalid signal", $"Cannot generate the samples of this signal: {error}");
+                }
             }
         }
 
         private bool[]? GenerateSamples()
         {
-            bool[]? samples = sdl?.ToSamples();
+            bool[]? samples;
+            sampleError = null;
+
+            // Caught, as ToSamples throws on an SDL it cannot generate, such as one longer than MaxSamples (F184, F185)
+            try
+            {
+                samples = sdl?.ToSamples(null, MaxSamples);
+            }
+            catch (Exception ex)
+            {
+                sampleError = ex.Message;
+                return null;
+            }
 
             if (samples == null || samples.Length == 0)
                 return null;

@@ -14,7 +14,9 @@ minute; I14 and I22 settled; I3's blast threshold reset from measurement (step 3
 boards 1 and 2 chained; the stock chain's driver bugs fixed and the slave's offset measured;
 chained history captures (protocol 6) line the boards up to within a sample (step 32). With
 that, Phase 3 is done. Most of the remaining findings are fixed as well, nearly all checked by
-building only (step 33).
+building only (step 33); then Bob's choices on what was left: F64 fixed with protocol 7's
+8-byte burst stamps, run on board 1, and the stock chain's occasional 2-sample slave offset
+explained (step 34). Left: F12 and F177, and parts of a few others (Appendix A).
 Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is decided in part
 (fix here; reporting upstream is open). I8 is closed with no change (step 13; Bob agreed,
 2026-12-19).
@@ -1868,8 +1870,8 @@ matter for blast captures. For the other modes, measure them with the test sourc
         and Complex at 1 MS/s had -1 more often than 0 (6 of 10), the coin toss above. F48's
         cases pass. A later run of 3 a case (step 33's regression) had 9 of 12, the
         most-frequent test being noisy at 3, and another +2 at Complex 200 MS/s: 2 in 13 there,
-        where `i20_offset.py` saw only k 4-6 in 100. Not explained. For sample-exact chaining,
-        use (b).
+        where `i20_offset.py` saw only k 4-6 in 100. Explained in step 34: the Complex
+        trigger program's loop. For sample-exact chaining, use (b).
     - **(b) Chained history captures, protocol 6.** A history capture (I16) is triggered by
       the device itself finding the trigger in its samples, so a slave must not wait on the
       chain line: it would start its recording late. Instead every board records continuously
@@ -1960,6 +1962,64 @@ matter for blast captures. For the other modes, measure them with the test sourc
       decoders, a cleared number box, the unnamed annotation row's index, unmapped child
       channels; in TerminalCapture, `_isCapturing` never set, New/Open/Configure discarding
       an unsaved capture, and `ReadLimits` leaking the driver if GetDeviceInfo throws.
+      *Since settled, step 34:* all fixed or decided except F12, F177 and some parts.
+34. **Bob's decisions on what step 33 left, 2026-12-20.** Of the open choices: look into
+    I20 (a)'s +2; fix F64; F135 with the emulator kept apart; F185 capped at the buffer size;
+    F184's try, F164's file deleted, F163 reported, F110's regions dropped; F87, F27 and F65's
+    rests left; and the bugs the agents noticed outside the findings, fixed. F12 and F177
+    stay as they are, and reporting upstream is still open.
+    - **I20 (a)'s +2, explained.** 60 more captures at Complex 200 MS/s through CLCapture
+      (`%TEMP%\la-tools\i20_outliers.py`; one discarded, which failed while I rebuilt the
+      driver under it): -1 once, 0 in 41, +1 in 17, none further off. The spread comes
+      from the trigger programs. Complex's loop is three instructions at the system clock
+      (`mov osr, pins`, `out y`, `jmp x!=y`), so the pattern is seen up to 7.5 ns (1.5
+      samples at 200 MS/s) after it begins; Fast's jump table checks every cycle (2.5 ns).
+      With the two boards' sample clocks in unrelated phase, the slave's offset then spans
+      about 2.5 samples for Complex and 1.5 for Fast: step 32's three values of k for
+      Complex (4-6) and two for Fast (3-4), and, for Complex, now and then a fourth, the
+      +2. It belongs to the stock chain; history captures (step 32 (b)) do not have it.
+    - **F64, protocol 7.** `CAPTURE_FLAG_WIDE_STAMPS`: the firmware counts SysTick's wraps
+      in 32 bits and keeps those above the 8 a stamp holds apart (`loopTimestampHigh`);
+      with the flag, each stamp is sent as 8 bytes, the counter in bits 0-23 and the wraps
+      in bits 24-55. The driver asks for it whenever the device has protocol 7, reads 8
+      bytes a stamp, and applies no 2^32 rollover to them. Stock hosts, which do not ask,
+      get 4-byte stamps as before. `%TEMP%\la-tools\f64_stamps.py` (three measured bursts
+      of an Edge capture, the Teensy raising CH1 at host-timed gaps): at protocol 6, gaps
+      of 4 s and 14 s came back as 4.0015 s and 3.264 s, the second 2^32 ticks (10.737 s
+      at 400 MHz) short, which is F64; at protocol 7, 4.0007 s and 14.0008 s, then 25.0010 s
+      and 1.0015 s, each within 0.4 ms of the host's timing.
+    - **By agents** (built, not run; the GUI, TerminalCapture and the decoders were not
+      run): F135, F185, F184, F164 and F163 in the GUI (Appendix A's notes); and the bugs
+      step 33 listed. In the GUI: Delete counts the deleted samples before the session's
+      own trigger, a straddling delete included; inserting at a region's end leaves the
+      region alone; entering the bootloader hides the device's icons and forgets it. In
+      the decoders: a cleared number box keeps the option's last value; unnamed
+      annotations get a row of their own; a stacked decoder's channels mapped to none are
+      dropped. In TerminalCapture: `_isCapturing` is set while a capture runs; New, Open
+      and Configure ask before discarding an unsaved capture (F109); `ReadLimits`
+      disposes its driver.
+    - **Two of the agents' choices differ from what was asked.** F163: Bob chose a
+      message for Insert and Paste with no device; with F135's emulator there is always a
+      driver to take limits from, so they now simply work. F185: the cap is the session's
+      own device's (the capturing device while connected, otherwise the emulator's) rather
+      than always the connected device's, so that a New or opened document uses the
+      emulator's limits, as F135 has it.
+    - **Noticed by the agents this time, not fixed:** in the GUI, the comment at F133's fix
+      still says Open and New replace the driver; InsertSamples grows a region without
+      putting a reversed one (only from a file) in order; SDL whose zero-length named
+      groups refer to each other twice a level still takes 2^depth passes; a cleared
+      decoder number box keeps its value without telling the user. In TerminalCapture,
+      Configure has no `_isCapturing` guard (the capture dialog is modal, so it cannot be
+      reached); a new capture replaces an unsaved one without asking; `_captured` is never
+      read; CaptureDialog leaks its driver if StartCapture throws rather than returns an
+      error; an unused `using`.
+    - **Checked:** at protocol 7 on board 1 (`%TEMP%\la-tools\regress_p7.sh`), `la_harness`
+      status and fuzz, all passed; `driver_test` 8 of 8; `driver_test_stamps` (2 and 11
+      measured bursts, now 8-byte stamps) 5 of 5; `clcapture_breadbox` 5 of 5; `vcd_test` 4
+      of 4; `clcapture_history` 13 of 13; `stoptest` 10 rounds, no failures; `f64_stamps.py`
+      with 1 s and 2 s gaps, passed; chained `i20_history.py`, 3 a case, 17 of 17. The unit
+      tests, 64, OK. Builds: the solution in Debug and CLCapture in Release, 0 errors; the
+      V2 firmware for the Pico 2, Pico, Zero, Pico W and Pico W with WiFi, no warnings.
 
 **Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
 repository must not build with files from the Breadbox repository. Today it does, in three
@@ -2226,6 +2286,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   the capture state machines are on PIO1 because PIO0 holds the trigger programs. Needs a Pico
   W to work on.
 
+  *Left, Bob's choice, 2026-12-20* (Phase 1, "Progress", step 34).
+
 - **F13** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_Capture.c:1088`
 
@@ -2445,6 +2507,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Fixed in part, 2026-12-20, built but not run* (Phase 1, "Progress", step 33): the capture's
   reply goes to the transport that started it (`captureFromUSB`), and so does a cancel. One
   parser per transport, and refusing the other transport during a session, are not done.
+
+  *The rest left, Bob's choice, 2026-12-20* (Phase 1, "Progress", step 34).
 
 - **F28** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer.c:336`
@@ -2983,6 +3047,12 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Not fixed, 2026-12-20* (Phase 1, "Progress", step 33): it needs wider timestamps from the
   firmware, a protocol change.
 
+  *Fixed 2026-12-20, and run on board 1* (Phase 1, "Progress", step 34): protocol 7's
+  CAPTURE_FLAG_WIDE_STAMPS sends 8-byte stamps whose wraps are counted in 32 bits, and the
+  driver asks for it whenever the device has it. Reproduced first at protocol 6: a 14 s gap
+  came back as 3.264 s, 2^32 ticks short; at protocol 7, gaps of 14 s and 25 s came back within
+  0.4 ms of the host's timing. Stock hosts, which do not ask, get 4-byte stamps as before.
+
 - **F65** (nit)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:469`
 
@@ -3008,6 +3078,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   DeviceDetector disposes its registry keys. Left: MinFrequency, because history and blast
   captures take one PIO cycle a sample, so their lowest rate is twice the others', and the
   driver has one MinFrequency for all; and the '0Hz' display, which is the GUI's.
+
+  *The rest left, Bob's choice, 2026-12-20* (Phase 1, "Progress", step 34).
 
 ### Host: CLCapture
 
@@ -3330,6 +3402,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   not parse keeps the lease. Networks with no DHCP server still never connect (the join waits
   for a lease).
 
+  *The rest left, Bob's choice, 2026-12-20* (Phase 1, "Progress", step 34).
+
 - **F88** (bug)
   `Firmware/LogicAnalyzer_V2/LogicAnalyzer_WiFi.c:187`
 
@@ -3610,6 +3684,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): quitting
   with an unsaved capture asks first. New, Open and Configure still do not.
 
+  *Finished 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 34): New,
+  Open and Configure now ask before discarding an unsaved capture, as quitting does.
+
 - **F110** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/ConfigurationWizard.cs:91`
 
@@ -3624,6 +3701,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Fixed in part, 2026-12-20, by an agent, built but not run* (Phase 1, "Progress", step 33):
   channels keep their names, colours, hidden flags and order. Regions are not kept:
   SampleRegion is a GUI type, and keeping them is a design choice.
+
+  *Settled, Bob's choice, 2026-12-20* (Phase 1, "Progress", step 34): regions are dropped when
+  reconfiguring (as loading a session already did), since they point into the old samples. No
+  change was needed.
 
 - **F111** (nit)
   `Software/LogicAnalyzer/TerminalCapture/Dialogs/DeviceInfoDialog.cs:23`
@@ -3961,6 +4042,11 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Not fixed, 2026-12-20* (Phase 1, "Progress", step 33): closing the device on Open or New, or
   keeping the emulator apart from the connected driver, is a design choice for Bob.
+
+  *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 34) (Bob's
+  choice: keep the emulator apart): New and Open use an emulator of their own and leave the
+  connected device's driver alone. A session's limits come from the device that captured it
+  while it is connected, otherwise from the emulator.
 
 - **F136** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/MainWindow.axaml.cs:600`
@@ -4301,6 +4387,11 @@ Numbered F1-F200, grouped by area, bugs before nits.
   Left: Insert and Paste with no driver still do nothing; reporting it or using the emulator's
   limits is a choice.
 
+  *Finished 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 34): with
+  F135's emulator there is always something to take limits from, so Insert and Paste now work
+  without a device rather than reporting that they cannot (Bob had chosen a message; the
+  agent's reason is that the case no longer arises).
+
 - **F164** (nit)
   `Software/LogicAnalyzer/LogicAnalyzer/Dialogs/CaptureDialog.axaml.cs:41`
 
@@ -4319,6 +4410,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Fixed in part, 2026-12-20, by an agent, built but not run* (Phase 1, "Progress", step 33).
   Left: Styles/ToolWindow.axaml, to fix or delete.
+
+  *Finished 2026-12-20 by an agent* (Phase 1, "Progress", step 34) (Bob's choice: delete it):
+  Styles/ToolWindow.axaml is deleted; nothing loaded it, so the three dialogs' `tool_window`
+  class had no effect before either.
 
 - **F165** (nit)
   `Software/LogicAnalyzer/LogicAnalyzer/Controls/SamplePreviewer.axaml.cs:79`
@@ -4496,6 +4591,8 @@ Numbered F1-F200, grouped by area, bugs before nits.
   needs the GIL released and taken around every Python access, and overlapping runs handled; a
   design change.
 
+  *Left, Bob's choice, 2026-12-20* (Phase 1, "Progress", step 34).
+
 - **F178** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokDecoderBase.cs:437`
 
@@ -4588,6 +4685,10 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Fixed in part, 2026-12-20, by an agent* (Phase 1, "Progress", step 33): the parser half. The
   try around ToSamples in ChannelSampleMaker is not done.
 
+  *Finished 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 34):
+  ChannelSampleMaker catches errors from ToSamples, shows them, and keeps the channel's
+  previous SDL.
+
 - **F185** (bug)
   `Software/LogicAnalyzer/SignalDescriptionLanguage/Parser.cs:110`
 
@@ -4600,6 +4701,13 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Not fixed, 2026-12-20* (Phase 1, "Progress", step 33): a cap belongs to the caller
   (ChannelSampleMaker), and its size is a choice.
+
+  *Fixed 2026-12-20 by an agent, and tried in a throwaway test* (Phase 1, "Progress", step 34)
+  (Bob's choice: cap at the buffer size): `TokenizedSDL.SampleCount` works out the length
+  without generating, and SDL longer than the session's device allows is refused with
+  SampleLimitException; the composer offers to fix it. A repeated body that makes no samples
+  runs once or twice by the count's parity, so `{h0}2147483647;` no longer spins.
+  `h2147483647;` was refused in under 15 ms.
 
 - **F186** (bug)
   `Software/LogicAnalyzer/SignalDescriptionLanguage/Parser.cs:37`
