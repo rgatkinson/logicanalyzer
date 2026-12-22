@@ -12,9 +12,9 @@
       filled in), pico-sdk-tools-<version>\pioasm and picotool-<version>\picotool, for the
       versions named below. doc\planning\Engine Review and Improvement Plan.md, Phase 0, says
       where they were downloaded from.
-    - ArmGccPath: an Arm GNU Toolchain (arm-none-eabi). By default it is the one Breadbox's
-      build downloads into its tool cache, one per user: the folder BREADBOX_TOOLCACHE names,
-      or else %LOCALAPPDATA%\Breadbox\toolcache.
+    - ArmGccPath: an Arm GNU Toolchain (arm-none-eabi). Empty by default, which takes the one
+      the Breadbox repository's platform pins, downloaded on first use. That needs a clone of
+      Breadbox, normally beside this repository; tools\Find-Breadbox.ps1 says where else it looks.
     - CMake and Ninja: Visual Studio's own, from its "C++ CMake tools for Windows" component.
   - The VS Code extension's route is separate and unchanged: CMakeLists.txt includes
     %USERPROFILE%\.pico-sdk\cmake\pico-vscode.cmake when it exists, and publish.ps1 and
@@ -67,9 +67,6 @@
     <PicoSdkVersion>2.0.0</PicoSdkVersion>
     <PicotoolVersion>2.0.0</PicotoolVersion>
     <PicoToolsRoot Condition="'$(PicoToolsRoot)'==''">D:\RaspberryPi</PicoToolsRoot>
-    <BreadboxToolcache Condition="'$(BREADBOX_TOOLCACHE)'!=''">$(BREADBOX_TOOLCACHE)</BreadboxToolcache>
-    <BreadboxToolcache Condition="'$(BREADBOX_TOOLCACHE)'==''">$(LOCALAPPDATA)\Breadbox\toolcache</BreadboxToolcache>
-    <ArmGccPath Condition="'$(ArmGccPath)'==''">$(BreadboxToolcache)\arm-gnu-toolchain-15.3.rel2</ArmGccPath>
     <PicoSdkPath>$(PicoToolsRoot)\pico-sdk-$(PicoSdkVersion)</PicoSdkPath>
     <PioasmDir>$(PicoToolsRoot)\pico-sdk-tools-$(PicoSdkVersion)\pioasm</PioasmDir>
     <PicotoolDir>$(PicoToolsRoot)\picotool-$(PicotoolVersion)\picotool</PicotoolDir>
@@ -81,7 +78,9 @@
     <!-- CMake finds Ninja on PATH. -->
     <PicoEnvironment>set "PATH=$(NinjaDir);%PATH%"</PicoEnvironment>
     <!-- Paths go to CMake with forward slashes, so that no backslash is read as an escape. -->
-    <CMakeConfigureArgs>-S "$(CMakeSourceDir)" -B "$(CMakeBuildDir)" -G Ninja -DPICO_SDK_PATH="$(PicoSdkPath.Replace('\','/'))" -DPICO_TOOLCHAIN_PATH="$(ArmGccPath.Replace('\','/'))" -Dpioasm_DIR="$(PioasmDir.Replace('\','/'))" -Dpicotool_DIR="$(PicotoolDir.Replace('\','/'))"</CMakeConfigureArgs>
+    <CompilerArgs Condition="'$(ArmGccPath)'==''">-DBREADBOX_TOOLCHAIN=ON</CompilerArgs>
+    <CompilerArgs Condition="'$(ArmGccPath)'!=''">-DBREADBOX_TOOLCHAIN=OFF -DPICO_TOOLCHAIN_PATH="$(ArmGccPath.Replace('\','/'))"</CompilerArgs>
+    <CMakeConfigureArgs>-S "$(CMakeSourceDir)" -B "$(CMakeBuildDir)" -G Ninja -DPICO_SDK_PATH="$(PicoSdkPath.Replace('\','/'))" $(CompilerArgs) -Dpioasm_DIR="$(PioasmDir.Replace('\','/'))" -Dpicotool_DIR="$(PicotoolDir.Replace('\','/'))"</CMakeConfigureArgs>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="UserMacros">
     <CMakeConfigureArgs>$(CMakeConfigureArgs) -DDEBUG_BUILD=1 -DCMAKE_BUILD_TYPE=Debug</CMakeConfigureArgs>
@@ -94,7 +93,8 @@
          build re-runs CMake by itself whenever a CMake file changes. A changed BOARD_TYPE in
          LogicAnalyzer_Build_Settings.cmake is such a change. Switching between chips (pico or
          pico_w and pico2) needs Rebuild, which reconfigures from scratch; the SDK stops with an
-         error saying so. So does a change to the tool paths above. -->
+         error saying so. So does a change to the tool paths above, or to the compiler that
+         Breadbox's platform pins, which stops the build with a message. -->
     <NMakeBuildCommandLine>$(PicoEnvironment)
 if not exist "$(CMakeBuildDir)\build.ninja" "$(CMakeExe)" $(CMakeConfigureArgs) || exit /b 1
 "$(CMakeExe)" --build "$(CMakeBuildDir)"</NMakeBuildCommandLine>
@@ -126,6 +126,7 @@ if exist "$(CMakeBuildDir)\build.ninja" "$(CMakeExe)" --build "$(CMakeBuildDir)"
   </ItemGroup>
   <ItemGroup>
     <None Include="CMakeLists.txt" />
+    <None Include="..\..\tools\Find-Breadbox.ps1" />
     <None Include="LogicAnalyzer_Build_Settings.cmake" />
     <None Include="LogicAnalyzer.pio" />
     <None Include="pico_sdk_import.cmake" />
@@ -137,7 +138,7 @@ if exist "$(CMakeBuildDir)\build.ninja" "$(CMakeExe)" --build "$(CMakeBuildDir)"
   <Target Name="CheckPicoSdk" BeforeTargets="Build;Rebuild">
     <Error Condition="!Exists('$(PicoSdkPath)\pico_sdk_init.cmake') Or !Exists('$(PicoSdkPath)\lib\tinyusb\src')" Text="Pico SDK $(PicoSdkVersion), with lib\tinyusb filled in, not found at $(PicoSdkPath). Set PicoToolsRoot; see the comment at the top of LogicAnalyzer_V2_Firmware.vcxproj." />
     <Error Condition="!Exists('$(PioasmDir)\pioasmConfig.cmake') Or !Exists('$(PicotoolDir)\picotoolConfig.cmake')" Text="pioasm or picotool $(PicotoolVersion) not found at $(PioasmDir) and $(PicotoolDir). Set PicoToolsRoot; see the comment at the top of LogicAnalyzer_V2_Firmware.vcxproj." />
-    <Error Condition="!Exists('$(ArmGccPath)\bin\arm-none-eabi-gcc.exe')" Text="Arm GNU Toolchain not found at $(ArmGccPath). Set ArmGccPath; see the comment at the top of LogicAnalyzer_V2_Firmware.vcxproj." />
+    <Error Condition="'$(ArmGccPath)'!='' And !Exists('$(ArmGccPath)\bin\arm-none-eabi-gcc.exe')" Text="Arm GNU Toolchain not found at $(ArmGccPath). Set ArmGccPath; see the comment at the top of LogicAnalyzer_V2_Firmware.vcxproj." />
     <Error Condition="!Exists('$(CMakeExe)') Or !Exists('$(NinjaDir)\ninja.exe')" Text="Visual Studio's CMake and Ninja not found under $(VsCMakeDir). Install the 'C++ CMake tools for Windows' component." />
   </Target>
 </Project>

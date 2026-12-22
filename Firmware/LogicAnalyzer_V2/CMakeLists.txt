@@ -28,6 +28,32 @@ endif()
 # PICO_SDK_PATH, PICO_TOOLCHAIN_PATH, pioasm_DIR and picotool_DIR (as
 # LogicAnalyzer_V2_Firmware.vcxproj does).
 
+# With BREADBOX_TOOLCHAIN on, as LogicAnalyzer_V2_Firmware.vcxproj sets it, PICO_TOOLCHAIN_PATH is not
+# needed: the compiler is the Arm GNU Toolchain that the Breadbox repository's platform pins. The
+# platform's toolchain layer, included here, downloads it on first use into a cache all its users share,
+# and stops the build if this build folder was set up with another one, as after the platform moves to a
+# newer release: Rebuild then. The repository is found by tools/Find-Breadbox.ps1, whose header says
+# where it looks; -DBREADBOX_ROOT=<folder> names it instead.
+option(BREADBOX_TOOLCHAIN "Take the Arm GNU Toolchain from the Breadbox repository's platform" OFF)
+if(BREADBOX_TOOLCHAIN)
+    set(BREADBOX_ROOT "" CACHE PATH "The Breadbox repository, whose platform the compiler comes from; empty: Find-Breadbox.ps1 finds it")
+    if(NOT BREADBOX_ROOT)
+        get_filename_component(FIND_BREADBOX "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/Find-Breadbox.ps1" ABSOLUTE)
+        execute_process(
+            COMMAND "$ENV{SystemRoot}/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass
+                    -File "${FIND_BREADBOX}"
+            OUTPUT_VARIABLE FIND_BREADBOX_OUTPUT OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE FIND_BREADBOX_RESULT
+        )
+        if(NOT FIND_BREADBOX_RESULT EQUAL 0)
+            message(FATAL_ERROR "${FIND_BREADBOX_OUTPUT}")
+        endif()
+        set(BREADBOX_ROOT "${FIND_BREADBOX_OUTPUT}")
+    endif()
+    include("${BREADBOX_ROOT}/platform/toolchain/ArmGnuToolchain.cmake")
+    set(PICO_TOOLCHAIN_PATH "${ARM_TOOLCHAIN_ROOT}")
+endif()
+
 include(LogicAnalyzer_Build_Settings.cmake)
 
 if(NOT BOARD_TYPE)

@@ -119,7 +119,7 @@ Noticed by the agents that fixed the findings (steps 33 and 34):
 ### Other open work
 
 - This repository's builds use files from the Breadbox repository (Phase 1, "Progress", after
-  step 35).
+  step 35): no longer an open item, as Bob allows it since 2026-12-21.
 - Boards 3-5 are not yet chained.
 - Reporting the findings upstream (Decision 5) is not decided.
 - The chained slave's 2 ns lateness (step 32) is corrected for but not understood.
@@ -2148,12 +2148,18 @@ matter for blast captures. For the other modes, measure them with the test sourc
       - `i20_history.py` (asked-for history captures, the path changed with it), 3 a case:
         17 of 17. The solution builds in Debug and CLCapture in Release, 0 errors.
 
-**Open, to fix once the analyser fixes and their testing are finished (Bob, 2026-12-19):** this
-repository must not build with files from the Breadbox repository. Today it does, in three
-places:
-- `tools/teensy_signal` (the Teensy test signal) uses Breadbox's TeensyDuino snapshot, its Arm
-  toolchain and its `tools/Upload-Teensy.ps1`;
-- the firmware build (Phase 0, step 1) uses the Arm GNU Toolchain in Breadbox's `toolcache`;
+**Building with files from the Breadbox repository: allowed since 2026-12-21 (Bob).** This
+replaces Bob's ruling of 2026-12-19, that this repository must not. Breadbox's Teensy platform
+stays in that repository, and others may build on it from there: its `platform/`, whose guide is
+`platform/teensy/doc/ReadMe.md` and whose plan is `doc/planning/Teensy App Platform.md`. Nothing
+of Breadbox is named here but its root, which `tools/Find-Breadbox.ps1` finds, and the
+platform's entry points. The three places the ruling was about, since 2026-12-21:
+- `tools/teensy_signal` (the Teensy test signal) builds on the Teensy platform: its TeensyDuino
+  snapshot, its compiler and its upload. It has no watchdog, which it does not need (Bob);
+- the firmware build (Phase 0, step 1) takes the Arm GNU Toolchain from the platform's toolchain
+  layer, `platform/toolchain/ArmGnuToolchain.cmake`, which pins the release and downloads it on
+  first use. So the firmware moves to a newer compiler when Breadbox does. Setting `ArmGccPath`
+  names another, and then Breadbox is not needed;
 - the scratch build script in `%TEMP%\la-tools`, outside the repository, does the same.
 
 ### Phase 2: automation (I9-I13)
