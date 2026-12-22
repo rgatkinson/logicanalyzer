@@ -124,9 +124,6 @@ Noticed by the agents that fixed the findings (steps 33 and 34):
 ### Other open work
 
 - Phase 5 (U1-U11) is done; its section lists what could not be checked here.
-- `la_harness.py`'s soak can fail a good capture when the two crystals drift past a sample
-  boundary during it (Phase 5, the signal soak): its check does not tell a gradual slide from
-  a sudden step.
 - This repository's builds use files from the Breadbox repository (Phase 1, "Progress", after
   step 35): no longer an open item, as Bob allows it since 2026-12-21.
 - Boards 3-5 are not yet chained.
@@ -2294,8 +2291,19 @@ except that every decoder was loaded in Python 3.13. Bob, the same day: do them 
 - **The signal soak: 389 of 390.** The failure was one stock Edge capture (8 channels, 10 MS/s)
   whose edges "shift by 0.95 samples", where 0.9 is allowed. Its edges slide by one sample
   gradually, over some 5,000 samples, as the two crystals drift past a sample boundary; a lost
-  sample would be a sudden step. So it is the check that is wrong, not the capture. The limit is
-  unchanged, and the soak was not run again.
+  sample would be a sudden step. So it is the check that is wrong, not the capture.
+  - **Fixed, 2026-12-21, in the signal, not the limit.** The Gray counter's 500 ns step was a whole
+    number of samples at every rate (5 at 10 MS/s), so all the edges fell at one place within a
+    sample and crossed a boundary together. That could also hide a lost sample. The step is now
+    307 of the Teensy's CPU cycles, 511.667 ns (`SIGNAL_STEP_CYCLES`), which spreads the edges
+    over the sample. The sketch is unchanged.
+  - **Before and after:** of 1,500 made-up captures at 10 MS/s, the old step failed 7 good ones
+    and missed a deleted sample in 296; the new one, none and none. In real captures from
+    board 1, with a sample deleted at 1,632 places for each step (none within 35 steps of an
+    end), the old step missed 36, 28 of them in the 8-channel blast at 400 MS/s; the new, none.
+  - **The soak again:** 390 of 390, none suspect, the largest shift 0.16 samples in any case.
+  - **For the earlier soaks,** which used 500 ns (Phase 1, step 17, among them): a pass was
+    slightly weaker evidence than it seemed that no sample was lost. They were not run again.
 - **The GUI,** run without a window (Avalonia's headless platform) by a scratch program,
   `%TEMP%\la-gui`: the decoders load; U5, U7, U8 and U9; bursts with the option on and off;
   boards 1 and 2 chained. All pass.

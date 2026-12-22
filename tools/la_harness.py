@@ -1263,14 +1263,23 @@ def breadbox_soak(args, port):
 # The Teensy test signal (tools/teensy_signal), and the soak that captures it
 # ---------------------------------------------------------------------------------------------
 
-SIGNAL_STEP_NS = 500        # The Gray counter's step in `soak --signal`
+# The Gray counter's step in `soak --signal`, in the Teensy's CPU cycles: 511.667 ns. It must not be a
+# whole number of samples at any of the soak's rates (or a simple fraction of one, where jitter does
+# not blur it). It has no factor in common with 60, so at 10 MS/s, for one, the edges fall at 60
+# places within a sample, in turn. With a step of 500 ns, 5 samples there, every edge fell at the same
+# place: as the two crystals drifted, all the edges moved over a sample boundary together, which looks
+# like a sample added or lost, and could also hide one that was.
+SIGNAL_CPU_HZ = 600_000_000
+SIGNAL_STEP_CYCLES = 307
+SIGNAL_STEP_NS = SIGNAL_STEP_CYCLES * 1e9 / SIGNAL_CPU_HZ
 SIGNAL_RUN_MS = 5000        # One timed run of it (teensy_signal's MAX_RUN_MS)
 SIGNAL_JITTER_NS = 10       # How far an edge may lie from its fitted schedule (the Teensy's own jitter, step 16)
 # The largest step allowed in an edge schedule's residuals (see gray_check). A lost sample is a step
 # of one. On board 1 the step statistic of 8-channel blasts at 375-400 MS/s (1,500 edges) reached 0.83
 # in about 1 capture in 150, of either sign and with the overrun flag clear at 375 MS/s: wander in the
-# signal or the timing, not lost samples. Captures between SIGNAL_SHIFT_SUSPECT and the limit pass but
-# are kept, to be looked at.
+# signal or the timing, not lost samples. That was with a step of 500 ns; with SIGNAL_STEP_CYCLES the
+# largest in a soak of 390 (30 of each case) was 0.16. Captures between SIGNAL_SHIFT_SUSPECT and the limit
+# pass but are kept, to be looked at.
 SIGNAL_SHIFT_SAMPLES = 0.9
 SIGNAL_SHIFT_SUSPECT = 0.6
 SIGNAL_SHIFT_MIN_EDGES = 30  # Edges needed on each side of a step for it to be tested
@@ -1292,6 +1301,8 @@ class SignalSource:
         reply = self.command("id")
         if not reply.startswith("OK LA_SIGNAL "):
             raise HarnessError(f"the device with USB serial number {serial_number} answered id with {reply!r}")
+        if reply.split()[-1] != str(SIGNAL_CPU_HZ):
+            raise HarnessError(f"the signal source runs at {reply.split()[-1]} Hz, not {SIGNAL_CPU_HZ}: its steps would differ")
 
     def send(self, line):
         self.sp.write((line + "\n").encode("ascii"))
@@ -1508,7 +1519,7 @@ def signal_cases():
                    10_000_000, 512, 1024, 8, ("edge", 0, True), loops=2),
         SignalCase("stock: edge CH2 rising, 8ch 10M", "stock", cp(0, 1, 0, channels=c8, rate=10_000_000, pre=1000, post=20000),
                    10_000_000, 1000, 20000, 8, ("edge", 1, True)),
-        # Gray bit 23 rises once, 2^23 steps (4.2 s) into a run, and does not fall within it; a
+        # Gray bit 23 rises once, 2^23 steps (4.3 s) into a run, and does not fall within it; a
         # falling edge on CH24 must first see it high, so these cannot trigger
         SignalCase("edge CH24 falling, timeout 20 ms", "timeout", cp(0, 23, 1, channels=c24, rate=10_000_000, pre=512, post=1024),
                    10_000_000, 512, 1024, 24, ("edge", 23, False)),
@@ -1609,7 +1620,7 @@ def signal_soak(args, port):
             time.sleep(0.2)
             while i < args.count and not stopped:
                 signal.command("idle")
-                signal.send(f"gray {SIGNAL_STEP_NS} {SIGNAL_RUN_MS}")
+                signal.send(f"gray {round(SIGNAL_STEP_NS)} {SIGNAL_RUN_MS}")  # It rounds to whole cycles
                 run_end = time.monotonic() + SIGNAL_RUN_MS / 1000 - 0.05
                 time.sleep(0.02)
                 while i < args.count:
@@ -1675,7 +1686,7 @@ def signal_soak(args, port):
                               f"{i / elapsed:.1f} captures/s", flush=True)
                 # The run's reply comes when it ends
                 reply = signal.reply()
-                if not reply.startswith("OK gray"):
+                if reply != f"OK gray {SIGNAL_STEP_CYCLES} cycles per step":
                     raise HarnessError(f"signal source: the run ended with {reply or '<no reply>'}")
     finally:
         try:

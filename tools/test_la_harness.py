@@ -295,12 +295,13 @@ class BreadboxExtensionTests(unittest.TestCase):
         self.assertEqual(h.capture_payload(channels=tuple(range(9)))[47], 1)
 
 
-def gray_samples(steps, per, mask, jitter=0.0, seed=1, start=0):
-    """The Teensy's Gray counter as captured: step k from sample round(k x per), each edge moved by
-    up to `jitter` samples either way (seeded, so repeatable), masked to the channels captured."""
+def gray_samples(steps, per, mask, jitter=0.0, seed=1, start=0, phase=0.0):
+    """The Teensy's Gray counter as captured: step k from sample round(k x per + phase), each edge
+    moved by up to `jitter` samples either way (seeded, so repeatable), masked to the channels
+    captured."""
     import random
     rnd = random.Random(seed)
-    edges = [round(k * per + rnd.uniform(-jitter, jitter)) for k in range(1, steps)]
+    edges = [round(k * per + phase + rnd.uniform(-jitter, jitter)) for k in range(1, steps)]
     values, k = [], 0
     for i in range(int(steps * per)):
         while k < len(edges) and i >= edges[k]:
@@ -392,6 +393,28 @@ class SignalCheckTests(unittest.TestCase):
         self.assertTrue(any("shift" in p for p in problems), detail)
         self.assertGreater(shift, 0.8)
         self.assertFalse(any("off its schedule" in p for p in problems), problems)
+
+    def test_soak_step_is_not_whole_samples(self):
+        # Nor whole half samples: see SIGNAL_STEP_CYCLES
+        from fractions import Fraction
+        for case in h.signal_cases():
+            per_step = Fraction(case.rate * h.SIGNAL_STEP_CYCLES, h.SIGNAL_CPU_HZ)
+            self.assertGreaterEqual(per_step.denominator, 3, case.name)
+
+    def test_crystal_drift_passes_and_lost_sample_fails(self):
+        # The soak's 10 MS/s captures, the crystals 20 ppm apart either way, from any place within a sample. With a
+        # step of 500 ns, a drift across a sample boundary looked like a step, and could cancel a lost sample's
+        rate = 10_000_000
+        per = rate * h.SIGNAL_STEP_NS / 1e9
+        for drift in (-20e-6, 20e-6):
+            for tenth in range(10):
+                values = gray_samples(4000, per * (1 + drift), 0xFF, jitter=0.02, seed=tenth, phase=tenth / 10)
+                problems, detail, shift = h.gray_check(values, per, rate, False)
+                self.assertEqual(problems, [], detail)
+                self.assertLess(shift, 0.3)
+                for lost in (1000, 10_000, 19_000):
+                    problems, detail, _ = h.gray_check(values[:lost] + values[lost + 1:], per, rate, False)
+                    self.assertTrue(any("shift" in p for p in problems), detail)
 
     def test_lost_steps_fail(self):
         values = gray_samples(600, 10, 0xFF)
