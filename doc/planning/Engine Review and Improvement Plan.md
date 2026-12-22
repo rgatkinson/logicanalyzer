@@ -2,7 +2,7 @@
 
 # Engine Review and Improvement Plan
 
-**Status, 2026-12-20:** under way. Phases 0 and 1 are done: Phase 1's "Done when" was met by a
+**Status, 2026-12-21:** under way. Phases 0 and 1 are done: Phase 1's "Done when" was met by a
 soak of 3,000 captures of the Teensy test signal (Phase 1, "Progress", step 17). In Phase 2, I9,
 I10 and I12 came with Phase 1, and I11 and I13 are done (steps 14, 18-21). Phase 2's "Done
 when" is met (steps 23 and 24, the second the fix of a transfer stall the first found). Phase
@@ -17,8 +17,9 @@ that, Phase 3 is done. Most of the remaining findings are fixed as well, nearly 
 building only (step 33); then Bob's choices on what was left: F64 fixed with protocol 7's
 8-byte burst stamps, run on board 1, and the stock chain's occasional 2-sample slave offset
 explained (step 34). Chained Breadbox captures are now taken as history captures whenever
-their settings allow, which removes it (step 35). Left: F12 and F177, and parts of a few
-others (Appendix A).
+their settings allow, which removes it (step 35). Phase 5, what upstream's issues and
+its 6.5 beta showed was worth doing here (U1-U11), is done as well. Left: F12 and F177, and
+parts of a few others (Appendix A).
 Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is decided in part
 (fix here; reporting upstream is open). I8 is closed with no change (step 13; Bob agreed,
 2026-12-19).
@@ -85,10 +86,14 @@ the program, because there is no board or set-up here to run them on:
 - **Other boards:** F10 (RP2040-Zero), F30 (builds without turbo); the legacy firmware and the
   PiMoroni PSRAM code, F192-F200.
 - **The driver:** F17 (a SysTick wrap during a burst stamp), F43 and F61.
-- **TerminalCapture:** all of F92-F111.
+- **TerminalCapture:** F92-F111. Its `capture` command has since been run once (Phase 5), its
+  screens never.
 - **The GUI:** F112-F165, except F146 (its build target, seen copying the decoders), F160 (by
-  F51) and F162 (its settings binder, tried in a throwaway test).
-- **The decoder support:** all of F166-F182.
+  F51) and F162 (its settings binder, tried in a throwaway test). Phase 5 has since run the
+  program on boards 1 and 2, but without a window and for its own changes: these fixes were
+  not tried one by one.
+- **The decoder support:** F166-F182, on the same terms: in Phase 5 the decoders loaded and
+  drew their results in the GUI, on Python 3.13 only.
 - **Publishing:** F81, F190 and F191 (the scripts parsed, not run).
 
 ### Found since the review, not fixed
@@ -118,6 +123,10 @@ Noticed by the agents that fixed the findings (steps 33 and 34):
 
 ### Other open work
 
+- Phase 5 (U1-U11) is done; its section lists what could not be checked here.
+- `la_harness.py`'s soak can fail a good capture when the two crystals drift past a sample
+  boundary during it (Phase 5, the signal soak): its check does not tell a gradual slide from
+  a sudden step.
 - This repository's builds use files from the Breadbox repository (Phase 1, "Progress", after
   step 35): no longer an open item, as Bob allows it since 2026-12-21.
 - Boards 3-5 are not yet chained.
@@ -304,6 +313,7 @@ why, and how to check it. The tiers say when; the phases at the end say in what 
   falling into the second. For a falling edge, invert the pin with INOVER, as blast already
   does, and undo that in the data.
 - **Bursts:** re-arming between bursts waits for the inactive level the same way.
+  *Wrong for burst mode as upstream means it, found 2026-12-21: see Phase 5, U1.*
 - **Report** how many pre-trigger samples were really taken, from the DMA's lap count, so zero
   fill is never taken for data (I10).
 - **Blast** gets the same treatment.
@@ -866,7 +876,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
      - the edge program first samples until the trigger line is inactive, then until it is
        active, still two cycles per sample, with no gap between the two loops;
      - between bursts it waits for the inactive level too, so each burst needs an edge of its
-       own;
+       own (this broke burst mode's documented use, and is changed by Phase 5's U1);
      - blast does the same, waiting for the inactive level before its one-cycle trigger loop.
    - **One program for both edges:** a falling-edge capture now inverts the trigger pin (INOVER)
      and uses the rising-edge program, as blast already did the other way round. The two
@@ -1916,8 +1926,9 @@ matter for blast captures. For the other modes, measure them with the test sourc
       (step 1's flashing; `la_harness status` 15 of 15, an idle soak of 300 and the fuzz
       run). The V6.0 boards chain through their 3-pin headers, plugged together the same way
       up (J1 female, J3 male in the KiCad files): pin 1 is the chain line, each board's GPIO0
-      (trigger out) and GPIO1 (trigger in) joined, with an 8.2k pull-down; the middle pin is
-      ground. Board 1 is the master.
+      (trigger out) and GPIO1 (trigger in) joined, with an 8.2k pull-down; pin 3 is ground,
+      and the middle pin is not connected (corrected 2026-12-21 from the V6.0 KiCad layout's
+      nets, not measured; this said the middle pin was ground). Board 1 is the master.
     - **The test signal, version 4** (`tools/teensy_signal`): signal bits 20-23 are copied onto
       Teensy pins 6-9 (GPIO7 bits 10, 17, 16 and 11), in the same GPIO7 store as CH21-24, and
       wired to board 2's inputs 1-4, one wire a pin. A copy is a store after bit 0, about 2.9
@@ -2185,6 +2196,121 @@ The findings off the timing work's path: WiFi, GUI, TerminalCapture, SDL, publis
 legacy firmware. Fix them here, or offer them upstream (Decision 5).
 - **Done for the most part, 2026-12-20:** fixed here, nearly all checked by building only
   (Phase 1, "Progress", step 33). Offering them upstream is still open.
+
+### Phase 5: from upstream's issues and its 6.5 beta (U1-U11)
+
+**The review, 2026-12-21:** upstream's 43 open issues, its closed issues about captures and
+decoders, its 16 open pull requests (PRs), the 6.5 beta's discussion (#277) and
+`version/v6_5` (3fa3703), each compared with this tree at d3a1120. It was a reading of code,
+except that every decoder was loaded in Python 3.13. Bob, the same day: do them all. "Issue" and
+"PR" numbers are gusmanb/logicanalyzer's.
+
+**To fix:**
+- **U1. Bursts re-arm on the level again.** I2 made every burst wait for an edge of its own.
+  Upstream's bursts start again at once while the trigger line is still active, and its wiki
+  (page 6) recommends relying on that: trigger on an SPI port's CS, and take small bursts for as
+  long as it is asserted. With I2, only the start of each CS period is captured, and nothing
+  says so. PR 399 made the same change, and gusmanb objected to it for this reason
+  (2026-11-29).
+  - **The change:** the first burst still needs an edge (F11); later ones re-arm on the level.
+    A capture flag (protocol 8) asks for an edge for each burst, which suits measuring a
+    clock, and which the harness's burst checks rely on.
+- **U2. Refuse 6.5 firmware.** The 6.5 beta's capture request has 32 channels and a 16-bit loop
+  count, so our driver's request is misread; but `VersionValidator` accepts any version from 6.0
+  up. Issue 221 shows the result: "Device reported error starting capture".
+- **U3. Turbo's voltage delay.** The core voltage has 1 ms to settle before the clock rises to
+  400 MHz. A Pico 2 hung at start-up until it had 100 ms (issue 224), as 6.5 has.
+- **U4. Decoders:** tdm_audio does not load, as its reset() overwrites its `channels` list (issues
+  342, 365; 6.5 has the bug too); parallel fails on a value over 8 bits (#277); and arm_etmv3,
+  arm_itm, ds1307 and spiflash give Python syntax warnings (issue 274).
+- **U5. The capture dialog forgets a Blast capture's sample count** when it is reopened (issue
+  217).
+
+**To add:**
+- **U6. Python 3.14,** by pythonnet 3.2.1, which PR 400 says drops Python before 3.10 (issues
+  365, 384, 388).
+- **U7. The Breadbox extensions in the GUI** (and TerminalCapture, if as simple): captures end
+  without the stock path's one- and two-second waits, and the GUI can say which pre-trigger
+  samples are fill (probably issues 133 and 389), and when samples were lost.
+- **U8. Profiles,** from 6.5: named sets of channels, capture settings and decoders (issue 108).
+  A 6.5 user reports that a loaded profile's decoders are listed but draw nothing (#277).
+- **U9. Smaller GUI changes:** the file's name in the title (issue 234); the samples on screen kept
+  from capture to capture (issue 208); wider port boxes in the multi-device dialog (issue 216);
+  a second marker, with the time between the two (PR 399).
+- **U10. Decoders from 6.5:** mos6502 and mcp230xx.
+- **U11. The chip's stepping:** stock 6.0 firmware gives no serial port on boards with the RP2350's
+  A4 stepping (issue 367; cause unknown). The firmware is to report its stepping, so that
+  boards 3-5 can be checked.
+
+**Already right here:** issues 191 (F112), 237 and 251 (F128), 214 and 259 (F129), 270 (F126),
+271 (F192), 364 (F176) and 393 (F26); PRs 349 (hubs), 374 (python.cfg), 395 (F8), 396, 397 and
+398 (F14).
+
+**Not taken:**
+- **6.5 as a whole:** its capture request is laid out differently from 6.0's, which ours extends
+  (Decision 2), and it drops the smartcard decoder.
+- **Until something needs them:** the Pico 2 W, 28 to 32 channels, more than 254 bursts, and
+  changes to the PCB (issues 209, 293, 362, 369).
+- **Signal output from the analyser** (issue 40): Bob, 2026-12-21, chose Teensy programs to drive
+  circuits, with the analysers only monitoring.
+
+**Progress:**
+
+**Done, 2026-12-21:** U1 to U11. What each came to, where that is more than the lists above say:
+
+- **U1, bursts** (firmware, protocol 8): without `CAPTURE_FLAG_BURST_EDGES` (0x10),
+  `StartCaptureSimple` loads the Edge programs with their second wait for the inactive level
+  replaced by the trigger's own test, so later bursts re-arm on the level. The flag is
+  `CaptureSession.BurstEdges`, CLCapture's `--burst-edges` (and `burst_edges` in its JSON), and
+  "Edge per burst" in the GUI's capture dialog, shown only for a device that supports it.
+- **U2, 6.5 firmware:** versions from 6.5 up are refused, with the reason;
+  `MultiAnalyzerDriver`'s connection error now includes the reason too.
+- **U4, decoders:** as listed.
+- **U6, Python:** pythonnet 3.2.1; Python 3.10 to 3.14 are accepted.
+- **U7, the extensions:** on in the GUI and TerminalCapture. The GUI's note under the capture
+  settings gives the pre-trigger samples that are fill, and lost samples. An overrun of
+  "unknown", which every 400 MS/s blast has, is not shown.
+- **U8, profiles:** the Profiles menu saves, loads and deletes them. They are kept in
+  `captureProfiles.json`, not 6.5's `profiles.json`, as the two formats differ. Loading one sets
+  up the capture dialog and the decoders, and leaves the capture on screen. A decoder's channel
+  that was not captured is shown as "not captured".
+- **U9:** a second marker is set by Ctrl+click on the ruler. The time, samples and frequency
+  between the two are shown, with the measured gaps between bursts included; clicking a marker
+  removes it. The multi-device dialog's port boxes are wider.
+- **U10, decoders from 6.5:** mcp230xx as it is there. mos6502 is the corrected one from
+  upstream's discussion #276, with three table entries fixed here (0x0C, 0x41, 0xBD), and JSR's
+  operand, which was printed before it had been read (`JSR $2000` came out as `JSR $0000`).
+- **U11, the stepping:** the info reply adds `CHIP`, `CHIP_REVISION` and `ROM_VERSION`, the last
+  because it tells an A3 from an A4; CLCapture's JSON has `chip` and `stepping`. Board 1 is an A2.
+- **Also changed:** the capture dialog no longer fails on saved settings whose trigger channel has
+  no button (the external trigger).
+
+**Checked on boards 1 and 2 with the Teensy signal,** both boards on the protocol 8 build:
+- **U1,** with edges made inside the chip by a scratch build: 40 of 40 cases. With the Teensy's,
+  on the normal build: 16 of 16.
+- **Regressions** (`%TEMP%\la-tools\regress_p8.sh`): `status`, `fuzz`, the driver tests (8 and 5),
+  CLCapture (5), VCD (4), history (13), chained history (17), and 10 rounds of stopping captures
+  all pass. The scratch tests that expect an edge for each burst now ask for it.
+- **The signal soak: 389 of 390.** The failure was one stock Edge capture (8 channels, 10 MS/s)
+  whose edges "shift by 0.95 samples", where 0.9 is allowed. Its edges slide by one sample
+  gradually, over some 5,000 samples, as the two crystals drift past a sample boundary; a lost
+  sample would be a sudden step. So it is the check that is wrong, not the capture. The limit is
+  unchanged, and the soak was not run again.
+- **The GUI,** run without a window (Avalonia's headless platform) by a scratch program,
+  `%TEMP%\la-gui`: the decoders load; U5, U7, U8 and U9; bursts with the option on and off;
+  boards 1 and 2 chained. All pass.
+- **TerminalCapture's `capture`:** 3 measured bursts with an edge each, 8 channels at 10 MS/s: the
+  3,512 samples, the edge and the gaps (42.06 and 41.90 ms) are right.
+
+**Checked off the boards:** all the decoders load in Python 3.13 with no syntax warnings; mos6502,
+parallel (4, 8, 12 and 16 bits) and tdm_audio (4 channels) decode made-up signals; the firmware
+builds for the Pico 2, Pico, RP2040-Zero and Pico W (with and without WiFi); the solution builds
+in Debug and Release; and the harness's 65 unit tests pass.
+
+**Not checked:** a device with 6.5 firmware (U2); a Pico 2 that needs U3's delay; Python 3.14, which
+is not installed here; U11's report of an A3 or A4; mcp230xx on a signal;
+the changed firmware on anything but a Pico 2; in the GUI, a real desktop window, the file
+dialogs, the lost-samples note and deleting a profile; and TerminalCapture's own screens.
 
 ## Decisions for Bob
 

@@ -102,7 +102,8 @@ namespace SharedDriver
                         connectedDevices[buc].Dispose();
                 }
 
-                throw new DeviceConnectionException($"Error connecting to device {ConnectionStrings[pos]}.", ex);
+                // With the device's reason, such as a firmware version that is not supported (U2)
+                throw new DeviceConnectionException($"Error connecting to device {ConnectionStrings[pos]}: {ex.Message}", ex);
             }
 
             DeviceVersion? masterVersion = null;
@@ -117,7 +118,7 @@ namespace SharedDriver
                 if (!devVer.IsValid)
                 {
                     Dispose();
-                    throw new DeviceConnectionException($"Invalid device version ({device.DeviceVersion}) found on device {ConnectionStrings[devIndex]}");
+                    throw new DeviceConnectionException($"Device {ConnectionStrings[devIndex]}: {VersionValidator.GetProblem(devVer, device.DeviceVersion)}");
                 }
 
                 if (masterVersion == null)

@@ -63,6 +63,8 @@ namespace TerminalCapture.Dialogs
             };
 
             _driver = new LogicAnalyzerDriver(_port);
+            // The Breadbox extensions, if the device has them: the capture then ends without the stock path's waits (U7)
+            _driver.EnableBreadboxExtensions();
             _driver.CaptureCompleted += Driver_CaptureCompleted;
             StartError = _driver.StartCapture(_session);
 

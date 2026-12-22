@@ -231,5 +231,8 @@ namespace LogicAnalyzer.Controls
     public class UserMarkerEventArgs : EventArgs
     {
         public int? Position { get; set; }
+
+        // The second marker, if there is one (U9)
+        public int? SecondPosition { get; set; }
     }
 }

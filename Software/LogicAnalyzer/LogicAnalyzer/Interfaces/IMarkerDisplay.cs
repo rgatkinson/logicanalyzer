@@ -9,6 +9,9 @@ namespace LogicAnalyzer.Interfaces
     internal interface IMarkerDisplay
     {
         int? UserMarker { get; }
-        void SetUserMarker(int? Marker);
+
+        // The second marker, and the text on the time between the two (U9); null for none
+        int? SecondUserMarker { get; }
+        void SetUserMarkers(int? Marker, int? SecondMarker, string? Span);
     }
 }

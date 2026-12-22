@@ -1891,7 +1891,27 @@ bool StartCaptureBlast(uint32_t freq, uint32_t length, const uint8_t* capturePin
     return true;
 }
 
-bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, uint8_t loopCount, uint8_t measureBursts, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPin, bool invertTrigger, CHANNEL_MODE captureMode)
+//Loads an Edge capture program into capturePIO. With burstEdges it is loaded as it is written, and each burst
+//waits for the line to be inactive and then active. Without, the instruction that waits for the line to be
+//inactive before a later burst (at inactiveWait) becomes the trigger's own test, "jmp pin POST_CAPTURE": a burst
+//then starts on the level, at once if the line is still active, in the same cycles as upstream's program (U1)
+static uint addSimpleCaptureProgram(const pio_program_t* program, uint inactiveWait, uint postCapture, bool burstEdges)
+{
+    if(burstEdges)
+        return pio_add_program(capturePIO, program);
+
+    uint16_t instructions[32];
+    pio_program_t onLevel = *program;
+
+    memcpy(instructions, program->instructions, program->length * sizeof(instructions[0]));
+    instructions[inactiveWait] = pio_encode_jmp_pin(postCapture);
+
+    //pio_add_program copies the instructions into the PIO's memory, so the local array may go
+    onLevel.instructions = instructions;
+    return pio_add_program(capturePIO, &onLevel);
+}
+
+bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, uint8_t loopCount, uint8_t measureBursts, bool burstEdges, const uint8_t* capturePins, uint8_t capturePinCount, uint8_t triggerPin, bool invertTrigger, CHANNEL_MODE captureMode)
 {
     //Bad channel mode or channels?
     uint32_t maxSamples = validateCaptureRequest(captureMode, capturePins, capturePinCount);
@@ -1966,11 +1986,15 @@ bool StartCaptureSimple(uint32_t freq, uint32_t preLength, uint32_t postLength, 
     //Load the program: both trigger on a rising edge, and a falling-edge capture inverts the trigger
     //pin below, as blast does, so that both edges are detected by the same code (I2)
     if(measureBursts)
+    {
         simpleCaptureProgram = &POSITIVE_CAPTURE_MEASUREBURSTS_program;
+        captureOffset = addSimpleCaptureProgram(simpleCaptureProgram, POSITIVE_CAPTURE_MEASUREBURSTS_offset_INNER_INACTIVE, POSITIVE_CAPTURE_MEASUREBURSTS_offset_POST_CAPTURE, burstEdges);
+    }
     else
+    {
         simpleCaptureProgram = &POSITIVE_CAPTURE_program;
-
-    captureOffset = pio_add_program(capturePIO, simpleCaptureProgram);
+        captureOffset = addSimpleCaptureProgram(simpleCaptureProgram, POSITIVE_CAPTURE_offset_INNER_INACTIVE, POSITIVE_CAPTURE_offset_POST_CAPTURE, burstEdges);
+    }
 
     //Configure capture pins
     for(int i = 0; i < 24; i++)

@@ -91,11 +91,12 @@
             </StackPanel>
             <StackPanel Orientation="Horizontal">
               <CheckBox Name="ckNegativeTrigger" Margin="10,0,0,10" VerticalAlignment="Center">Negative edge</CheckBox>
-              <CheckBox Name="ckBlast" Margin="20,0,0,10"  VerticalAlignment="Center">Blast mode</CheckBox>
-              <CheckBox Name="ckBurst" Margin="20,0,0,10"  VerticalAlignment="Center">Burst mode</CheckBox>
-              <TextBlock Margin="20,0,0,10" VerticalAlignment="Center">Burst count:</TextBlock>
-              <NumericUpDown IsEnabled="{Binding #ckBurst.IsChecked}" Width="135" Margin="10,0,0,10" Height="35" Minimum="2" Maximum="254" Value="2" Name="nudBurstCount" FormatString="#"></NumericUpDown>
-              <CheckBox IsEnabled="{Binding #ckBurst.IsChecked}" Name="ckMeasure" Margin="20,0,0,10">Measure delays</CheckBox>
+              <CheckBox Name="ckBlast" Margin="14,0,0,10"  VerticalAlignment="Center">Blast mode</CheckBox>
+              <CheckBox Name="ckBurst" Margin="14,0,0,10"  VerticalAlignment="Center">Burst mode</CheckBox>
+              <TextBlock Margin="14,0,0,10" VerticalAlignment="Center">Burst count:</TextBlock>
+              <NumericUpDown IsEnabled="{Binding #ckBurst.IsChecked}" Width="120" Margin="10,0,0,10" Height="35" Minimum="2" Maximum="254" Value="2" Name="nudBurstCount" FormatString="#"></NumericUpDown>
+              <CheckBox IsEnabled="{Binding #ckBurst.IsChecked}" Name="ckMeasure" Margin="14,0,0,10">Measure delays</CheckBox>
+              <CheckBox IsEnabled="{Binding #ckBurst.IsChecked}" Name="ckBurstEdges" IsVisible="False" Margin="14,0,0,10" ToolTip.Tip="Checked, every burst waits for a trigger edge of its own. Unchecked, only the first does: a later burst starts at once if the trigger channel is still at its active level.">Edge per burst</CheckBox>
             </StackPanel>
           </StackPanel>
           <RadioButton Margin="15,0,0,0" Name="rbTriggerTypePattern">Pattern trigger</RadioButton>

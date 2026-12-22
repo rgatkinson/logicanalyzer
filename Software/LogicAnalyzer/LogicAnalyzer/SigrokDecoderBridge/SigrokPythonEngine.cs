@@ -51,9 +51,9 @@ namespace SigrokDecoderBridge
             }
         }
 
-        // Python versions pythonnet 3.0.5 can load; a newer one (3.14+) fails in PythonEngine.Initialize (F171)
-        const int MinSupportedMinorVersion = 7;
-        const int MaxSupportedMinorVersion = 13;
+        // Python versions pythonnet 3.2.1 can load (U6); a newer one fails in PythonEngine.Initialize (F171)
+        const int MinSupportedMinorVersion = 10;
+        const int MaxSupportedMinorVersion = 14;
 
         static bool initialized = false;
 

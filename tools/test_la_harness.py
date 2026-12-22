@@ -261,6 +261,14 @@ class BreadboxExtensionTests(unittest.TestCase):
 
     def test_capture_options(self):
         self.assertEqual(h.capture_options(1000), bytes([8, 0, 0, 0, 0xE8, 0x03, 0, 0]))
+        # Version 3's flags make them 12 bytes
+        self.assertEqual(h.capture_options(1000, flags=h.CAPTURE_FLAG_BURST_EDGES),
+                         bytes([12, 0, 0, 0, 0xE8, 0x03, 0, 0, 0x10, 0, 0, 0]))
+
+    def test_chip_stepping(self):
+        self.assertEqual(h.chip_stepping({"CHIP": "RP2350", "CHIP_REVISION": "3", "ROM_VERSION": "4"}), "A4")
+        self.assertEqual(h.chip_stepping({"CHIP": "RP2040", "CHIP_REVISION": "2", "ROM_VERSION": "3"}), "B2")
+        self.assertIsNone(h.chip_stepping({"PROTOCOL": "7"}))
 
     def test_length_mismatch_and_short_block_fail(self):
         with self.assertRaises(h.HarnessError):

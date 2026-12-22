@@ -731,6 +731,19 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                                 sendResponse(msg, fromWiFi);
                             }
 
+                            //The chip's stepping (U11). The chip revision is SYSINFO's; the ROM version also tells an A3
+                            //from an A4, which have the same revision: RP2350 2 = A2, 3 = A3, 4 = A4; RP2040 1 = B0,
+                            //2 = B1, 3 = B2
+                            #if defined (BUILD_PICO_2)
+                                sprintf(msg, "CHIP:RP2350\nCHIP_REVISION:%d\n", rp2350_chip_version());
+                            #else
+                                sprintf(msg, "CHIP:RP2040\nCHIP_REVISION:%d\n", rp2040_chip_version());
+                            #endif
+
+                            sendResponse(msg, fromWiFi);
+                            sprintf(msg, "ROM_VERSION:%d\n", rp2040_rom_version());
+                            sendResponse(msg, fromWiFi);
+
                             sendResponse("END\n", fromWiFi);
                         }
                         break;
@@ -829,6 +842,15 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 
                         SetFindTrigger(findTrigger);
 
+                        //An edge for each burst (U1) is an Edge capture's: no other has bursts
+                        bool burstEdges = (requestFlags & CAPTURE_FLAG_BURST_EDGES) != 0;
+
+                        if(burstEdges && ((requestFlags & CAPTURE_FLAG_HISTORY) || req->triggerType != 0))
+                        {
+                            sendResponse("CAPTURE_ERROR\n", fromWiFi);
+                            break;
+                        }
+
                         #ifdef SUPPORTS_COMPLEX_TRIGGER
 
                             //A history capture (I16): the request's Edge, Complex or Fast trigger, every sample from arming
@@ -846,7 +868,7 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             else if(req->triggerType == 3)
                                 started = StartCaptureBlast(req->frequency, req->postSamples, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
                             else if(req->triggerType == 0) //Start simple trigger capture
-                                started = StartCaptureSimple(req->frequency, req->preSamples, req->postSamples, req->loopCount, req->measure, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
+                                started = StartCaptureSimple(req->frequency, req->preSamples, req->postSamples, req->loopCount, req->measure, burstEdges, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
 
                         #else
 
@@ -859,7 +881,7 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             else if(req->triggerType == 3)
                                 started = StartCaptureBlast(req->frequency, req->postSamples, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
                             else if(req->triggerType == 0) //Start simple trigger capture
-                                started = StartCaptureSimple(req->frequency, req->preSamples, req->postSamples, req->loopCount, req->measure, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
+                                started = StartCaptureSimple(req->frequency, req->preSamples, req->postSamples, req->loopCount, req->measure, burstEdges, (uint8_t*)&req->channels, req->channelCount, req->trigger, req->inverted, req->captureMode);
 
                         #endif
 
@@ -1196,7 +1218,8 @@ int main()
 
         vreg_disable_voltage_limit();
         vreg_set_voltage(VREG_VOLTAGE_1_30);
-        sleep_ms(1);
+        //Time for the raised voltage to settle: with 1 ms, some boards did not start (U3; upstream's 6.5 waits as long)
+        sleep_ms(100);
         
         //Overclock Powerrrr!
         set_sys_clock_khz(NOMINAL_SYS_CLOCK_KHZ, true);

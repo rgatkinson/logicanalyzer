@@ -35,6 +35,11 @@ namespace SharedDriver
         // data. See LogicAnalyzerDriver.SupportsHistory
         public bool History { get; set; }
 
+        // With bursts: each burst after the first waits for an edge of its own (the BREADBOX firmware's Breadbox extensions,
+        // protocol 8; plan, U1). Without it a later burst starts as soon as the trigger channel is seen at its active level,
+        // at once if it still is, as with upstream's firmware. See LogicAnalyzerDriver.SupportsBurstEdges
+        public bool BurstEdges { get; set; }
+
         // The clone gets an array of its own: MemberwiseClone copies the reference, so writing the channels' clones
         // into it put them in this session's array, detaching its channels from whoever held them (F41, I20)
         public CaptureSession Clone()

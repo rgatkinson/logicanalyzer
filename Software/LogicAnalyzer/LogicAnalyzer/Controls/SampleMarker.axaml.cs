@@ -67,6 +67,9 @@ namespace LogicAnalyzer.Controls
         SampleRegion? selectedRegion = null;
 
         int? userMarker = null;
+
+        // Set with Ctrl+click, once there is a first marker, to measure the time between the two (U9)
+        int? secondMarker = null;
         int mnuSample = 0;
         bool samplesCopied = false;
         bool updating = false;
@@ -438,41 +441,38 @@ namespace LogicAnalyzer.Controls
                         {
                             selectedSamples = null;
 
+                            // A click on a marker removes it; the second one then becomes the first
                             if (userMarker != null && userMarker == ovrSample)
                             {
-                                userMarker = null;
-                                if (this.UserMarkerSelected != null)
-                                    this.UserMarkerSelected(this, new UserMarkerEventArgs { Position = null });
-                                this.InvalidateVisual();
+                                SetMarkers(secondMarker, null);
+                                return;
+                            }
+
+                            if (secondMarker != null && secondMarker == ovrSample)
+                            {
+                                SetMarkers(userMarker, null);
                                 return;
                             }
 
                             if (e.KeyModifiers.HasFlag(KeyModifiers.Shift) && userMarker != null)
                             {
                                 selectedSamples = new SelectedSamples { FirstSample = userMarker.Value, LastSample = ovrSample };
-                                userMarker = null;
-                                if (this.UserMarkerSelected != null)
-                                    this.UserMarkerSelected(this, new UserMarkerEventArgs { Position = null });
-                                this.InvalidateVisual();
+                                SetMarkers(null, null);
                                 return;
                             }
 
-                            if (this.UserMarkerSelected != null)
-                            {
-                                this.UserMarkerSelected(this, new UserMarkerEventArgs { Position = ovrSample });
-                                userMarker = ovrSample;
-                                this.InvalidateVisual();
-                                return;
-                            }
+                            if (e.KeyModifiers.HasFlag(KeyModifiers.Control) && userMarker != null)
+                                SetMarkers(userMarker, ovrSample);
+                            else
+                                SetMarkers(ovrSample, secondMarker);
+
+                            return;
                         }
                         else
                         {
                             if (userMarker != null)
                             {
-                                userMarker = null;
-                                if (this.UserMarkerSelected != null)
-                                    this.UserMarkerSelected(this, new UserMarkerEventArgs { Position = null });
-                                this.InvalidateVisual();
+                                SetMarkers(null, null);
                                 return;
                             }
                         }
@@ -531,11 +531,23 @@ namespace LogicAnalyzer.Controls
                 this.InvalidateVisual();
         }
 
-        // Forgets the user marker when the samples under it change, so that a Shift+click no longer anchors at its old
+        private void SetMarkers(int? First, int? Second)
+        {
+            userMarker = First;
+            secondMarker = Second;
+
+            if (this.UserMarkerSelected != null)
+                this.UserMarkerSelected(this, new UserMarkerEventArgs { Position = First, SecondPosition = Second });
+
+            this.InvalidateVisual();
+        }
+
+        // Forgets the user markers when the samples under them change, so that a Shift+click no longer anchors at its old
         // position (F141)
         public void ClearUserMarker()
         {
             userMarker = null;
+            secondMarker = null;
             InvalidateVisual();
         }
 

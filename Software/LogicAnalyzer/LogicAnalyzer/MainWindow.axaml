@@ -21,6 +21,7 @@
       <MenuItem Header="Network settings" IsEnabled="False" Name="mnuSettings">
         <MenuItem Header="Update network settings" Name="mnuNetSettings"></MenuItem>
       </MenuItem>
+      <MenuItem Header="Profiles" Name="mnuProfiles"/>
       <MenuItem Header="Help">
         <MenuItem Header="Online documentation" Name="mnuDocs" />
         <Separator/>
@@ -76,7 +77,7 @@
           <controls:SampleViewer HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Name="sampleViewer" Grid.Column="1"></controls:SampleViewer>
         </Grid>
       </ScrollViewer>
-      <Grid Grid.Column="1" RowDefinitions="*,258" Background="#ff202020" Grid.RowSpan="2">
+      <Grid Grid.Column="1" RowDefinitions="*,Auto" Background="#ff202020" Grid.RowSpan="2">
         <controls:SigrokDecoderManager Name="sgManager" Background="#80383838" Margin="5"></controls:SigrokDecoderManager>
         <StackPanel Margin="0" Grid.Row="1" VerticalAlignment="Stretch" HorizontalAlignment="Stretch" Background="#ff202020">
           <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,4*,*" HorizontalAlignment="Stretch" Margin="5,5,5,0" Background="#80383838">
@@ -139,6 +140,7 @@
               </TextBlock>
               <TextBlock Margin="5,2,5,2" HorizontalAlignment="Right" Name="lblValue"></TextBlock>
             </Panel>
+            <TextBlock Margin="5,2,5,2" Name="lblCaptureNotes" IsVisible="False" TextWrapping="Wrap" Foreground="Orange"></TextBlock>
             <Panel Name="pnlPower" IsVisible="False">
               <TextBlock Margin="5,2,5,2" HorizontalAlignment="Left">
                 - Power status:

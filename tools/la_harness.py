@@ -209,6 +209,12 @@ def fuzz_cases():
          encode_frame(bytes([CMD_BREADBOX_CAPTURE]) + cp()[1:] + capture_options(1000, length=12)), "CAPTURE_ERROR", True),
         ("Breadbox capture options too short (I12)",
          encode_frame(bytes([CMD_BREADBOX_CAPTURE]) + cp()[1:] + capture_options(1000, length=4)[:4]), "CAPTURE_ERROR", True),
+        ("an edge for each burst with a Complex trigger (U1)",
+         encode_frame(bytes([CMD_BREADBOX_CAPTURE]) + cp(trigger_type=1, trigger=0, inverted=1, trigger_value=0)[1:]
+                      + capture_options(1000, flags=CAPTURE_FLAG_BURST_EDGES)), "CAPTURE_ERROR", True),
+        ("an edge for each burst with a history capture (U1)",
+         encode_frame(bytes([CMD_BREADBOX_CAPTURE]) + cp()[1:]
+                      + capture_options(1000, flags=CAPTURE_FLAG_BURST_EDGES | CAPTURE_FLAG_HISTORY)), "CAPTURE_ERROR", True),
         # The PIO's divider is below 65536: 1,526 Hz is the least rate at 200 MHz, 3,052 at 400 MHz, and
         # twice that for blast, which takes one cycle per sample. 6,103 Hz is the stock driver's MinFrequency
         ("rate 0 (F13)", encode_frame(cp(rate=0)), "CAPTURE_ERROR", True),
@@ -310,10 +316,12 @@ CMD_BREADBOX_INFO = 0x40
 CMD_BREADBOX_CAPTURE = 0x41
 CMD_BREADBOX_SET_CLOCK = 0x42   # Protocol 3 (I15): u32 kHz, little-endian; replies CLOCK:<Hz> or ERR_CLOCK
 
-BREADBOX_PROTOCOL_VERSION = 7
+BREADBOX_PROTOCOL_VERSION = 8
+CAPTURE_FLAG_HISTORY = 0x00000001       # Protocol 3 (I16)
 CAPTURE_FLAG_FIND_TRIGGER = 0x00000002  # Protocol 4 (I21): CAPTURE_OPTIONS' flags, the trigger found in the samples
 CAPTURE_FLAG_RLE = 0x00000004           # Protocol 5 (I18): the samples may be sent as runs (decode_runs)
 CAPTURE_FLAG_WIDE_STAMPS = 0x00000008   # Protocol 7 (F64): burst stamps of 8 bytes (counter, then 32 bits of wraps)
+CAPTURE_FLAG_BURST_EDGES = 0x00000010   # Protocol 8 (U1): each burst waits for an edge of its own
 SAMPLE_ENCODING_RAW = 0
 SAMPLE_ENCODING_RLE = 1
 
@@ -331,11 +339,14 @@ BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256 = 256 + 64  # As in LogicAnalyzer_Capture.c
 TEMPERATURE_NOT_READ = -32768
 
 
-def capture_options(timeout_ms=0, length=8):
-    """CAPTURE_OPTIONS (version 2), which may follow CMD_BREADBOX_CAPTURE's request. `length` is
-    the length the options declare; a wrong one is for the fuzz test."""
+def capture_options(timeout_ms=0, length=None, flags=0):
+    """CAPTURE_OPTIONS, which may follow CMD_BREADBOX_CAPTURE's request: version 2's 8 bytes, or
+    version 3's 12 when there are flags (CAPTURE_FLAG_*). `length` is the length the options declare,
+    by default the right one; a wrong one is for the fuzz test."""
     import struct
-    return struct.pack("<HHI", length, 0, timeout_ms)
+    if length is None:
+        length = 12 if flags else 8
+    return struct.pack("<HHI", length, 0, timeout_ms) + (struct.pack("<I", flags) if flags else b"")
 
 
 def decode_runs(data, count, bytes_per_sample):
@@ -414,6 +425,16 @@ def parse_info(lines):
             raise HarnessError(f"unexpected line in the info reply: {line!r}")
         info[key] = value
     raise HarnessError("the info reply did not end with END")
+
+
+# A chip's stepping by its boot ROM's version (protocol 8, U11), which tells an RP2350 A3 from an A4
+CHIP_STEPPINGS = {("RP2350", "2"): "A2", ("RP2350", "3"): "A3", ("RP2350", "4"): "A4",
+                  ("RP2040", "1"): "B0", ("RP2040", "2"): "B1", ("RP2040", "3"): "B2"}
+
+
+def chip_stepping(info):
+    """The chip's stepping from the info reply, or None if it does not say or is not known."""
+    return CHIP_STEPPINGS.get((info.get("CHIP"), info.get("ROM_VERSION")))
 
 
 def breadbox_info(port, timeout=2.0):
@@ -1063,7 +1084,10 @@ def cmd_status(args):
         problems.append(f"SYSCLK {info.get('SYSCLK')}")
     if not 0 < float(info.get("TEMP", "nan")) < 100:
         problems.append(f"TEMP {info.get('TEMP')}")
-    results.append(Result("info", not problems, "; ".join(problems) or " ".join(f"{k}:{v}" for k, v in info.items()), info))
+    if chip_stepping(info) is None:
+        problems.append(f"CHIP {info.get('CHIP')}, ROM_VERSION {info.get('ROM_VERSION')}: not a known stepping")
+    results.append(Result("info", not problems, "; ".join(problems) or " ".join(f"{k}:{v}" for k, v in info.items())
+                          + f" (stepping {chip_stepping(info)})", info))
 
     name, payload, rate, pre, post = status_configs()[0]
     cap = direct_capture(port, payload, args.timeout, with_status=False)
@@ -1440,6 +1464,7 @@ class SignalCase:
     trigger: tuple     # see trigger_check
     loops: int = 0
     blast: bool = False
+    flags: int = 0     # CAPTURE_FLAG_*, for a capture
 
     def mask(self):
         return (1 << self.channels) - 1
@@ -1475,7 +1500,10 @@ def signal_cases():
         SignalCase("fast CH12-16 = 10101, 16ch 100M", "capture",
                    cp(2, 11, 5, 0b10101, channels=c16, rate=100_000_000, pre=1000, post=50000),
                    100_000_000, 1000, 50000, 16, ("pattern", 0xF800, 0xA800, 3)),
-        SignalCase("3 measured bursts, CH1 rising, 8ch 10M", "capture",
+        SignalCase("3 measured bursts, an edge each, CH1 rising, 8ch 10M", "capture",
+                   cp(0, 0, 0, channels=c8, rate=10_000_000, pre=512, post=1024, loops=2, measure=1),
+                   10_000_000, 512, 1024, 8, ("edge", 0, True), loops=2, flags=CAPTURE_FLAG_BURST_EDGES),
+        SignalCase("3 measured bursts, CH1 high, 8ch 10M", "capture",
                    cp(0, 0, 0, channels=c8, rate=10_000_000, pre=512, post=1024, loops=2, measure=1),
                    10_000_000, 512, 1024, 8, ("edge", 0, True), loops=2),
         SignalCase("stock: edge CH2 rising, 8ch 10M", "stock", cp(0, 1, 0, channels=c8, rate=10_000_000, pre=1000, post=20000),
@@ -1527,18 +1555,24 @@ def check_signal_capture(case, cap, info):
         largest_shift = max(largest_shift, shift)
     problems += trigger_check(values, case.pre, case.pre - valid_pre, case.trigger)
     if case.loops:
-        # Each later burst starts at its own trigger edge: its first sample is active
+        # Each later burst starts with the trigger channel active: at an edge of its own with
+        # CAPTURE_FLAG_BURST_EDGES, otherwise at once if the channel is still active (U1)
         for k in range(1, case.loops + 1):
             if trigger_check(values, case.pre + k * case.post, case.pre + k * case.post, ("blast",) + case.trigger[1:]):
                 problems.append(f"burst {k + 1} does not begin with its trigger channel active")
-        # Each burst starts at a rising edge of the trigger channel and lasts a fixed time, so
-        # successive burst ends are a whole number of that channel's periods apart
-        # (Gray bit b repeats every 2^(b+2) steps); allowed 60 ticks off, as in step 16
+        # With an edge for each burst, each starts at a rising edge of the trigger channel and lasts
+        # a fixed time, so successive burst ends are a whole number of that channel's periods apart
+        # (Gray bit b repeats every 2^(b+2) steps); allowed 60 ticks off, as in step 16. Without,
+        # each starts within the channel's low half-period: no burst waits longer than that
         sysclk = int(info["SYSCLK"])
         ticks = [stamp_ticks(s) for s in cap["stamps"]]
         period = (1 << (case.trigger[1] + 2)) * SIGNAL_STEP_NS * 1e-9 * sysclk
         gaps = [(b - a) / period for a, b in zip(ticks[1:], ticks[2:])]
-        bad = [g for g in gaps if abs(g - round(g)) * period > 60 or round(g) < 1]
+        if case.flags & CAPTURE_FLAG_BURST_EDGES:
+            bad = [g for g in gaps if abs(g - round(g)) * period > 60 or round(g) < 1]
+        else:
+            burst = case.post * sysclk / case.rate / period
+            bad = [g for g in gaps if not -60 / period <= g - burst <= 0.5 + 60 / period]
         if bad:
             problems.append(f"burst-end gaps of {', '.join(f'{g:.4f}' for g in bad[:4])} trigger-channel periods")
         details.append("burst-end gaps " + ", ".join(f"{g:.4f}" for g in gaps) + " periods")
@@ -1585,7 +1619,8 @@ def signal_soak(args, port):
                     ok, detail = True, ""
                     try:
                         if case.kind in ("capture", "stock"):
-                            cap = capture_on(sp, case.payload, 10, case.kind == "capture", trailing_wait=0)
+                            options = capture_options(flags=case.flags) if case.flags else b""
+                            cap = capture_on(sp, case.payload, 10, case.kind == "capture", options, trailing_wait=0)
                             problems, detail, shift = check_signal_capture(case, cap, info)
                             worst_shift[case.name] = max(worst_shift.get(case.name, 0.0), shift)
                             ok = not problems

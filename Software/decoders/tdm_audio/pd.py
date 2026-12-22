@@ -49,7 +49,8 @@ class Decoder(srd.Decoder):
 
     def reset(self):
         self.samplerate = None
-        self.channels = MAX_CHANNELS
+        # Not self.channels, which is the decoder's list of input channels
+        self.num_channels = MAX_CHANNELS
         self.channel = 0
         self.bitdepth = 16
         self.bitcount = 0
@@ -91,7 +92,7 @@ class Decoder(srd.Decoder):
                     else:
                         v = '%08x' % self.data
 
-                    if self.channel < self.channels:
+                    if self.channel < self.num_channels:
                         ch = self.channel
                     else:
                         ch = 0

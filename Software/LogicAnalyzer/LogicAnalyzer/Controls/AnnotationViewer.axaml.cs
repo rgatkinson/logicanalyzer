@@ -34,6 +34,7 @@ namespace LogicAnalyzer.Controls
         public int FirstSample { get; private set; }
 
         public int? UserMarker { get; private set; }
+        public int? SecondUserMarker { get; private set; }
 
         AnnotationRenderer renderer = new AnnotationRenderer();
 
@@ -184,10 +185,12 @@ namespace LogicAnalyzer.Controls
                     renderer.RenderAnnotation(grp.GroupColor, annotation, FirstSample, VisibleSamples, rectName, rectData, context);
                 }
             }
-            if (UserMarker != null)
+            foreach (var marker in new int?[] { UserMarker, SecondUserMarker })
             {
-                
-                double lineX = (UserMarker.Value - FirstSample) * ratio + ANNOTATION_NAME_WIDTH + 1;
+                if (marker == null)
+                    continue;
+
+                double lineX = (marker.Value - FirstSample) * ratio + ANNOTATION_NAME_WIDTH + 1;
                 context.DrawLine(GraphicObjectsCache.GetPen(AnalyzerColors.UserLineColor, 2, DashStyle.DashDot), new Point(lineX, 0), new Point(lineX, this.Bounds.Height));
             }
 
@@ -247,9 +250,11 @@ namespace LogicAnalyzer.Controls
                 this.InvalidateVisual();
         }
 
-        public void SetUserMarker(int? UserMarker)
+        // The span's text is shown over the samples only
+        public void SetUserMarkers(int? Marker, int? SecondMarker, string? Span)
         {
-            this.UserMarker = UserMarker;
+            this.UserMarker = Marker;
+            this.SecondUserMarker = SecondMarker;
 
             if (!isUpdating)
                 this.InvalidateVisual();

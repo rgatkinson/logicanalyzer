@@ -232,6 +232,12 @@ async Task<int> Capture(CLCaptureOptions opts)
         return -1;
     }
 
+    if (opts.BurstEdges && opts.BurstCount < 2)
+    {
+        Console.WriteLine("--burst-edges is for a capture in bursts (-b).");
+        return -1;
+    }
+
     // MultiAnalyzerDriver's conditions (I20): the master's trigger starts every device, through its trigger output, which
     // only a Complex or Fast trigger drives, or in a history capture an Edge trigger too; no bursts; and each device keeps
     // its own system clock
@@ -262,6 +268,7 @@ async Task<int> Capture(CLCaptureOptions opts)
     session.CaptureChannels = channels.OrderBy(c => c.ChannelNumber).Select(c => new AnalyzerChannel { ChannelNumber = c.ChannelNumber - 1, ChannelName = c.ChannelName }).ToArray();
     session.LoopCount = opts.BurstCount > 1 ? opts.BurstCount - 1 : 0;
     session.MeasureBursts = opts.MeasureBurst;
+    session.BurstEdges = opts.BurstEdges;
     session.TriggerType = trigger.TriggerType;
     session.TriggerChannel = trigger.Channel - 1;
     session.History = opts.History;
@@ -322,7 +329,8 @@ async Task<int> Capture(CLCaptureOptions opts)
     }
 
     if (breadboxInfo != null)
-        Console.WriteLine($"Breadbox extensions: protocol {breadboxInfo.Protocol}, system clock {breadboxInfo.SystemClockHz} Hz, serial {breadboxInfo.Serial}");
+        Console.WriteLine($"Breadbox extensions: protocol {breadboxInfo.Protocol}, system clock {breadboxInfo.SystemClockHz} Hz, serial {breadboxInfo.Serial}" +
+                          (breadboxInfo.Chip != null ? $", {breadboxInfo.Chip} stepping {breadboxInfo.Stepping}" : ""));
 
     if (opts.TimeoutMs > 0)
     {
@@ -337,6 +345,14 @@ async Task<int> Capture(CLCaptureOptions opts)
             multi.CaptureTimeoutMs = opts.TimeoutMs;
         else
             single!.CaptureTimeoutMs = opts.TimeoutMs;
+    }
+
+    // An edge for each burst (U1), which the driver refuses without the extensions; chained devices take no bursts
+    if (opts.BurstEdges && !single!.SupportsBurstEdges)
+    {
+        driver.Dispose();
+        Console.WriteLine("--burst-edges needs the device's Breadbox extensions at protocol 8 or later, which are not in use.");
+        return -1;
     }
 
     // A system clock other than the nominal (I15): set before the rates are checked, since they follow it
@@ -556,6 +572,8 @@ string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string devi
         ["device"] = deviceVersion,
         ["protocol"] = info != null ? $"breadbox {info.Protocol}" : "stock",
         ["serial"] = info?.Serial,
+        ["chip"] = info?.Chip,
+        ["stepping"] = info?.Stepping,
         ["output"] = result.Success ? Path.GetFullPath(opts.OutputFile!) : null,
         ["channels"] = session.CaptureChannels.Select(c => c.ChannelNumber + 1).ToArray(),
         ["requested_rate_hz"] = session.Frequency,
@@ -564,6 +582,7 @@ string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string devi
         // Whether it was taken as a history capture: asked for (--history), or, chained, chosen by the driver because the
         // settings allowed it (MultiAnalyzerDriver.CaptureIsHistory)
         ["history"] = history,
+        ["burst_edges"] = session.BurstEdges,
         ["samples"] = result.Success ? session.TotalSamples : 0,
         // Where the output puts the trigger: the pre-trigger count (see the status line in Capture)
         ["trigger_index"] = result.Success ? session.PreTriggerSamples : null,

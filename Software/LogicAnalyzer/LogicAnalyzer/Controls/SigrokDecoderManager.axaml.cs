@@ -159,6 +159,11 @@ public partial class SigrokDecoderManager : UserControl
         if (decoder == null || _provider == null)
             return;
 
+        AddDecoder(decoder);
+    }
+
+    private SigrokDecoderOptions AddDecoder(SigrokDecoderBase decoder)
+    {
         SigrokDecoderOptions options = new SigrokDecoderOptions(this, AnalyzerColors.GetColor(optCount++));
         options.OptionsUpdated += Options_OptionsUpdated;
         options.RemoveDecoder += Options_RemoveDecoder;
@@ -166,6 +171,65 @@ public partial class SigrokDecoderManager : UserControl
         options.UpdateChannels(channels);
         pnlControls.Children.Add(options);
         decoderOptions.Add(options);
+        return options;
+    }
+
+    // The decoders in use, as a profile keeps them (U8)
+    public List<ProfileDecoder> GetProfileDecoders()
+    {
+        var panels = decoderOptions.Where(o => o.Decoder != null).ToList();
+        var result = new List<ProfileDecoder>();
+
+        foreach (var panel in panels)
+        {
+            var decoder = panel.GetProfileDecoder();
+            int input = panel.ParentDecoder == null ? -1 : panels.IndexOf(panel.ParentDecoder);
+
+            decoder.Input = input < 0 ? null : input;
+            result.Add(decoder);
+        }
+
+        return result;
+    }
+
+    // Replaces the decoders in use with a profile's, and decodes the capture on screen with them. Returns the ids of those
+    // that are not installed, which are left out (U8)
+    public List<string> SetProfileDecoders(List<ProfileDecoder> Decoders)
+    {
+        var missing = new List<string>();
+        var panels = new List<SigrokDecoderOptions?>();
+
+        pnlControls.Children.Clear();
+        decoderOptions.Clear();
+        optCount = 0;
+
+        foreach (var saved in Decoders)
+        {
+            var decoder = _provider?.Decoders?.FirstOrDefault(d => d.Id == saved.DecoderId);
+
+            if (decoder == null)
+            {
+                missing.Add(saved.DecoderId);
+                panels.Add(null);
+                continue;
+            }
+
+            var panel = AddDecoder(decoder);
+            panel.SetProfileDecoder(saved);
+            panels.Add(panel);
+        }
+
+        // Once every decoder is there: one may take its input from a later one
+        for (int buc = 0; buc < panels.Count; buc++)
+        {
+            int input = Decoders[buc].Input ?? -1;
+
+            if (panels[buc] is SigrokDecoderOptions panel && input >= 0 && input < panels.Count && panels[input] is SigrokDecoderOptions source)
+                panel.SetInput(source);
+        }
+
+        EnqueueDecoding();
+        return missing;
     }
 
     private void Options_RemoveDecoder(object? sender, EventArgs e)

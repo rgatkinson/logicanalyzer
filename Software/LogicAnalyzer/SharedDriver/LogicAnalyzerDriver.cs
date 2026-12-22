@@ -121,6 +121,10 @@ namespace SharedDriver
         const int BreadboxWideStampsProtocol = 7;
         const uint CaptureFlagWideStamps = 0x8;
 
+        //Version 8: CAPTURE_FLAG_BURST_EDGES (U1), an edge for each burst (CaptureSession.BurstEdges)
+        const int BreadboxBurstEdgesProtocol = 8;
+        const uint CaptureFlagBurstEdges = 0x10;
+
         //The Complex and Fast triggers' lag, as measured on board 1 (plan, Phase 1 "Progress", step 28), in periods of
         //MaxFrequency (two system clock cycles, so that it follows the clock): Complex 23 ns, Fast 16 ns at 400 MHz. The
         //trigger sample most often comes round(lag / sample period + 0.5) samples after the pattern's first, which this
@@ -182,6 +186,9 @@ namespace SharedDriver
                         case "SYSCLK_MAX": info.SystemClockMaxHz = uint.Parse(value); break;
                         case "SERIAL": info.Serial = value; break;
                         case "TEMP": info.TemperatureC = double.Parse(value, System.Globalization.CultureInfo.InvariantCulture); break;
+                        case "CHIP": info.Chip = value; break;
+                        case "CHIP_REVISION": info.ChipRevision = int.Parse(value); break;
+                        case "ROM_VERSION": info.RomVersion = int.Parse(value); break;
                     }
                 }
 
@@ -261,6 +268,9 @@ namespace SharedDriver
 
         //Whether the device is asked to send 8-byte burst stamps (F64)
         bool SendsWideStamps => breadbox != null && breadbox.Protocol >= BreadboxWideStampsProtocol;
+
+        //Whether a burst capture can ask for an edge for each burst (CaptureSession.BurstEdges, U1)
+        public bool SupportsBurstEdges { get { return breadbox != null && breadbox.Protocol >= BreadboxBurstEdgesProtocol && !isNetwork; } }
 
         //How many samples after a Complex or Fast trigger's pattern began a capture's trigger sample most often comes, at
         //this sample rate: round(lag / sample period + 0.5), the lag being ComplexTriggerLagPeriods or FastTriggerLagPeriods
@@ -377,7 +387,7 @@ namespace SharedDriver
             if (!devVersion.IsValid)
             {
                 Dispose();
-                throw new DeviceConnectionException($"Invalid device version {DeviceVersion}, minimum supported version: V{VersionValidator.MAJOR_VERSION}_{VersionValidator.MINOR_VERSION}");
+                throw new DeviceConnectionException(VersionValidator.GetProblem(devVersion, DeviceVersion));
             }
 
             var freq = ReadLine(ReplyTimeoutMs);
@@ -441,7 +451,7 @@ namespace SharedDriver
             if (!devVersion.IsValid)
             {
                 Dispose();
-                throw new DeviceConnectionException($"Invalid device version {DeviceVersion}, minimum supported version: V{VersionValidator.MAJOR_VERSION}_{VersionValidator.MINOR_VERSION}");
+                throw new DeviceConnectionException(VersionValidator.GetProblem(devVersion, DeviceVersion));
             }
 
             var freq = ReadLine(ReplyTimeoutMs);
@@ -565,7 +575,8 @@ namespace SharedDriver
                 // u32 flags (LogicAnalyzer_Structs.h)
                 bool withStatus = breadbox != null;
                 uint flags = (Session.History ? CaptureFlagHistory : 0) | (FindsTrigger(Session) ? CaptureFlagFindTrigger : 0) |
-                             (SendsRuns ? CaptureFlagRunLength : 0) | (SendsWideStamps ? CaptureFlagWideStamps : 0);
+                             (SendsRuns ? CaptureFlagRunLength : 0) | (SendsWideStamps ? CaptureFlagWideStamps : 0) |
+                             (Session.BurstEdges && Session.LoopCount != 0 ? CaptureFlagBurstEdges : 0);
 
                 OutputPacket pack = new OutputPacket();
                 pack.AddByte(withStatus ? CmdBreadboxCapture : (byte)1);
@@ -1141,7 +1152,8 @@ namespace SharedDriver
                     requestedSamples > captureLimits.MaxTotalSamples ||
                     session.Frequency < MinFrequency ||
                     session.Frequency > MaxFrequency ||
-                        session.LoopCount > 254
+                        session.LoopCount > 254 ||
+                    (session.BurstEdges && session.LoopCount != 0 && !SupportsBurstEdges)
                     )
                     return false;
             }

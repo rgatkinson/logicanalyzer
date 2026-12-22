@@ -23,8 +23,10 @@ LOOP:
 .program POSITIVE_CAPTURE
 
 ;Triggers on a rising edge of the jmp pin; a falling-edge capture inverts the pin (INOVER). Before the
-;first burst and before each later one, the line must first be seen inactive (low), so that one
-;already high does not trigger at once, and a burst needs an edge of its own (I2, F11)
+;first burst the line must first be seen inactive (low), so that one already high does not trigger at
+;once (I2, F11). Before each later burst it must be too only with CAPTURE_FLAG_BURST_EDGES: without it
+;StartCaptureSimple loads the program with INNER_INACTIVE's instruction replaced by "jmp pin
+;POST_CAPTURE", so that a later burst starts at once if the line is still active, as upstream's do (U1)
 
     pull
     out y 32    		        ;read loop count
@@ -43,7 +45,7 @@ WAIT_INACTIVE:
 
 .wrap
 
-POST_CAPTURE:
+public POST_CAPTURE:
 
     in pins 32			        ;read sample
     jmp x-- POST_CAPTURE		;loop if more samples needed
@@ -60,9 +62,9 @@ LOOP:
 
     mov x, osr                  ;reload capture length
 
-INNER_INACTIVE:
+public INNER_INACTIVE:
 
-    jmp pin INNER_INACTIVE      ;wait for the line to be inactive
+    jmp pin INNER_INACTIVE      ;wait for the line to be inactive (replaced without CAPTURE_FLAG_BURST_EDGES)
 
 INNER_LOOP:
 
@@ -72,7 +74,7 @@ INNER_LOOP:
 ;--------------------------------------------------------------------------------------------
 .program POSITIVE_CAPTURE_MEASUREBURSTS
 
-;Triggers on rising edges like POSITIVE_CAPTURE (I2, F11)
+;Triggers on rising edges like POSITIVE_CAPTURE, and is loaded like it (I2, F11, U1)
 
     pull
     out y 32    		        ;read loop count
@@ -92,7 +94,7 @@ WAIT_INACTIVE:
 
 .wrap
 
-POST_CAPTURE:
+public POST_CAPTURE:
 
     in pins 32			        ;read sample
     jmp x-- POST_CAPTURE		;loop if more samples needed
@@ -111,9 +113,9 @@ LOOP:
     irq wait 1                  ;trigger NMI on the CPU to capture burst timestamp, and wait until it has taken it (F6)
     mov x, osr                  ;reload capture length
 
-INNER_INACTIVE:
+public INNER_INACTIVE:
 
-    jmp pin INNER_INACTIVE      ;wait for the line to be inactive
+    jmp pin INNER_INACTIVE      ;wait for the line to be inactive (replaced without CAPTURE_FLAG_BURST_EDGES)
 
 INNER_LOOP:
 

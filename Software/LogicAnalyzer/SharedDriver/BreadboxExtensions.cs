@@ -18,6 +18,25 @@ namespace SharedDriver
 
         public string? Serial { get; set; }
         public double? TemperatureC { get; set; }
+
+        // The chip (protocol 8, U11): RP2350 or RP2040, its SYSINFO revision, and its boot ROM's version; null and 0 when the
+        // board does not say
+        public string? Chip { get; set; }
+        public int ChipRevision { get; set; }
+        public int RomVersion { get; set; }
+
+        // The chip's stepping, from its ROM version, which tells an RP2350 A3 from an A4 where the revision does not
+        public string? Stepping => (Chip, RomVersion) switch
+        {
+            (null, _) => null,
+            ("RP2350", 2) => "A2",
+            ("RP2350", 3) => "A3",
+            ("RP2350", 4) => "A4",
+            ("RP2040", 1) => "B0",
+            ("RP2040", 2) => "B1",
+            ("RP2040", 3) => "B2",
+            _ => $"unknown (ROM version {RomVersion}, revision {ChipRevision})"
+        };
     }
 
     public enum OverrunState

@@ -54,8 +54,9 @@
     //SYSCLK_MAX in the info reply (I15); CAPTURE_OPTIONS' flags, and history captures (I16). Version 4:
     //CAPTURE_FLAG_FIND_TRIGGER and STATUS_FLAG_TRIGGER_NOT_FOUND (I21). Version 5: CAPTURE_FLAG_RLE (I18).
     //Version 6: a history capture's Edge trigger on the trigger input (index 24, rising), for a chained board,
-    //and the status block's triggerInputOffset (I20). Version 7: CAPTURE_FLAG_WIDE_STAMPS (F64)
-    #define BREADBOX_PROTOCOL_VERSION 7
+    //and the status block's triggerInputOffset (I20). Version 7: CAPTURE_FLAG_WIDE_STAMPS (F64). Version 8:
+    //CAPTURE_FLAG_BURST_EDGES (U1), and CHIP, CHIP_REVISION and ROM_VERSION in the info reply (U11)
+    #define BREADBOX_PROTOCOL_VERSION 8
 
     //May follow the CAPTURE_REQUEST of CMD_BREADBOX_CAPTURE, little-endian as laid out here. A later
     //version may only append fields, so the firmware takes `length` bytes and uses those it knows
@@ -96,6 +97,11 @@
     //SysTick counter (24 bits, counting down) in bits 0-23 and its wraps since the capture began in bits 24-55, where
     //the 4-byte stamps keep only 8 bits of wraps and so cannot tell gaps more than 2^32 ticks apart (10.7 s at 400 MHz)
     #define CAPTURE_FLAG_WIDE_STAMPS 0x00000008
+
+    //Version 8: each burst of an Edge capture needs an edge of its own (U1). Without it only the first does, and a
+    //later one starts as soon as the line is seen active, so at once if it still is, as upstream's do (version 7
+    //and earlier always waited for an edge). Refused with other triggers and with a history capture
+    #define CAPTURE_FLAG_BURST_EDGES 0x00000010
 
     #define STATUS_FLAG_TIMEOUT 0x00000001      //The capture's timeout expired before it finished: no samples were sent
     #define STATUS_FLAG_TAIL_UNKNOWN 0x00000002 //The capture finished, but the DMA's state placed none of its samples: none were sent (F2)

@@ -13,6 +13,7 @@ using SharedDriver;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Globalization;
 using System.Linq;
 
 namespace LogicAnalyzer.Controls
@@ -27,6 +28,10 @@ namespace LogicAnalyzer.Controls
         public int VisibleSamples { get; private set; }
         public int FirstSample { get; private set; }
         public int? UserMarker { get; private set; }
+        public int? SecondUserMarker { get; private set; }
+
+        // The text on the time between the two markers (U9)
+        string? markerSpan;
 
         bool updating = false;
 
@@ -213,9 +218,11 @@ namespace LogicAnalyzer.Controls
             if(!updating)
                 this.InvalidateVisual();
         }
-        public void SetUserMarker(int? UserMarker)
+        public void SetUserMarkers(int? Marker, int? SecondMarker, string? Span)
         {
-            this.UserMarker = UserMarker;
+            this.UserMarker = Marker;
+            this.SecondUserMarker = SecondMarker;
+            this.markerSpan = Span;
 
             if (!updating)
                 this.InvalidateVisual();
@@ -303,7 +310,7 @@ namespace LogicAnalyzer.Controls
                         }
                     }
 
-                    if(UserMarker != null && UserMarker == curSample)
+                    if((UserMarker != null && UserMarker == curSample) || (SecondUserMarker != null && SecondUserMarker == curSample))
                         context.DrawLine(GraphicObjectsCache.GetPen(AnalyzerColors.UserLineColor, 2, DashStyle.DashDot), new Point(lineX, 0), new Point(lineX, thisBounds.Height));
 
                     if (curSample == FirstSample)
@@ -365,12 +372,40 @@ namespace LogicAnalyzer.Controls
                         context.DrawLine(pen, new Point(xStart, yLo), new Point(xEnd, yLo));
                 }
 
-                if (UserMarker != null && UserMarker == lastSample)
+                if ((UserMarker != null && UserMarker == lastSample) || (SecondUserMarker != null && SecondUserMarker == lastSample))
                 {
                     double lineX = (lastSample - FirstSample) * sampleWidth;
                     context.DrawLine(GraphicObjectsCache.GetPen(AnalyzerColors.UserLineColor, 2, DashStyle.DashDot), new Point(lineX, 0), new Point(lineX, thisBounds.Height));
                 }
+
+                RenderMarkerSpan(context, sampleWidth, thisBounds.Width);
             }
+        }
+
+        // The line between the two markers and its text, in the middle of the part of it on screen; nothing when none of it is
+        private void RenderMarkerSpan(DrawingContext context, double sampleWidth, double width)
+        {
+            if (UserMarker == null || SecondUserMarker == null || string.IsNullOrEmpty(markerSpan))
+                return;
+
+            double left = (Math.Min(UserMarker.Value, SecondUserMarker.Value) - FirstSample) * sampleWidth;
+            double right = (Math.Max(UserMarker.Value, SecondUserMarker.Value) - FirstSample) * sampleWidth;
+
+            if (right < 0 || left > width)
+                return;
+
+            left = Math.Max(left, 0);
+            right = Math.Min(right, width);
+
+            const double lineY = 24;
+            context.DrawLine(GraphicObjectsCache.GetPen(AnalyzerColors.UserLineColor, 1), new Point(left, lineY), new Point(right, lineY));
+
+            var text = new FormattedText(markerSpan, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Typeface.Default, 12, GraphicObjectsCache.GetBrush(Colors.White));
+            double textX = Math.Max(4, Math.Min((left + right - text.Width) / 2, width - text.Width - 4));
+            double textY = lineY - text.Height - 4;
+
+            context.FillRectangle(GraphicObjectsCache.GetBrush(Color.FromArgb(200, 32, 32, 32)), new Rect(textX - 4, textY - 1, text.Width + 8, text.Height + 2));
+            context.DrawText(text, new Point(textX, textY));
         }
 
         struct channelRenderStatus

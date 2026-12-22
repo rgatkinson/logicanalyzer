@@ -29,6 +29,9 @@ namespace LogicAnalyzer.Dialogs
         CaptureLimits limits;
         AnalyzerDriverBase driver;
 
+        // Whether the device can wait for an edge before each burst (U1); the option is shown only then
+        bool supportsBurstEdges;
+
         Color lowJitter = new Color(255, 27, 128, 5);
         Color mediumJitter = new Color(255, 163, 81, 10);
         Color highJitter = new Color(255, 184, 0, 0);
@@ -133,6 +136,8 @@ namespace LogicAnalyzer.Dialogs
         public void Initialize(AnalyzerDriverBase Driver)
         {
             driver = Driver;
+            supportsBurstEdges = (Driver as LogicAnalyzerDriver)?.SupportsBurstEdges ?? false;
+            ckBurstEdges.IsVisible = supportsBurstEdges;
             InitializeControlArrays(driver.ChannelCount);
             InitializeParameters();
             LoadSettings(driver.DriverType);
@@ -376,6 +381,8 @@ namespace LogicAnalyzer.Dialogs
                 {
                     SetBlastMode(true);
                     ckBlast.IsChecked = true;
+                    // Blast mode fixes the rate and has no pre-trigger samples, but the post-trigger count is the user's (U5)
+                    nudPostSamples.Value = Math.Clamp(settings.PostTriggerSamples, nudPostSamples.Minimum, nudPostSamples.Maximum);
                 }
                 else
                 {
@@ -396,11 +403,14 @@ namespace LogicAnalyzer.Dialogs
 
                             rbTriggerTypePattern.IsChecked = false;
                             rbTriggerTypeEdge.IsChecked = true;
-                            triggerChannels[settings.TriggerChannel].IsChecked = true;
+                            // The external trigger, which a profile made from a CLCapture file can have, has no button here
+                            if (settings.TriggerChannel >= 0 && settings.TriggerChannel < triggerChannels.Length)
+                                triggerChannels[settings.TriggerChannel].IsChecked = true;
                             ckNegativeTrigger.IsChecked = settings.TriggerInverted;
                             ckBurst.IsChecked = settings.LoopCount > 0;
                             nudBurstCount.Value = settings.LoopCount > 0 ? settings.LoopCount + 1 : 2;
                             ckMeasure.IsChecked = settings.LoopCount > 0 ? settings.MeasureBursts : false;
+                            ckBurstEdges.IsChecked = settings.LoopCount > 0 ? settings.BurstEdges : false;
                             rbTriggerTypePattern.IsChecked = false;
                             rbTriggerTypeEdge.IsChecked = true;
                             pnlEdge.IsEnabled = true;
@@ -580,6 +590,7 @@ namespace LogicAnalyzer.Dialogs
             settings.PostTriggerSamples = (int)(nudPostSamples.Value ?? 0);
             settings.LoopCount = loops;
             settings.MeasureBursts = measure;
+            settings.BurstEdges = supportsBurstEdges && loops > 0 && ckBurstEdges.IsChecked == true;
             settings.TriggerInverted = ckNegativeTrigger.IsChecked == true;
             settings.CaptureChannels = channelsToCapture.ToArray();
 
@@ -604,6 +615,7 @@ namespace LogicAnalyzer.Dialogs
             rbTrigger1.IsChecked = true;
             ckNegativeTrigger.IsChecked = false;
             ckMeasure.IsChecked = false;
+            ckBurstEdges.IsChecked = false;
             txtPattern.Text = "";
             ckFastTrigger.IsChecked = false;
             rbTriggerTypeEdge.IsChecked = true;

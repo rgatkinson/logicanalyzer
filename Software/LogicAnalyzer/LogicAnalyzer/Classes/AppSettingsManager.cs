@@ -27,7 +27,8 @@ namespace LogicAnalyzer.Classes
             static readonly Type[] allowedTypes = new Type[]
             {
                 typeof(CaptureSession), typeof(AnalyzerChannel), typeof(BurstInfo), typeof(KnownDevice), typeof(KnownDeviceEntry),
-                typeof(NetworkConnectionSettings), typeof(WindowExtensions.AppConfig), typeof(PixelPoint)
+                typeof(NetworkConnectionSettings), typeof(WindowExtensions.AppConfig), typeof(PixelPoint), typeof(ProfilesSet), typeof(Profile),
+                typeof(ProfileDecoder), typeof(ProfileDecoderOption), typeof(ProfileDecoderChannel)
             };
 
             public override Type BindToType(string? assemblyName, string typeName)

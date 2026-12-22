@@ -43,6 +43,8 @@ static async Task<int> Capture(CaptureOptions opts)
     {
 
         LogicAnalyzerDriver driver = new LogicAnalyzerDriver(opts.SerialPort);
+        // The Breadbox extensions, if the device has them: the capture then ends without the stock path's waits (U7)
+        driver.EnableBreadboxExtensions();
         TaskCompletionSource<bool> tcs = new TaskCompletionSource<bool>();
 
         driver.CaptureCompleted += (s, e) =>

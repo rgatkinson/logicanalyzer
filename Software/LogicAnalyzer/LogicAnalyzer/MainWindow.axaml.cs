@@ -12,6 +12,9 @@ using LogicAnalyzer.Controls;
 using LogicAnalyzer.Dialogs;
 using LogicAnalyzer.Extensions;
 using LogicAnalyzer.Interfaces;
+using MsBox.Avalonia;
+using MsBox.Avalonia.Dto;
+using MsBox.Avalonia.Models;
 using Newtonsoft.Json;
 using SharedDriver;
 using SigrokDecoderBridge;
@@ -59,6 +62,16 @@ namespace LogicAnalyzer
         // counts and loop count, and Repeat captured with the edited ones (F140)
         CaptureSession? repeatSettings;
 
+        // What the device said of the current session's capture that its user should know: fill among the pre-trigger samples,
+        // which edits remove, and samples lost (U7). Null for none
+        string? fillNote;
+        string? lossNote;
+
+        // The window's title without a file's name (U9)
+        readonly string baseTitle;
+
+        ProfilesSet profiles = new ProfilesSet();
+
         MenuItem? mnuRepeatAnalysis;
 
         AnalysisSettings? analysisSettings;
@@ -78,6 +91,7 @@ namespace LogicAnalyzer
         {
             Instance = this;
             InitializeComponent();
+            baseTitle = Title ?? "LogicAnalyzer";
             btnRefresh.Click += btnRefresh_Click;
             btnOpenClose.Click += btnOpenClose_Click;
             btnRepeat.Click += btnRepeat_Click;
@@ -173,6 +187,8 @@ namespace LogicAnalyzer
             // Loaded before the window can be used: on a background task, nothing ordered the load against a connection
             // reading or adding to the list (F163)
             LoadKnownDevices();
+            profiles = AppSettingsManager.GetSettings<ProfilesSet>(ProfilesSet.FileName) ?? new ProfilesSet();
+            UpdateProfilesMenu();
 
             RefreshPorts();
             try
@@ -186,6 +202,126 @@ namespace LogicAnalyzer
                 _ = this.ShowError("Error loading decoders.", "Cannot load Sigrok decoders. Make sure Python is installed on your computer. If, despite being installed, you still have problems, you can specify the path to the Python library in \"python.cfg\".");
             }
         }
+
+        #region Profiles (U8)
+
+        private void UpdateProfilesMenu()
+        {
+            mnuProfiles.Items.Clear();
+
+            var mnuSaveProfile = new MenuItem { Header = "Save current settings as a profile..." };
+            mnuSaveProfile.Click += MnuSaveProfile_Click;
+            mnuProfiles.Items.Add(mnuSaveProfile);
+
+            if (profiles.Profiles.Count > 0)
+                mnuProfiles.Items.Add(new Separator());
+
+            foreach (var profile in profiles.Profiles)
+            {
+                // In a TextBlock: a menu item's own text takes an underscore as an access key
+                var mnuProfile = new MenuItem { Header = new TextBlock { Text = profile.Name } };
+
+                var mnuLoad = new MenuItem { Header = "Load" };
+                mnuLoad.Click += async (o, e) => await LoadProfile(profile);
+                mnuProfile.Items.Add(mnuLoad);
+
+                var mnuDelete = new MenuItem { Header = "Delete" };
+                mnuDelete.Click += async (o, e) => await DeleteProfile(profile);
+                mnuProfile.Items.Add(mnuDelete);
+
+                mnuProfiles.Items.Add(mnuProfile);
+            }
+        }
+
+        private async Task PersistProfiles()
+        {
+            UpdateProfilesMenu();
+
+            if (!AppSettingsManager.PersistSettings(ProfilesSet.FileName, profiles))
+                await this.ShowError("Profiles", "The profiles could not be written to the settings folder: the change lasts until the application closes.");
+        }
+
+        private async void MnuSaveProfile_Click(object? sender, RoutedEventArgs e)
+        {
+            var box = MessageBoxManager.GetMessageBoxCustom(new MessageBoxCustomParams
+            {
+                ButtonDefinitions = new List<ButtonDefinition>
+                {
+                    new ButtonDefinition { Name = "Save", IsDefault = true },
+                    new ButtonDefinition { Name = "Cancel", IsCancel = true }
+                },
+                InputParams = new InputParams { Label = "Name:", Multiline = false },
+                ContentTitle = "Save profile",
+                ContentMessage = session == null ?
+                    "The profile will hold the decoders only: there is no capture to take the settings from." :
+                    "The profile will hold the current capture's settings and channels, and the decoders.",
+                Width = 420,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner
+            });
+
+            if (await box.ShowWindowDialogAsync(this) != "Save" || string.IsNullOrWhiteSpace(box.InputValue))
+                return;
+
+            string name = box.InputValue.Trim();
+            var existing = profiles.Profiles.FirstOrDefault(p => p.Name == name);
+
+            if (existing != null && !await this.ShowConfirm("Save profile", $"There is already a profile \"{name}\". Do you want to replace it?"))
+                return;
+
+            var settings = session == null ? null : GetSessionSettings();
+
+            if (settings != null)
+                settings.Bursts = null;
+
+            var profile = new Profile
+            {
+                Name = name,
+                DriverType = (sessionDevice ?? driver)?.DriverType ?? AnalyzerDriverType.Serial,
+                CaptureSettings = settings,
+                Decoders = sgManager.GetProfileDecoders()
+            };
+
+            if (existing != null)
+                profiles.Profiles[profiles.Profiles.IndexOf(existing)] = profile;
+            else
+                profiles.Profiles.Add(profile);
+
+            await PersistProfiles();
+        }
+
+        // The capture settings become those the capture dialog opens with, and the decoders replace those in use. The capture
+        // on screen stays, decoded with them where it has their channels
+        private async Task LoadProfile(Profile profile)
+        {
+            var problems = new List<string>();
+
+            if (profile.CaptureSettings != null)
+            {
+                var driverType = driver?.DriverType ?? profile.DriverType;
+
+                if (!AppSettingsManager.PersistSettings($"cpSettings{driverType}.json", profile.CaptureSettings.CloneSettings()))
+                    problems.Add("Its capture settings could not be written to the settings folder, so the capture dialog will not have them.");
+            }
+
+            var missing = sgManager.SetProfileDecoders(profile.Decoders);
+
+            if (missing.Count > 0)
+                problems.Add($"These decoders are not available: {string.Join(", ", missing)}.");
+
+            if (problems.Count > 0)
+                await this.ShowError("Load profile", string.Join(Environment.NewLine, problems));
+        }
+
+        private async Task DeleteProfile(Profile profile)
+        {
+            if (!await this.ShowConfirm("Delete profile", $"Are you sure you want to delete the profile \"{profile.Name}\"?"))
+                return;
+
+            profiles.Profiles.Remove(profile);
+            await PersistProfiles();
+        }
+
+        #endregion
 
         private async void LblForget_PointerPressed(object? sender, PointerPressedEventArgs e)
         {
@@ -1003,6 +1139,8 @@ namespace LogicAnalyzer
             // samples again, past the end of the arrays, and the burst positions no longer match the samples (F114)
             session.LoopCount = 0;
             session.Bursts = null;
+            // The fill may have been deleted, or moved (U7)
+            fillNote = null;
 
             sampleViewer.BeginUpdate();
             sampleViewer.PreSamples = 0;
@@ -1042,10 +1180,36 @@ namespace LogicAnalyzer
                 return;
 
             // The ruler does not clamp the sample under the pointer (F131)
-            if (e.Position > session.TotalSamples || e.Position < 0)
+            if (e.Position > session.TotalSamples || e.Position < 0 || e.SecondPosition > session.TotalSamples || e.SecondPosition < 0)
                 return;
 
-            updateUserMarkers(e.Position);
+            updateUserMarkers(e.Position, e.SecondPosition);
+        }
+
+        // The time between two markers, for the samples' display (U9). Between bursts the samples are not continuous: the gaps
+        // within the span are added where they were measured
+        private string GetMarkerSpan(int First, int Second)
+        {
+            int from = Math.Min(First, Second);
+            int to = Math.Max(First, Second);
+            double seconds = (to - from) / (double)session.Frequency;
+
+            for (int burst = 1; burst <= session.LoopCount; burst++)
+            {
+                int start = session.PreTriggerSamples + session.PostTriggerSamples * burst;
+
+                if (start <= from || start > to)
+                    continue;
+
+                var info = session.Bursts?.FirstOrDefault(b => b.BurstSampleStart == start);
+
+                if (info == null)
+                    return $"{to - from} samples, with gaps between bursts that were not measured";
+
+                seconds += info.BurstTimeGap / 1000000000.0;
+            }
+
+            return seconds > 0 ? $"{seconds.ToSmallTime()} ({to - from} samples, {(1 / seconds).ToLargeFrequency()})" : $"{to - from} samples";
         }
 
         private async void SampleMarker_MeasureSamples(object? sender, SamplesEventArgs e)
@@ -1189,7 +1353,8 @@ namespace LogicAnalyzer
 
                 if (!e.Success)
                 {
-                    await this.ShowError("Error", "Error capturing samples, try again and if the error persist restart the application and the device.");
+                    // With the driver's reason, when it knows it (U7)
+                    await this.ShowError("Error", $"Error capturing samples{(e.ErrorMessage != null ? $" ({e.ErrorMessage})" : "")}, try again and if the error persist restart the application and the device.");
 
                     // The previous capture stays on screen, with its session: the failed one has no samples, and updateChannels
                     // threw on them (F134)
@@ -1199,7 +1364,9 @@ namespace LogicAnalyzer
                 // The session is the captured one only now that it has samples: assigned when the capture started, a capture
                 // that failed, or one still running, left the previous samples on screen with a session that had none (F120).
                 // e.Session is the session the capture was started with
+                bool firstSession = session == null;
                 SetSession(e.Session, driver);
+                SetCaptureNotes(e.Status);
 
                 clearRegions();
 
@@ -1210,8 +1377,9 @@ namespace LogicAnalyzer
 
                 scrSamplePos.Maximum = session.TotalSamples - 1;
                 // Opens 100 samples wide (or a tenth of a short capture) from just before the trigger, as Open and New do: the
-                // width given was pre-trigger samples - 10 (F163)
-                updateSamplesInDisplay(Math.Max(session.PreTriggerSamples - 10, 0), Math.Min(100, session.TotalSamples / 10));
+                // width given was pre-trigger samples - 10 (F163). Later captures keep the width in use (U9)
+                int visibleSamples = firstSession ? Math.Min(100, session.TotalSamples / 10) : Math.Min((int)tkInScreen.Value, session.TotalSamples);
+                updateSamplesInDisplay(Math.Max(session.PreTriggerSamples - 10, 0), visibleSamples);
 
                 LoadInfo();
                 GetPowerStatus();
@@ -1277,6 +1445,13 @@ namespace LogicAnalyzer
 
                 if (driver != null)
                 {
+                    // The Breadbox extensions, if the device has them (every device, in a chain): captures then end without the
+                    // stock path's waits, and with the device's status (U7)
+                    if (driver is LogicAnalyzerDriver single)
+                        single.EnableBreadboxExtensions();
+                    else if (driver is MultiAnalyzerDriver multi)
+                        multi.EnableBreadboxExtensions();
+
                     lblConnectedDevice.Text = driver.DeviceVersion;
                     ddPorts.IsEnabled = false;
                     btnRefresh.IsEnabled = false;
@@ -1528,6 +1703,12 @@ namespace LogicAnalyzer
             }
             //preserveSamples = true;
 
+            await BeginCapture(GetSessionSettings());
+        }
+
+        // The current session's settings, for Repeat and profiles
+        private CaptureSession GetSessionSettings()
+        {
             // A new session from the current one (keeping its channel names, colours and hidden channels), with the counts it
             // was captured with: edits rewrite those on the session, and Repeat captured with the edited ones (F140)
             var repeat = session.CloneSettings();
@@ -1539,17 +1720,43 @@ namespace LogicAnalyzer
                 repeat.LoopCount = repeatSettings.LoopCount;
             }
 
-            await BeginCapture(repeat);
+            return repeat;
         }
 
         // Makes a captured, opened or new session the current one. The copied samples belong to the previous one (F119), and
-        // its settings are kept for Repeat (F140). Device is the device that captured it, null for New and Open (F135)
-        private void SetSession(CaptureSession NewSession, AnalyzerDriverBase? Device)
+        // its settings are kept for Repeat (F140). Device is the device that captured it, null for New and Open (F135), and
+        // FileName the file it was opened from
+        private void SetSession(CaptureSession NewSession, AnalyzerDriverBase? Device, string? FileName = null)
         {
             session = NewSession;
             sessionDevice = Device;
             repeatSettings = NewSession.CloneSettings();
             copiedSamples = null;
+            fillNote = null;
+            lossNote = null;
+            UpdateTitle(FileName);
+        }
+
+        // The title names the file the session was opened from or saved to (U9)
+        private void UpdateTitle(string? FileName)
+        {
+            Title = string.IsNullOrEmpty(FileName) ? baseTitle : $"{Path.GetFileName(FileName)} - {baseTitle}";
+        }
+
+        // What a capture's status block says that its samples do not show (U7); null for a capture without one
+        private void SetCaptureNotes(CaptureStatus? Status)
+        {
+            if (Status == null)
+                return;
+
+            // The trigger came before the pre-trigger samples were all taken: the first ones are not samples of the signal
+            long fill = Math.Min((long)Status.TriggerIndex - Status.ValidPreSamples, session.PreTriggerSamples);
+
+            if (fill > 0)
+                fillNote = $"The first {fill:n0} pre-trigger samples are fill, not real samples: the trigger came before they were taken.";
+
+            if (Status.Overrun == OverrunState.Detected)
+                lossNote = "Samples were lost: the device could not keep up.";
         }
 
         private async void btnCapture_Click(object? sender, RoutedEventArgs e)
@@ -1695,6 +1902,7 @@ namespace LogicAnalyzer
                     ExportedCapture ex = new ExportedCapture { Settings = sets, SelectedRegions = sampleViewer.Regions };
 
                     File.WriteAllText(file, JsonConvert.SerializeObject(ex, new JsonConverter[] { new SampleRegion.SampleRegionConverter() }));
+                    UpdateTitle(file);
                 }
             }
             catch (Exception ex)
@@ -1744,7 +1952,7 @@ namespace LogicAnalyzer
                         return;
                     }
 
-                    SetSession(ex.Settings, null);
+                    SetSession(ex.Settings, null, file);
 
                     if (ex.Samples != null)
                     {
@@ -1840,6 +2048,10 @@ namespace LogicAnalyzer
             lblTrigger.Text = $"{triggerType}, channel {session.TriggerChannel + 1}";
             // A Blast capture is edge-triggered too: its value showed blank, as a zero-bit pattern (F163)
             lblValue.Text = session.TriggerType == TriggerType.Edge || session.TriggerType == TriggerType.Blast ? (session.TriggerInverted ? "Negative" : "Positive") : GenerateStringTrigger(session.TriggerPattern, session.TriggerBitCount);
+
+            string notes = string.Join(Environment.NewLine, new[] { fillNote, lossNote }.Where(n => n != null));
+            lblCaptureNotes.Text = notes;
+            lblCaptureNotes.IsVisible = notes.Length > 0;
         }
 
         private string GenerateStringTrigger(ushort triggerPattern, int bitCount)
@@ -1866,10 +2078,12 @@ namespace LogicAnalyzer
             removeRegion(e.Region);
         }
 
-        private void updateUserMarkers(int? Position)
+        private void updateUserMarkers(int? Position, int? SecondPosition = null)
         {
+            string? span = Position != null && SecondPosition != null ? GetMarkerSpan(Position.Value, SecondPosition.Value) : null;
+
             foreach (var display in markerDisplays)
-                display.SetUserMarker(Position);
+                display.SetUserMarkers(Position, SecondPosition, span);
         }
 
         private void addRegions(IEnumerable<SampleRegion> regions)

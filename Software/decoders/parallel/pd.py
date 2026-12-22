@@ -184,7 +184,8 @@ class Decoder(srd.Decoder):
             txts = [self.fmt_item.format(data)]
             self.putg(ss, es, Ann.ITEM, txts)
             self.putpy(ss, es, 'ITEM', (data, bus_width))
-            self.putbin(ss, es, 0, data.to_bytes(1, byteorder='big'))
+            # As many bytes as the bus is wide: one was too few above 8 bits
+            self.putbin(ss, es, 0, data.to_bytes((bus_width + 7) // 8, byteorder='big'))
 
         # Optionally queue the currently seen item.
         if item is not None:

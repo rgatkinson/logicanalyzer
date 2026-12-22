@@ -38,6 +38,8 @@ namespace CLCapture
         public int BurstCount { get; set; }
         [Option('m', "Measure", Default = false, HelpText = "Measure burst data.")]
         public bool MeasureBurst { get; set; }
+        [Option("burst-edges", Default = false, HelpText = "With bursts, wait for a trigger edge before each one (needs the BREADBOX firmware's extensions, protocol 8). Without it only the first burst waits for an edge, and a later one starts as soon as the trigger channel is at its active level, at once if it still is.")]
+        public bool BurstEdges { get; set; }
 
         // The Breadbox extensions (I10, I12, I13): used whenever the device has them, unless --stock
         [Option('t', "timeout", Default = 0u, HelpText = "Stop a capture still running this many milliseconds after it starts, triggered or not, and fail it (needs the BREADBOX firmware's extensions). 0: no limit.")]

@@ -40,6 +40,13 @@ public partial class SigrokDecoderOptions : UserControl
     public ObservableCollection<AnalyzerChannel> Channels { get; } = new ObservableCollection<AnalyzerChannel>();
     List<ComboBox> channelSelectors = new List<ComboBox>();
 
+    // The control of each option, by the option's index
+    Dictionary<int, Control> optionControls = new Dictionary<int, Control>();
+
+    // Channel numbers a loaded profile gives to signals, by signal index, until a capture has those channels (U8)
+    Dictionary<int, int> pendingChannels = new Dictionary<int, int>();
+    bool updatingChannels = false;
+
     Dictionary<int, SigrokSelectedChannel> selectedChannels = new Dictionary<int, SigrokSelectedChannel>();
     public IEnumerable<SigrokSelectedChannel> SelectedChannels { get { return selectedChannels.Values; } }
 
@@ -62,6 +69,8 @@ public partial class SigrokDecoderOptions : UserControl
     private void CreateOptions()
     {
         channelSelectors.Clear();
+        optionControls.Clear();
+        pendingChannels.Clear();
         pnlOptions.Children.Clear();
 
         selectedChannels.Clear();
@@ -198,6 +207,10 @@ public partial class SigrokDecoderOptions : UserControl
                     var selectedChannel = cbChannel.SelectedItem as AnalyzerChannel;
                     if (selectedChannel == null)
                         return;
+
+                    // A channel chosen by hand replaces the profile's
+                    if (!updatingChannels)
+                        pendingChannels.Remove(signal.Index);
 
                     selectedChannels[signal.Index] = new SigrokSelectedChannel { SigrokIndex = signal.Index, CaptureIndex = Channels.IndexOf(selectedChannel) - 1 };
 
@@ -373,6 +386,7 @@ public partial class SigrokDecoderOptions : UserControl
                     continue;
 
                 optControl.Tag = option;
+                optionControls[option.Index] = optControl;
 
                 gridOptions.Children.Add(txtOption);
                 gridOptions.Children.Add(optControl);
@@ -543,6 +557,8 @@ public partial class SigrokDecoderOptions : UserControl
             .Where(s => s.CaptureIndex >= 0 && s.CaptureIndex + 1 < this.Channels.Count)
             .ToDictionary(s => s.SigrokIndex, s => this.Channels[s.CaptureIndex + 1].ChannelNumber);
 
+        updatingChannels = true;
+
         this.Channels.Clear();
         this.Channels.Add(new AnalyzerChannel { ChannelNumber = -1, ChannelName = "<- None ->" });
 
@@ -586,9 +602,127 @@ public partial class SigrokDecoderOptions : UserControl
             }
         }
 
+        ApplyPendingChannels();
+        updatingChannels = false;
+
         OptionsUpdated?.Invoke(this, EventArgs.Empty);
     }
 
+    // Selects the channels a profile gives to the signals, those that the capture has. The others are shown as not captured,
+    // and are selected when a capture has them (U8)
+    private void ApplyPendingChannels()
+    {
+        foreach (var pending in pendingChannels.ToArray())
+        {
+            var selector = channelSelectors.FirstOrDefault(c => c.Tag is SigrokChannel signal && signal.Index == pending.Key);
+
+            if (selector == null)
+            {
+                pendingChannels.Remove(pending.Key);
+                continue;
+            }
+
+            var channel = this.Channels.FirstOrDefault(c => c.ChannelNumber == pending.Value);
+
+            if (channel != null)
+            {
+                selector.SelectedItem = channel;
+                pendingChannels.Remove(pending.Key);
+            }
+            else
+            {
+                selector.PlaceholderText = $"Channel {pending.Value + 1} (not captured)";
+                selector.SelectedIndex = -1;
+                selectedChannels.Remove(pending.Key);
+            }
+        }
+    }
+
+    // This decoder as a profile keeps it, without its input, which the manager knows (U8)
+    public ProfileDecoder GetProfileDecoder()
+    {
+        if (decoder == null)
+            throw new InvalidOperationException("The panel has no decoder.");
+
+        var profile = new ProfileDecoder { DecoderId = decoder.Id };
+
+        foreach (var option in decoder.Options ?? [])
+            if (values.TryGetValue(option.Index, out var value))
+                profile.Options.Add(new ProfileDecoderOption { Id = option.Id, Value = value.Value });
+
+        foreach (var signal in decoder.Channels ?? [])
+        {
+            if (pendingChannels.TryGetValue(signal.Index, out var number))
+                profile.Channels.Add(new ProfileDecoderChannel { Id = signal.Id, ChannelNumber = number });
+            else if (selectedChannels.TryGetValue(signal.Index, out var selected) && selected.CaptureIndex >= 0 && selected.CaptureIndex + 1 < this.Channels.Count)
+                profile.Channels.Add(new ProfileDecoderChannel { Id = signal.Id, ChannelNumber = this.Channels[selected.CaptureIndex + 1].ChannelNumber });
+        }
+
+        return profile;
+    }
+
+    // Sets the options and channels a profile has for this decoder. An option it does not have any more, or whose value it
+    // cannot take, keeps its default (U8)
+    public void SetProfileDecoder(ProfileDecoder Profile)
+    {
+        foreach (var saved in Profile.Options)
+        {
+            var option = decoder?.Options?.FirstOrDefault(o => o.Id == saved.Id);
+
+            if (option == null || saved.Value == null || !optionControls.TryGetValue(option.Index, out var control))
+                continue;
+
+            try
+            {
+                // The controls' handlers record the values, with the types the decoder expects: the file's integers come
+                // back as long
+                switch (control)
+                {
+                    case CheckBox check:
+                        check.IsChecked = Convert.ToBoolean(saved.Value);
+                        break;
+
+                    case TextBox text:
+                        text.Text = saved.Value.ToString();
+                        break;
+
+                    case NumericUpDown number:
+                        number.Value = Math.Clamp(Convert.ToDecimal(saved.Value), number.Minimum, number.Maximum);
+                        break;
+
+                    case ComboBox list:
+                        int index = Array.IndexOf(option.ListValues ?? [], saved.Value.ToString());
+
+                        if (index >= 0)
+                            list.SelectedIndex = index;
+
+                        break;
+                }
+            }
+            catch (Exception ex) when (ex is FormatException || ex is InvalidCastException || ex is OverflowException) { }
+        }
+
+        foreach (var saved in Profile.Channels)
+        {
+            var signal = decoder?.Channels?.FirstOrDefault(c => c.Id == saved.Id);
+
+            if (signal != null)
+                pendingChannels[signal.Index] = saved.ChannelNumber;
+        }
+
+        updatingChannels = true;
+        ApplyPendingChannels();
+        updatingChannels = false;
+    }
+
+    // Selects the decoder this one takes its input from (U8)
+    public void SetInput(SigrokDecoderOptions Input)
+    {
+        var source = sourceOptions?.FirstOrDefault(o => o.Options == Input);
+
+        if (source != null && cbInputs != null)
+            cbInputs.SelectedItem = source;
+    }
 
     class CBOption
     {
