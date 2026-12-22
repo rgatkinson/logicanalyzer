@@ -168,7 +168,8 @@ namespace LogicAnalyzer
                     driver = null;
                 }
 
-                if(decoderProvider != null)
+                // Python is shut down only once no decoding uses it (F177); otherwise it ends with the program
+                if(decoderProvider != null && sgManager.StopDecoding(5000))
                     decoderProvider.Dispose();
             };
 

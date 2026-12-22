@@ -468,6 +468,15 @@ async Task<int> Capture(CLCaptureOptions opts)
             return -1;
         }
 
+        // A chain's limits already leave room for the trigger's lag
+        if (single != null && session.PostTriggerSamples < single.GetMinPostSamples(session))
+        {
+            int minimum = single.GetMinPostSamples(session);
+            driver.Dispose();
+            Console.WriteLine($"At {session.Frequency} samples/s this trigger takes at least {minimum} post-trigger samples: the capture is moved by the trigger's lag.");
+            return -1;
+        }
+
         if (session.TotalSamples > limits.MaxTotalSamples)
         {
             driver.Dispose();

@@ -12,6 +12,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace SigrokDecoderBridge
 {
@@ -182,7 +183,9 @@ namespace SigrokDecoderBridge
             currentOutputs[OutputName] = Output;
         }
 
-        public Dictionary<string, SigrokAnnotation[]>? Execute(int SampleRate, AnalyzerChannel[]? Channels, SigrokDecodingTree Tree, List<string>? Errors = null)
+        // Runs on any thread, but one call at a time: the decoders and this class keep a run's state. Channels, their samples and
+        // Tree must not change meanwhile. Throws OperationCanceledException if Cancellation is cancelled (F177)
+        public Dictionary<string, SigrokAnnotation[]>? Execute(int SampleRate, AnalyzerChannel[]? Channels, SigrokDecodingTree Tree, List<string>? Errors = null, CancellationToken Cancellation = default)
         {
 
             if(Channels == null || Tree.Branches.Count == 0)
@@ -193,13 +196,13 @@ namespace SigrokDecoderBridge
 
             foreach (var branch in Tree.Branches)
             {
-                ExecuteDecodingBranch(branch, SampleRate, Channels, voidInputs, result, Errors);
+                ExecuteDecodingBranch(branch, SampleRate, Channels, voidInputs, result, Errors, Cancellation);
             }
 
             return result;
         }
 
-        private void ExecuteDecodingBranch(SigrokDecodingBranch branch, int sampleRate, AnalyzerChannel[]? channels, Dictionary<string, IEnumerable<SigrokOutputValue>> Inputs, Dictionary<string, SigrokAnnotation[]> Results, List<string>? Errors)
+        private void ExecuteDecodingBranch(SigrokDecodingBranch branch, int sampleRate, AnalyzerChannel[]? channels, Dictionary<string, IEnumerable<SigrokOutputValue>> Inputs, Dictionary<string, SigrokAnnotation[]> Results, List<string>? Errors, CancellationToken Cancellation)
         {
             if(!branch.Decoder.ValidateOptions(branch.Options, branch.Channels, channels))
                 return;
@@ -213,10 +216,13 @@ namespace SigrokDecoderBridge
             // have read its output (F170)
             try
             {
-                result = branch.Decoder.ExecuteAnalysis(sampleRate, branch.Options, branch.Channels, channels);
+                result = branch.Decoder.ExecuteAnalysis(sampleRate, branch.Options, branch.Channels, channels, Cancellation);
             }
             catch (Exception ex)
             {
+                // Not an error to report, nor is one that being cancelled part way led the decoder to
+                Cancellation.ThrowIfCancellationRequested();
+
                 string message;
 
                 using (Py.GIL())
@@ -237,7 +243,7 @@ namespace SigrokDecoderBridge
 
             foreach(var child in branch.Children)
             {
-                ExecuteDecodingBranch(child, sampleRate, channels, newOutputs, Results, Errors);
+                ExecuteDecodingBranch(child, sampleRate, channels, newOutputs, Results, Errors, Cancellation);
             }
         }
 

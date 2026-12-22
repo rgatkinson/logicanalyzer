@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Threading;
 
 namespace SigrokDecoderBridge
 {
@@ -20,6 +21,14 @@ namespace SigrokDecoderBridge
         List<RegisteredOutput> registeredOutputs = new List<RegisteredOutput>();
 
         List<string> categories = new List<string>();
+
+        // What the UI shows of the decoder, read from Python once: a decoding can hold Python's lock for seconds, and the UI
+        // thread must not wait for it (F177)
+        string id = "";
+        string name = "";
+        string longName = "";
+        string[] inputs = [];
+        string[] outputs = [];
 
         public string[] Categories
         {
@@ -39,6 +48,7 @@ namespace SigrokDecoderBridge
         Dictionary<int, int> currentState = new Dictionary<int, int>();
         Dictionary<int, int> lastState = new Dictionary<int, int>();
         AnalyzerChannel[] captures;
+        CancellationToken cancellation;
 
         protected abstract string decoderName { get; }
 
@@ -46,7 +56,7 @@ namespace SigrokDecoderBridge
         {
             get
             {
-                return decoder.id;
+                return id;
             }
         }
 
@@ -55,7 +65,7 @@ namespace SigrokDecoderBridge
             get
             {
 
-                string info = decoder.longname;
+                string info = longName;
 
                 if(Inputs.Length > 1 || Inputs[0] != "logic")
                 {
@@ -95,7 +105,7 @@ namespace SigrokDecoderBridge
         {
             get
             {
-                return decoder.longname;
+                return longName;
             }
         }
 
@@ -103,11 +113,11 @@ namespace SigrokDecoderBridge
         {
             get
             {
-                return decoder.name;
+                return name;
             }
         }
 
-        public bool IsBaseAnalyzer { get { return decoder.inputs[0] == "logic"; } }
+        public bool IsBaseAnalyzer { get { return inputs[0] == "logic"; } }
 
         internal SigrokProvider provider;
 
@@ -115,15 +125,7 @@ namespace SigrokDecoderBridge
         { 
             get
             {
-                using (Py.GIL())
-                {
-                    List<string> inputs = new List<string>();
-                    foreach (string input in decoder.inputs)
-                    {
-                        inputs.Add(input);
-                    }
-                    return inputs.ToArray();
-                }
+                return inputs.ToArray();
             }
             
         }
@@ -132,15 +134,7 @@ namespace SigrokDecoderBridge
         {
             get
             {
-                using (Py.GIL())
-                {
-                    List<string> outputs = new List<string>();
-                    foreach (string output in decoder.outputs)
-                    {
-                        outputs.Add(output);
-                    }
-                    return outputs.ToArray();
-                }
+                return outputs.ToArray();
             }
         }
 
@@ -175,9 +169,34 @@ namespace SigrokDecoderBridge
                 decoder.cObj = this.ToPython();
                 decoderObject = decoder;
 
+                InitializeInfo();
                 InitializeCategories();
                 InitializeSignals();
                 InitializeOptions();
+            }
+        }
+
+        private void InitializeInfo()
+        {
+            using (Py.GIL())
+            {
+                id = decoder.id;
+                name = decoder.name;
+                longName = decoder.longname;
+
+                List<string> inputs = new List<string>();
+
+                foreach (string input in decoder.inputs)
+                    inputs.Add(input);
+
+                this.inputs = inputs.ToArray();
+
+                List<string> outputs = new List<string>();
+
+                foreach (string output in decoder.outputs)
+                    outputs.Add(output);
+
+                this.outputs = outputs.ToArray();
             }
         }
 
@@ -380,10 +399,13 @@ namespace SigrokDecoderBridge
             return true;
         }
 
-        public SigrokAnnotation[] ExecuteAnalysis(int SamplingRate, SigrokOptionValue[] SelectedSettings, SigrokSelectedChannel[] SelectedChannels, AnalyzerChannel[] Captures)
+        // Cancelled, it throws OperationCanceledException; until then the decoder sees the samples end (Wait) (F177)
+        public SigrokAnnotation[] ExecuteAnalysis(int SamplingRate, SigrokOptionValue[] SelectedSettings, SigrokSelectedChannel[] SelectedChannels, AnalyzerChannel[] Captures, CancellationToken Cancellation = default)
         {
             using (Py.GIL())
             {
+                cancellation = Cancellation;
+
                 if (SelectedSettings != null && SelectedSettings.Length > 0)
                 {
                     Dictionary<string, PyObject> newSettings = new Dictionary<string, PyObject>();
@@ -492,6 +514,7 @@ namespace SigrokDecoderBridge
                                 {
                                     foreach (var inputVal in inputValues)
                                     {
+                                        cancellation.ThrowIfCancellationRequested();
                                         decoder.decode(inputVal.StartSample, inputVal.EndSample, inputVal.Value);
                                     }
 
@@ -499,6 +522,8 @@ namespace SigrokDecoderBridge
                                 break;
                         }
                     }
+
+                    cancellation.ThrowIfCancellationRequested();
 
                     GenerateOutputs();
 
@@ -722,8 +747,12 @@ namespace SigrokDecoderBridge
             channels?.Clear();
             settings?.Clear();
             registeredOutputs?.Clear();
-            decoderObject.Dispose();
-            thisModule.Dispose();
+
+            using (Py.GIL())
+            {
+                decoderObject.Dispose();
+                thisModule.Dispose();
+            }
         }
 
         #region Bridge functions
@@ -736,6 +765,9 @@ namespace SigrokDecoderBridge
 
         public PyTuple? Wait(dynamic? conditions)
         {
+            // Cancelled: the decoder is told the samples have ended, and ends too (F177)
+            if (cancellation.IsCancellationRequested)
+                return null;
 
             List<WaitCondition> cnd = new List<WaitCondition>();
 
@@ -793,7 +825,7 @@ namespace SigrokDecoderBridge
                 {
                     currentSample++;
 
-                    if (currentSample >= sampleCount)
+                    if (currentSample >= sampleCount || cancellation.IsCancellationRequested)
                         return null;
 
                     foreach (var condition in cnd)

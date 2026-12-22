@@ -285,6 +285,24 @@ namespace SharedDriver
             return (int)Math.Round(lag / samplePeriod + 0.5, MidpointRounding.AwayFromZero);
         }
 
+        //The fewest post-trigger samples this capture can have: the limits' own, or more if its window is moved by the trigger's
+        //lag (ComposeRequest), which must leave the device at least one to take. Below that the subtraction wrapped, and stock
+        //firmware took some 4.3e9 samples (F39)
+        public int GetMinPostSamples(CaptureSession session)
+        {
+            int[] numChan = session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
+
+            if (session.History)
+                return GetHistoryLimits(numChan).MinPostSamples;
+
+            int minimum = GetLimits(numChan).MinPostSamples;
+
+            if ((session.TriggerType != TriggerType.Complex && session.TriggerType != TriggerType.Fast) || FindsTrigger(session))
+                return minimum;
+
+            return Math.Max(minimum, TriggerLagSamples(session.TriggerType, session.Frequency) + 1);
+        }
+
         //Whether the device is asked to find this capture's trigger in its samples (I21): with the extensions at protocol 4 or
         //later, for an Edge, Complex or Fast trigger without bursts (the firmware refuses the flag with bursts or Blast), whose
         //channels are in the samples: the capture mode's 8, 16 or 24 channels from the first, which leaves out the external
@@ -1192,7 +1210,7 @@ namespace SharedDriver
                     // without bursts expects no stamps, and works
                     session.LoopCount != 0 ||
                     session.PreTriggerSamples < captureLimits.MinPreSamples ||
-                    session.PostTriggerSamples < captureLimits.MinPostSamples ||
+                    session.PostTriggerSamples < GetMinPostSamples(session) ||
                     session.PreTriggerSamples > captureLimits.MaxPreSamples ||
                     session.PostTriggerSamples > captureLimits.MaxPostSamples ||
                     requestedSamples > captureLimits.MaxTotalSamples ||

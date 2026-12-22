@@ -18,8 +18,8 @@ building only (step 33); then Bob's choices on what was left: F64 fixed with pro
 8-byte burst stamps, run on board 1, and the stock chain's occasional 2-sample slave offset
 explained (step 34). Chained Breadbox captures are now taken as history captures whenever
 their settings allow, which removes it (step 35). Phase 5, what upstream's issues and
-its 6.5 beta showed was worth doing here (U1-U11), is done as well. Left: F12 and F177, and
-parts of a few others (Appendix A).
+its 6.5 beta showed was worth doing here (U1-U11), is done as well. Left: F12, and parts of a
+few others (Appendix A).
 Decisions 1-4 and 6 are answered (see "Decisions for Bob"); Decision 5 is decided in part
 (fix here; reporting upstream is open). I8 is closed with no change (step 13; Bob agreed,
 2026-12-19).
@@ -32,7 +32,7 @@ whole codebase found; and plans the work.
 
 ## Status
 
-What is left of the code review's 200 findings (Appendix A), as of 2026-12-20. Each finding's
+What is left of the code review's 200 findings (Appendix A), as of 2026-12-21. Each finding's
 notes in Appendix A give the detail; the steps named are Phase 1's "Progress" steps. Where the
 plan as a whole stands is in the paragraph at the top of this document.
 
@@ -42,8 +42,6 @@ plan as a whole stands is in the paragraph at the top of this document.
   register. A fix needs the SDK's CYW43 driver changed, or the capture state machines moved
   off PIO1, where PIO0's trigger programs leave them no room; and a Pico W to try it on.
   Left, Bob's choice (step 34).
-- **F177** (GUI decoders): sigrok decoding runs on the GUI's thread. Moving it off is a design
-  change (Python's lock, overlapping runs). Left, Bob's choice (step 34).
 - **Closed with no change:** F19, the floating inputs (I8; Bob agreed, step 13); F76, a
   comment's wrapping, by a rule this repository's fallback mode does not apply (step 19).
 
@@ -53,9 +51,6 @@ plan as a whole stands is in the paragraph at the top of this document.
   transport, and refusing the other transport during a capture, are left (Bob, step 34).
 - **F35:** left: the stamp-count condition (the stock hosts expect it), the WS2812's bit timing
   with interrupts on, and getPowerStatus's 100 ms with interrupts off (no Pico W to try it on).
-- **F39:** our firmware refuses a post-trigger count that the lag offset wraps, but the driver
-  does not check post > offset first: with our firmware the capture fails with a hardware
-  error rather than BadParams, and with stock firmware the original bug remains.
 - **F63:** StopCapture reports a failed reopen; no caller acts on it.
 - **F65:** left: MinFrequency (right for history and blast captures; Bob, step 34) and the
   GUI's '0Hz' for a chained device's blast rate.
@@ -3012,6 +3007,15 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Firmware part fixed, 2026-12-19* (Phase 1, "Progress", step 4): the wrapped request is now
   refused. The driver's check (post > offset) is not done.
 
+  *Driver part fixed, 2026-12-21:* `GetMinPostSamples` gives the fewest post-trigger samples a
+  capture can have, the trigger's lag plus one where the driver moves the window, and
+  `ValidateSettings` refuses fewer with BadParams, so stock firmware is never sent the wrapped
+  request. CLCapture says so in words, with the number. The GUI and TerminalCapture show their
+  usual message for bad parameters, which does not give the number. On board 1
+  (`%TEMP%\la-f177\f39`), Complex and Fast at 200, 100 and 10 MS/s, with the stock protocol and
+  the extensions, pattern in the samples and not: one below the minimum refused, the minimum
+  captured, 48 of 48. Not run on stock firmware.
+
 - **F40** (bug; cross-checked; also first review #11)
   `Software/LogicAnalyzer/SharedDriver/LogicAnalyzerDriver.cs:393`
 
@@ -4901,6 +4905,23 @@ Numbered F1-F200, grouped by area, bugs before nits.
   design change.
 
   *Left, Bob's choice, 2026-12-20* (Phase 1, "Progress", step 34).
+
+  *Fixed 2026-12-21* (Bob asked for it). `SigrokDecoderManager` decodes on a thread of its own:
+  - **Python's lock:** the GUI's thread gives it up once Python has started, and never waits for
+    it again: what the GUI shows of a decoder is read from Python once, when it is loaded.
+  - **Overlapping runs:** one at a time. Each has its own list of channels and option values. A
+    change to the capture, a channel or an option cancels the one that runs, which sees its
+    samples end; its result is dropped, and the next starts after the usual 2 s.
+  - **Closing the window** ends the decoding first, then Python.
+  - "Decoding..." shows under the decoders meanwhile, as the annotations on screen are still
+    the previous ones.
+  - **Checked** with the window run headless (`%TEMP%\la-f177\ui`), z80 and i2c with eeprom24xx
+    on 67,920 samples: the GUI's thread stalled for 19 ms at most, 1,598 ms before; the same
+    71,857 annotations as before; the capture changed, a decoder removed and the window closed
+    while decoding; all 133 decoders added while another thread held Python's lock. Then Phase
+    5's whole GUI test on boards 1 and 2. Not checked: a real desktop window, and Python other
+    than 3.13.
+  - Decoding is no faster: the allocations per sample are as they were.
 
 - **F178** (bug)
   `Software/LogicAnalyzer/LogicAnalyzer/SigrokDecoderBridge/SigrokDecoderBase.cs:437`

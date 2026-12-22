@@ -13,6 +13,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace LogicAnalyzer.Controls;
 
@@ -32,6 +33,11 @@ public partial class SigrokDecoderManager : UserControl
     int optCount = 0;
 
     Timer? decodeTimer;
+
+    // The decoding that is running, if any, on a thread of its own, and what cancels it. Only the UI thread uses these (F177)
+    Task<Dictionary<string, SigrokAnnotation[]>?>? decodingRun;
+    CancellationTokenSource? decodingCancellation;
+    bool decodeAgain;
 
     public AnalyzerChannel[]? Channels
     {
@@ -257,6 +263,9 @@ public partial class SigrokDecoderManager : UserControl
         if(_provider == null)
             return;
 
+        // What is being decoded has changed
+        decodingCancellation?.Cancel();
+
         if (decodeTimer == null)
         {
             decodeTimer = new Timer((o) =>
@@ -274,17 +283,67 @@ public partial class SigrokDecoderManager : UserControl
         }
     }
 
-    private void ExecuteDecoding()
+    // Decodes on a thread of its own, so that the window stays usable (F177)
+    private async void ExecuteDecoding()
     {
         if (_provider == null)
             return;
 
+        // The provider decodes one thing at a time: this waits until the one before has ended
+        if (decodingRun != null)
+        {
+            decodingCancellation?.Cancel();
+            decodeAgain = true;
+            return;
+        }
+
+        var provider = _provider;
         var tree = GenerateDecodingTree();
+
+        // Channels of the run's own: an edit of the capture gives the session's channels other samples
+        int rate = sampleRate;
+        var runChannels = channels?.Select(c => new AnalyzerChannel { ChannelNumber = c.ChannelNumber, ChannelName = c.ChannelName, Samples = c.Samples }).ToArray();
 
         // Decoder errors are collected per decoder and shown, instead of silently stopping the decoding (F170)
         var errors = new List<string>();
 
-        var decoding = _provider.Execute(sampleRate, Channels, tree, errors);
+        Dictionary<string, SigrokAnnotation[]>? decoding = null;
+        bool cancelled;
+
+        using (var cancellation = new CancellationTokenSource())
+        {
+            decodingCancellation = cancellation;
+            decodingRun = Task.Factory.StartNew(() => provider.Execute(rate, runChannels, tree, errors, cancellation.Token),
+                                                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            txtDecoding.IsVisible = true;
+
+            try
+            {
+                decoding = await decodingRun;
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                errors.Add(ex.Message);
+            }
+
+            // Also if it finished before it saw that it was cancelled: its result is out of date
+            cancelled = cancellation.IsCancellationRequested;
+            decodingCancellation = null;
+            decodingRun = null;
+            txtDecoding.IsVisible = false;
+        }
+
+        // Otherwise EnqueueDecoding, which cancelled it, has set the timer for the next
+        if (decodeAgain)
+        {
+            decodeAgain = false;
+            ExecuteDecoding();
+            return;
+        }
+
+        if (cancelled)
+            return;
 
         if (errors.Count > 0)
         {
@@ -325,6 +384,24 @@ public partial class SigrokDecoderManager : UserControl
         }
     }
 
+    // Ends decoding for good, so that Python can be shut down. False if the decoding that runs has not ended in time: it holds
+    // Python's lock, and Python cannot be shut down (F177)
+    public bool StopDecoding(int TimeoutMs)
+    {
+        _provider = null;
+        decodeTimer?.Dispose();
+        decodingCancellation?.Cancel();
+
+        try
+        {
+            return decodingRun?.Wait(TimeoutMs) ?? true;
+        }
+        catch (AggregateException)
+        {
+            return true;
+        }
+    }
+
     private SigrokDecodingTree GenerateDecodingTree()
     {
         var tree = new SigrokDecodingTree();
@@ -336,7 +413,7 @@ public partial class SigrokDecoderManager : UserControl
             if(opt.Decoder == null)
                 continue;
 
-            var branch = new SigrokDecodingBranch() { Name = opt.OptionsName, Decoder = opt.Decoder, Channels = opt.SelectedChannels.Where(c => c.CaptureIndex != -1).ToArray(), Options = opt.Values.ToArray() };
+            var branch = new SigrokDecodingBranch() { Name = opt.OptionsName, Decoder = opt.Decoder, Channels = opt.SelectedChannels.Where(c => c.CaptureIndex != -1).ToArray(), Options = CopyValues(opt) };
 
             tree.Branches.Add(branch);
 
@@ -344,6 +421,12 @@ public partial class SigrokDecoderManager : UserControl
         }
 
         return tree;
+    }
+
+    // The option controls change the panel's own values, perhaps while they are being decoded with (F177)
+    private static SigrokOptionValue[] CopyValues(SigrokDecoderOptions opt)
+    {
+        return opt.Values.Select(v => new SigrokOptionValue { OptionIndex = v.OptionIndex, Value = v.Value }).ToArray();
     }
 
     private void PopulateBranch(SigrokDecoderOptions opt, SigrokDecodingBranch branch)
@@ -357,7 +440,7 @@ public partial class SigrokDecoderManager : UserControl
 
             // Channels mapped to '<- None ->' (capture index -1) are dropped, as for a root decoder: kept, the decoder read
             // Captures[-1]
-            var childBranch = new SigrokDecodingBranch() { Name = child.OptionsName, Decoder = child.Decoder, Channels = child.SelectedChannels.Where(c => c.CaptureIndex != -1).ToArray(), Options = child.Values.ToArray() };
+            var childBranch = new SigrokDecodingBranch() { Name = child.OptionsName, Decoder = child.Decoder, Channels = child.SelectedChannels.Where(c => c.CaptureIndex != -1).ToArray(), Options = CopyValues(child) };
 
             branch.Children.Add(childBranch);
 

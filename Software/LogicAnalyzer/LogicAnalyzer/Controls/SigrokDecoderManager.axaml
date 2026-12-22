@@ -7,7 +7,7 @@
              xmlns:sigrok="clr-namespace:SigrokDecoderBridge"
              mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="450"
              x:Class="LogicAnalyzer.Controls.SigrokDecoderManager">
-  <Grid RowDefinitions="32,*,4,*">
+  <Grid RowDefinitions="32,*,4,*,Auto">
     <TextBox HorizontalAlignment="Stretch" VerticalAlignment="Stretch" TextAlignment="Left" Margin="5" Background="#30ffffff" Name="txtFilter" TextChanged="TxtFilter_TextChanged">
       
       <TextBox.InnerLeftContent>
@@ -38,5 +38,6 @@
 
       </StackPanel>
     </ScrollViewer>
+    <TextBlock Name="txtDecoding" Grid.Row="4" Margin="5" IsVisible="False">Decoding...</TextBlock>
   </Grid>
 </UserControl>

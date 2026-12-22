@@ -57,6 +57,9 @@ namespace SigrokDecoderBridge
 
         static bool initialized = false;
 
+        // The UI thread's Python state while it does not hold Python's lock (F177)
+        static IntPtr threadState;
+
         public static bool EnsureInitialized()
         {
             if (!initialized)
@@ -140,6 +143,10 @@ namespace SigrokDecoderBridge
                     // Ahead of the decoders folder, so a stale sigrokdecode.py left there by an older version is not used (F167)
                     sys.path.insert(0, DataPath);
 
+                    // Initialize leaves this thread, the UI's, holding Python's lock (the GIL), and a decoding on another thread
+                    // would wait for it for ever. From here on every use of Python takes it, with Py.GIL() (F177)
+                    threadState = PythonEngine.BeginAllowThreads();
+
                     initialized = true;
 
                     Log($"Python initialization completed.");
@@ -170,11 +177,14 @@ namespace SigrokDecoderBridge
             catch { }
         }
 
+        // On the thread that called EnsureInitialized, and with no decoding running, which would hold Python's lock
         public static void EnsureDestroyed()
         {
             if (!initialized)
                 return;
 
+            initialized = false;
+            PythonEngine.EndAllowThreads(threadState);
             PythonEngine.Shutdown();
         }
 
