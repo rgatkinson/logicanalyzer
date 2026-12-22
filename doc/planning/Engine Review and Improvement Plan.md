@@ -81,15 +81,16 @@ the program, because there is no board or set-up here to run them on:
 - **Other boards:** F10 (RP2040-Zero), F30 (builds without turbo); the legacy firmware and the
   PiMoroni PSRAM code, F192-F200.
 - **The driver:** F17 (a SysTick wrap during a burst stamp), F43 and F61.
-- **TerminalCapture:** F92-F111. Its `capture` command has since been run once (Phase 5), its
-  screens never.
+- **TerminalCapture:** F92-F111. Its `capture` command has since been run once (Phase 5); of
+  its screens, only the unsaved-capture question (F109's note) and the configuration wizard's
+  edge and blast paths (F96's note).
 - **The GUI:** F112-F165, except F146 (its build target, seen copying the decoders), F160 (by
   F51) and F162 (its settings binder, tried in a throwaway test). Phase 5 has since run the
   program on boards 1 and 2, but without a window and for its own changes: these fixes were
   not tried one by one.
 - **The decoder support:** F166-F182, on the same terms: in Phase 5 the decoders loaded and
   drew their results in the GUI, on Python 3.13 only.
-- **Publishing:** F81, F190 and F191 (the scripts parsed, not run).
+- **Publishing:** no longer here: F81, F190 and F191 have since been run (their notes).
 
 ### Found since the review, not fixed
 
@@ -105,16 +106,12 @@ Noticed by the agents that fixed the findings (steps 33 and 34):
 - **SDL parser:** an unescaped `;` inside a string still splits the token; two unused regex
   fields.
 - **TerminalCapture:** Configure has no `_isCapturing` guard (the capture dialog is modal, so
-  it cannot be reached); a new capture replaces an unsaved one without asking; `_captured` is
-  never read; CaptureDialog leaks its driver if StartCapture throws rather than returns an
-  error; the wizard does not check pre + post × bursts against the device's total, so the
-  driver's BadParams is what the user sees; reconfiguring drops `History` and any other
-  session field the wizard does not know.
-- **Publish scripts:** the software script prints the literal text `.FullName`, does not stop
-  when `Compress-Archive` fails, and has non-ASCII text with no BOM (fragile in Windows
-  PowerShell 5.1); the firmware script edits the tracked `LogicAnalyzer_Build_Settings.cmake`
-  for good, changes `PATH`, `PICO_SDK_PATH` and `PICO_TOOLCHAIN_PATH` in the caller's session,
-  and reports, then ignores, a missing build folder.
+  it cannot be reached); `_captured` is never read; CaptureDialog leaks its driver if
+  StartCapture throws rather than returns an error; the wizard does not check pre + post ×
+  bursts against the device's total, so the driver's BadParams is what the user sees;
+  reconfiguring drops `History` and any other session field the wizard does not know. (A new
+  capture replacing an unsaved one without asking: fixed 2026-12-21, F109's note.)
+- **Publish scripts:** the faults listed here were fixed 2026-12-21: F81's and F191's notes.
 
 ### Other open work
 
@@ -3624,6 +3621,18 @@ Numbered F1-F200, grouped by area, bugs before nits.
   parameter is optional, paths are relative to `$PSScriptRoot`, and a failed configure or
   build, or a missing .uf2, exits 1. The script was parsed, not run.
 
+  *More, 2026-12-21:* the script no longer edits `LogicAnalyzer_Build_Settings.cmake`: it
+  gives CMake each board and turbo mode on the command line, and that file sets them only when
+  they are not given. It builds in a folder of its own, `build\publish`, because CMake
+  remembers those values (and the script used to wipe all of `build`, the Visual Studio
+  project's output included). It puts the caller's `PATH`, `PICO_SDK_PATH`,
+  `PICO_TOOLCHAIN_PATH` and folder back however it ends, and stops with exit code 1 if the
+  build folder cannot be made or an image cannot be zipped; before, such an image was deleted.
+  *Run* on scratch copies in PowerShell 7 and 5.1, with stand-ins for the VS Code extension's
+  tools (GCC 15.3, not its 13.2; the WiFi libraries of step 33): 8 zips each, the same images
+  from both shells, the right board in each; a compile error, missing tools and a locked image
+  each exit 1. Not run with the extension's own tools, and the images were not put on a board.
+
 ### Firmware V2: WiFi (Pico W builds only)
 
 - **F82** (bug; security)
@@ -3838,6 +3847,13 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): blast
   forces pre-trigger samples to 0 and the rate to the blast rate.
 
+  *Corrected 2026-12-21:* a blast rate still could not be chosen: the wizard's question took
+  "Ok" for "Cancel" (the cause is in F109's note). "Cancel" is now its default button. *Run*
+  on Terminal.Gui's fake screen with board 1's limits: "Ok" gives a Blast configuration at
+  400 MHz with no pre-trigger samples, "Cancel" and Esc stay on the page, and going Back to
+  10 MHz gives an Edge one (F97). `TerminalCapture capture` took that blast configuration on
+  board 1. Not run: turning blast mode on by its checkbox at a normal rate.
+
 - **F97** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/BasicParametersStep.cs:194`
 
@@ -3850,7 +3866,7 @@ Numbered F1-F200, grouped by area, bugs before nits.
   Blast and fails with BadParams.
 
   *Fixed 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 33): a rate that
-  is not blast-only re-enables the trigger types.
+  is not blast-only re-enables the trigger types. *Run 2026-12-21* (F96's note).
 
 - **F98** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/ConfigurationWizard.cs:86`
@@ -3999,6 +4015,13 @@ Numbered F1-F200, grouped by area, bugs before nits.
 
   *Finished 2026-12-20 by an agent, built but not run* (Phase 1, "Progress", step 34): New,
   Open and Configure now ask before discarding an unsaved capture, as quitting does.
+
+  *Corrected 2026-12-21:* Start Capture asks too. And the question never worked: Terminal.Gui
+  2.0.0's `MessageBox.Query` returns -1, not the button's number, for the default button, so
+  "Quit", "Open" and the rest were taken for "Cancel", and the program could not be left
+  without saving. "Cancel" is now the default button, whose -1 means the same. *Run* without a
+  terminal, on Terminal.Gui's fake screen: each answer to Start Capture and to Quit, by
+  keyboard; New, Open and Configure, which share the question, were not.
 
 - **F110** (bug)
   `Software/LogicAnalyzer/TerminalCapture/SettingsWizard/ConfigurationWizard.cs:91`
@@ -5108,6 +5131,9 @@ Numbered F1-F200, grouped by area, bugs before nits.
   *Fixed 2026-12-20 by an agent, parsed but not run* (Phase 1, "Progress", step 33): the merge
   keeps the first copy of each file, the GUI's first.
 
+  *Run 2026-12-21* (F191's note): the 7 merged zips hold the GUI's Microsoft.CodeAnalysis.dll.
+  The GUI was not started from one.
+
 - **F191** (bug)
   `Software/LogicAnalyzer/publish.ps1:11`
 
@@ -5120,6 +5146,12 @@ Numbered F1-F200, grouped by area, bugs before nits.
   packages are produced.
 
   *Fixed 2026-12-20 by an agent, parsed but not run* (Phase 1, "Progress", step 33).
+
+  *More, 2026-12-21:* a failed `Compress-Archive` stops the script with exit code 1, the
+  message that printed `.FullName` gives the folder, and the file has a BOM, for Windows
+  PowerShell 5.1. *Run* in full on a scratch copy in PowerShell 7: 21 zips, none damaged, the
+  Linux and macOS programs marked executable. In 5.1 it was run only with a stand-in for
+  `dotnet`.
 
 ### Legacy firmware and unbuilt files
 

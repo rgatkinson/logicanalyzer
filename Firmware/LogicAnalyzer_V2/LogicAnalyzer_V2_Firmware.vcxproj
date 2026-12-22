@@ -20,7 +20,8 @@
     %USERPROFILE%\.pico-sdk\cmake\pico-vscode.cmake when it exists, and publish.ps1 and
     .vscode\settings.json use that folder. This project does not.
   - Board and turbo mode: whatever LogicAnalyzer_Build_Settings.cmake says (BOARD_TYPE,
-    TURBO_MODE). publish.ps1 builds every board by rewriting that file; this project does not.
+    TURBO_MODE). publish.ps1 builds every board, giving CMake each one's settings instead, in a
+    build folder of its own (build\publish).
   - Release builds the configuration publish.ps1 builds, with the tools above. Debug turns on the
     firmware's own DEBUG_BUILD switch (the one LogicAnalyzer_Build_Settings.cmake describes as
     "Uncomment to be able to debug the build") and asks for a CMake Debug build. CMakeLists.txt

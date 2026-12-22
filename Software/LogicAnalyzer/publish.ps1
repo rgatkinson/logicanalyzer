@@ -1,4 +1,4 @@
-param (
+﻿param (
     [Parameter(Mandatory=$true)]
     [string]$packageVersion
 )
@@ -108,7 +108,10 @@ foreach($projectName in $projectNames)
             wsl -e bash -c "cd '$wslPath' && chmod +x '$projectName' && zip -r '$wslZipPath' ."
             if ($LASTEXITCODE -ne 0) { throw "Packaging $zipPath failed (exit code $LASTEXITCODE)" }
         } else {
-            Compress-Archive -Path "$($subDir.FullName)\*" -DestinationPath $zipPath
+            # Stop here too. It takes both: some of its errors stop a script only with -ErrorAction Stop, and in
+            # Windows PowerShell others only inside a try.
+            try { Compress-Archive -Path "$($subDir.FullName)\*" -DestinationPath $zipPath -ErrorAction Stop }
+            catch { throw "Packaging $zipPath failed: $_" }
         }
     }
 
@@ -120,7 +123,7 @@ foreach ($subDir in $mergedSubDirs) {
     $architecture = $subDir.Name
     $zipPath = "$packagesDir\$mergedName-$architecture.zip"
 
-    Write-Host "Empaquetando $subDir.FullName en $zipPath"
+    Write-Host "Empaquetando $($subDir.FullName) en $zipPath"
 
     # Eliminar el archivo ZIP si ya existe
     if (Test-Path $zipPath) {
@@ -139,7 +142,8 @@ foreach ($subDir in $mergedSubDirs) {
         if ($LASTEXITCODE -ne 0) { throw "Packaging $zipPath failed (exit code $LASTEXITCODE)" }
 
     } else {
-        Compress-Archive -Path "$($subDir.FullName)\*" -DestinationPath $zipPath
+        try { Compress-Archive -Path "$($subDir.FullName)\*" -DestinationPath $zipPath -ErrorAction Stop }
+        catch { throw "Packaging $zipPath failed: $_" }
     }
 }
 

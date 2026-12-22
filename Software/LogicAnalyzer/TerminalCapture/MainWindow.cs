@@ -77,16 +77,18 @@ namespace TerminalCapture
             // Esc and Quit both close the window: confirm first when a capture has not been saved (F109)
             Closing += (s, e) =>
             {
-                if (_unsaved && MessageBox.Query(50, 10, "Unsaved capture", "\nThe capture has not been saved. Quit anyway?", "Quit", "Cancel") != 0)
+                if (!ConfirmDiscard("Quit"))
                     e.Cancel = true;
             };
         }
 
-        // New, Open and Configure replace the session, and with it a capture not yet saved: ask first, as quitting does
+        // New, Open, Configure and Start Capture replace a capture not yet saved: ask first, as quitting does
         // (F109). False when the user keeps the capture (Cancel or Esc)
         private bool ConfirmDiscard(string action)
         {
-            return !_unsaved || MessageBox.Query(50, 10, "Unsaved capture", $"\nThe capture has not been saved. {action} anyway?", action, "Cancel") == 0;
+            // Cancel is the default button (the 1): Terminal.Gui 2.0.0 returns -1 for the default one, whichever it is, so with
+            // the first as the default its answer looked like Cancel
+            return !_unsaved || MessageBox.Query(50, 10, "Unsaved capture", $"\nThe capture has not been saved. {action} anyway?", 1, true, action, "Cancel") == 0;
         }
 
         private void SaveSettings()
@@ -271,6 +273,9 @@ namespace TerminalCapture
                 MessageBox.ErrorQuery(50, 10, "Error", "\nNo capture settings are available.", "Ok");
                 return;
             }
+
+            if (!ConfirmDiscard("Capture"))
+                return;
 
             using var dialog = new Dialogs.DeviceSelectorDialog();
             Application.Run(dialog);

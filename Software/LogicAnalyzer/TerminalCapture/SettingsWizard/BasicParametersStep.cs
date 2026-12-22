@@ -119,7 +119,8 @@ namespace TerminalCapture.SettingsWizard
 
                 if (_sampleRateValue > _info.MaxFrequency)
                 {
-                    var result = MessageBox.Query("Blast mode", "Requested speed can only be achieved in blast mode, are you sure you want to use it?", "Ok", "Cancel");
+                    // Cancel is the default button (the 1), or Ok would return -1: see MainWindow.ConfirmDiscard
+                    var result = MessageBox.Query("Blast mode", "Requested speed can only be achieved in blast mode, are you sure you want to use it?", 1, "Ok", "Cancel");
 
                     if (result != 0)
                     {
