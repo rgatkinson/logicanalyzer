@@ -124,6 +124,8 @@ Noticed by the agents that fixed the findings (steps 33 and 34):
 ### Other open work
 
 - Phase 5 (U1-U11) is done; its section lists what could not be checked here.
+- `la_harness.py`'s signal soak failing a good capture now and then (1 in 3,000): no longer an
+  open item, as version 6 of the test signal's sketch fixes it (Phase 5, "The cause").
 - This repository's builds use files from the Breadbox repository (Phase 1, "Progress", after
   step 35): no longer an open item, as Bob allows it since 2026-12-21.
 - Boards 3-5 are not yet chained.
@@ -2303,7 +2305,34 @@ except that every decoder was loaded in Python 3.13. Bob, the same day: do them 
     end), the old step missed 36, 28 of them in the 8-channel blast at 400 MS/s; the new, none.
   - **The soak again:** 390 of 390, none suspect, the largest shift 0.16 samples in any case.
   - **For the earlier soaks,** which used 500 ns (Phase 1, step 17, among them): a pass was
-    slightly weaker evidence than it seemed that no sample was lost. They were not run again.
+    slightly weaker evidence than it seemed that no sample was lost.
+  - **3,000 captures, 2026-12-21** (board 1, protocol 8, the new step): 2,999 passed, in 18.8
+    minutes, with no hang; 1 failed, and 2 were kept as suspect. None of the three lost a sample.
+    - Each has one sudden, lasting shift of its edges: -1.34 samples in a 16-channel blast at
+      400 MS/s (the failure), +0.67 in an 8-channel one, and -0.67 in a 24-channel Edge capture
+      at 200 MS/s. A lost sample would be -1 at any rate.
+    - In the Teensy's CPU cycles of 1.67 ns they are -2.01, +1.00 and -2.00. So it is the test
+      signal that moves, by whole cycles (see "The cause", below).
+    - The shifts over 0.6 seen in earlier soaks (step 17) may be the same: not checked.
+    - Every other case stayed within 0.33 samples.
+  - **The cause, and its fix, 2026-12-21** (`tools/teensy_signal` version 6): the loop that waited
+    for each step's time left up to 3 cycles late, by an amount that depended on the step before.
+    So one small stall moved every later edge for good.
+    - `waitUntil` now stops polling early and spends exactly the cycles left, so a stall no longer
+      carries over. It is used for `counter`, `gray` and `toggle` steps of 120 cycles (200 ns) or
+      more, and for `clock` half periods of 72 cycles or more (up to 4.17 MHz, so Breadbox's CLK
+      too). Shorter ones, and `pulses`, still poll as before.
+    - **Timed by the Teensy itself,** in a scratch copy: in two 5 s runs at the soak's step,
+      19,543,966 of 19,543,969 steps came equally late; the other 3 were 1 or 2 cycles later, and
+      the timing went back each time.
+    - **The step's work is less, too:** each step looked up the bits of the old value as well as the
+      new, which left a 50 ns step no time to spare; a first build of version 6 took 31 cycles
+      for its 30. The old bits are now kept. `gray` keeps up down to 40 ns in a scratch copy
+      with no lower limit; `MIN_STEP_NS` is still 50.
+    - **3,000 captures again,** with version 6 (board 1): 3,000 of 3,000 passed, none suspect, in
+      19.2 minutes; the largest shift was 0.16 samples. With 3 shifts expected in as many
+      captures before, none would come up by chance about 1 time in 20: the timing above is the
+      stronger evidence.
 - **The GUI,** run without a window (Avalonia's headless platform) by a scratch program,
   `%TEMP%\la-gui`: the decoders load; U5, U7, U8 and U9; bursts with the option on and off;
   boards 1 and 2 chained. All pass.
@@ -2319,6 +2348,19 @@ in Debug and Release; and the harness's 65 unit tests pass.
 is not installed here; U11's report of an A3 or A4; mcp230xx on a signal;
 the changed firmware on anything but a Pico 2; in the GUI, a real desktop window, the file
 dialogs, the lost-samples note and deleting a profile; and TerminalCapture's own screens.
+
+**Added, 2026-12-21: the Z80 decoder extended** (Bob). sigrok's `z80` decoder, already here, gave
+every documented opcode right, but lost its place after HALT and on an NMI. It now:
+- shows interrupts and where they go (NMI, IM 0, 1 and 2), and the fetches of a halted CPU as such;
+- decodes the undocumented opcodes it refused (570 forms), and no longer loses the instruction
+  after `EX (SP),HL`;
+- with two new optional channels, CLK and /BUSAK, shows machine cycles, T-states and wait states.
+  /WAIT is not needed: the strobes show the waits.
+
+`tools/test_z80_decoder.py` checks it against Breadbox's Z80Explorer goldens and the T-states in
+zmac's listings; it is skipped where there is no Breadbox repository. The GUI's Python bridge gives
+the same output as the test's stand-in for it, on three traces. Not checked: a capture of a real
+Z80 or of Breadbox, and instructions cut short by /RESET.
 
 ## Decisions for Bob
 

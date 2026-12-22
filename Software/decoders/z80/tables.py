@@ -282,7 +282,7 @@ main_instructions = {
     0xE0: (0, 0, 2, 0, False, 'RET PO'),
     0xE1: (0, 0, 2, 0, False, 'POP HL'),
     0xE2: (0, 2, 0, 0, False, 'JP PO,{i:04H}h'),
-    0xE3: (0, 0, 2, 2, False, 'EX (SP),HL'),
+    0xE3: (0, 0, 2,-2, False, 'EX (SP),HL'),
     0xE4: (0, 2, 0,-2, False, 'CALL PO,{i:04H}h'),
     0xE5: (0, 0, 0,-2, False, 'PUSH HL'),
     0xE6: (0, 1, 0, 0, False, 'AND {i:02H}h'),
@@ -785,7 +785,7 @@ index_instructions = {
 
     0xE1: (0, 0, 2, 0, False, 'POP {r}'),
 
-    0xE3: (0, 0, 2, 2, False, 'EX (SP),{r}'),
+    0xE3: (0, 0, 2,-2, False, 'EX (SP),{r}'),
 
     0xE5: (0, 0, 0,-2, False, 'PUSH {r}'),
 

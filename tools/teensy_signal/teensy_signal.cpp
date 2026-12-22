@@ -59,14 +59,21 @@
 //                            <d1>, <d2> and <d3> counts after CH1 (each less than 2 x <half>).
 //                            Then all 24 bits are low. For the walking sample grid (plan, I15)
 // Times are rounded to whole CPU cycles (1/F_CPU). A step shorter than MIN_STEP_NS is refused:
-// the loop cannot keep up.
+// the loop cannot keep up. In counter, gray and toggle runs with a step of EXACT_STEP_CYCLES or
+// more, and clock runs with a half period of EXACT_HALF_CYCLES or more, every step comes the same
+// number of CPU cycles after its time (see waitUntil); in a faster one, and in pulses, up to 3
+// cycles more or less, in a pattern that can change during the run.
 
 #include <Arduino.h>
 
-static const char* VERSION = "5";      // 2: the clock command; 3: the phase command; 4: bits 20-23 copied to pins 6-9;
-                                        // 5: the bits of a step looked up, not computed (4's steps were too slow)
+static const char* VERSION = "6";      // 2: the clock command; 3: the phase command; 4: bits 20-23 copied to pins 6-9;
+                                        // 5: the bits of a step looked up, not computed (4's steps were too slow);
+                                        // 6: steps on the exact cycle (waitUntil)
 static const uint32_t MAX_RUN_MS = 5000;
 static const uint32_t MIN_STEP_NS = 50;
+// The shortest step, and the shortest half period of a clock, with time in it for waitUntil<true>
+static const uint32_t EXACT_STEP_CYCLES = 120;  // 200 ns; 72 was too short
+static const uint32_t EXACT_HALF_CYCLES = 72;   // 120 ns; Breadbox's 4 MHz CLK has 75
 
 static const uint32_t SIGNAL_BITS_MASK = 0xFFFFFFu;
 
@@ -133,6 +140,87 @@ static inline uint32_t nsToCycles(uint32_t ns)
     return (uint32_t)(((uint64_t)ns * F_CPU + 500000000u) / 1000000000u);
 }
 
+// Waits for a time on the cycle counter. A loop that only polls the counter (EXACT false) leaves at the
+// first poll after that time, 0 to 3 cycles late, and by how much depends on when the loop was entered,
+// and so on the step before. Nothing puts that right: one stall of a cycle or two, and all later steps
+// come that much earlier or later, which looked like samples lost to a logic analyser (plan, Phase 5, "3,000
+// captures"). EXACT stops polling early, reads the counter, and spends just the cycles that are left, by
+// jumping into a row of one-cycle instructions (each needs the one before it, so no two run together).
+// It must run with ExactTiming in force, and returns a fixed number of cycles after the time.
+template<bool EXACT>
+static inline __attribute__((always_inline)) void waitUntil(uint32_t time)
+{
+    static const uint32_t ROW = 32;             // Instructions in the row
+    static const uint32_t STOP_EARLY = 32;      // More than a poll, reading the counter and the jump take
+
+    if(!EXACT)
+    {
+        while((int32_t)(ARM_DWT_CYCCNT - time) < 0)
+            ;
+
+        return;
+    }
+
+    while((int32_t)(ARM_DWT_CYCCNT - (time - STOP_EARLY)) < 0)
+        ;
+
+    uint32_t left = time - ARM_DWT_CYCCNT;
+
+    // Otherwise it is late already
+    if(left < ROW)
+    {
+        uint32_t skip = (ROW - left) * 2;       // Each instruction is 2 bytes
+        uint32_t count = 0;
+        // The PC reads as 4 bytes on from the add: the first instruction of the row, after the nop. The
+        // row is written out, not made with .rept: the compiler takes the size of an asm from its lines,
+        // and with 64 bytes hidden in one it can jump over it with a branch that does not reach
+#define FOUR_ADDS "adds %[count], #1\n" "adds %[count], #1\n" "adds %[count], #1\n" "adds %[count], #1\n"
+        asm volatile("add pc, %[skip]\n"
+                     "nop\n"
+                     FOUR_ADDS FOUR_ADDS FOUR_ADDS FOUR_ADDS
+                     FOUR_ADDS FOUR_ADDS FOUR_ADDS FOUR_ADDS
+                     : [skip] "+l" (skip), [count] "+l" (count) : : "cc");
+#undef FOUR_ADDS
+    }
+}
+
+// Keeps interrupts off, and with exact set also the CPU's branch target cache: a jump whose target
+// it has takes 5 cycles less than another, so waitUntil<true>'s would not take a fixed time
+class ExactTiming
+{
+public:
+    explicit ExactTiming(bool exact) : _auxiliaryControl(*(volatile uint32_t*)ACTLR_ADDRESS)
+    {
+        __disable_irq();
+
+        if(exact)
+            setAuxiliaryControl(_auxiliaryControl | DISBTACREAD | DISBTACALLOC);
+    }
+
+    ~ExactTiming()
+    {
+        setAuxiliaryControl(_auxiliaryControl);
+        __enable_irq();
+    }
+
+    ExactTiming(const ExactTiming&) = delete;
+    ExactTiming& operator=(const ExactTiming&) = delete;
+
+private:
+    // The Cortex-M7's Auxiliary Control Register, and its bits (Arm's Technical Reference Manual)
+    static constexpr uintptr_t ACTLR_ADDRESS = 0xE000E008u;
+    static const uint32_t DISBTACREAD = 1u << 13;
+    static const uint32_t DISBTACALLOC = 1u << 14;
+
+    static void setAuxiliaryControl(uint32_t value)
+    {
+        *(volatile uint32_t*)ACTLR_ADDRESS = value;
+        asm volatile("dsb\nisb");
+    }
+
+    const uint32_t _auxiliaryControl;
+};
+
 enum StepMode { STEP_COUNTER, STEP_GRAY, STEP_TOGGLE };
 
 // The signal value at step i of a counter or Gray run
@@ -142,40 +230,45 @@ static inline uint32_t stepValue(StepMode mode, uint32_t i)
 }
 
 // Counter, Gray or toggle run, interrupts off; cycle-scheduled from one start, so steps do not drift
-static void runSteps(StepMode mode, uint32_t stepNs, uint32_t ms)
+template<bool EXACT>
+static void runSteps(StepMode mode, uint32_t step, uint32_t ms)
 {
-    uint32_t step = nsToCycles(stepNs);
     uint64_t total = (uint64_t)ms * (F_CPU / 1000);
     uint32_t steps = (uint32_t)(total / step);
 
     setSignal(0);
 
-    __disable_irq();
+    ExactTiming timing(EXACT);
 
     uint32_t next = ARM_DWT_CYCCNT + step;
     uint32_t value = 0;
+    // The bits as they stand, kept from the step before: looking them up again as well left a 50 ns step
+    // (30 cycles) no time to spare, and a build whose loop came out a cycle longer took 31
+    uint32_t now6 = gpio6Bits(0);
+    uint32_t now7 = gpio7Bits(0);
 
     for(uint32_t i = 0; i < steps; i++)
     {
-        uint32_t now = stepValue(mode, value);
-        uint32_t then = stepValue(mode, value + 1);
-        uint32_t toggle6 = mode == STEP_TOGGLE ? GPIO6_MASK : gpio6Bits(now) ^ gpio6Bits(then);
-        uint32_t toggle7 = mode == STEP_TOGGLE ? GPIO7_MASK : gpio7Bits(now) ^ gpio7Bits(then);
         value++;
+        uint32_t then = stepValue(mode, value);
+        uint32_t then6 = gpio6Bits(then);
+        uint32_t then7 = gpio7Bits(then);
+        uint32_t toggle6 = mode == STEP_TOGGLE ? GPIO6_MASK : now6 ^ then6;
+        uint32_t toggle7 = mode == STEP_TOGGLE ? GPIO7_MASK : now7 ^ then7;
+        now6 = then6;
+        now7 = then7;
 
-        while((int32_t)(ARM_DWT_CYCCNT - next) < 0)
-            ;
+        waitUntil<EXACT>(next);
 
         GPIO6_DR_TOGGLE = toggle6;
         GPIO7_DR_TOGGLE = toggle7;
         next += step;
     }
-
-    __enable_irq();
 }
 
 // Clock run, interrupts off: the signal bits in mask toggle together every halfCycles CPU cycles, from low;
 // cycle-scheduled from one start, so the clock does not drift
+template<bool EXACT>
 static void runClock(uint32_t halfCycles, uint32_t ms, uint32_t mask)
 {
     uint64_t total = (uint64_t)ms * (F_CPU / 1000);
@@ -185,21 +278,18 @@ static void runClock(uint32_t halfCycles, uint32_t ms, uint32_t mask)
 
     setSignal(0);
 
-    __disable_irq();
+    ExactTiming timing(EXACT);
 
     uint32_t next = ARM_DWT_CYCCNT + halfCycles;
 
     for(uint32_t i = 0; i < halves; i++)
     {
-        while((int32_t)(ARM_DWT_CYCCNT - next) < 0)
-            ;
+        waitUntil<EXACT>(next);
 
         GPIO6_DR_TOGGLE = toggle6;
         GPIO7_DR_TOGGLE = toggle7;
         next += halfCycles;
     }
-
-    __enable_irq();
 }
 
 static void runPulses(uint32_t n, uint32_t highNs, uint32_t lowNs)
@@ -318,9 +408,15 @@ static void handle(char* line)
                           (unsigned long)ms, (unsigned long)MAX_RUN_MS);
         else
         {
+            uint32_t step = nsToCycles(ns);
             Serial.flush();
-            runSteps(mode, ns, ms);
-            Serial.printf("OK %s %lu cycles per step\n", cmd, (unsigned long)nsToCycles(ns));
+
+            if(step >= EXACT_STEP_CYCLES)
+                runSteps<true>(mode, step, ms);
+            else
+                runSteps<false>(mode, step, ms);
+
+            Serial.printf("OK %s %lu cycles per step\n", cmd, (unsigned long)step);
         }
     }
     else if(!strcmp(cmd, "clock") && a1 && a2)
@@ -336,7 +432,12 @@ static void handle(char* line)
         else
         {
             Serial.flush();
-            runClock(halfCycles, ms, mask);
+
+            if(halfCycles >= EXACT_HALF_CYCLES)
+                runClock<true>(halfCycles, ms, mask);
+            else
+                runClock<false>(halfCycles, ms, mask);
+
             // The clock made: F_CPU / (2 x halfCycles), to a thousandth of a hertz
             uint64_t milliHz = ((uint64_t)F_CPU * 1000ull + halfCycles) / (2ull * halfCycles);
             Serial.printf("OK clock %lu.%03lu Hz, %lu cycles per half period, mask %06lX\n", (unsigned long)(milliHz / 1000),

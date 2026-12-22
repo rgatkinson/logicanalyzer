@@ -1277,9 +1277,11 @@ SIGNAL_JITTER_NS = 10       # How far an edge may lie from its fitted schedule (
 # The largest step allowed in an edge schedule's residuals (see gray_check). A lost sample is a step
 # of one. On board 1 the step statistic of 8-channel blasts at 375-400 MS/s (1,500 edges) reached 0.83
 # in about 1 capture in 150, of either sign and with the overrun flag clear at 375 MS/s: wander in the
-# signal or the timing, not lost samples. That was with a step of 500 ns; with SIGNAL_STEP_CYCLES the
-# largest in a soak of 390 (30 of each case) was 0.16. Captures between SIGNAL_SHIFT_SUSPECT and the limit
-# pass but are kept, to be looked at.
+# signal or the timing, not lost samples. That was with a step of 500 ns; with SIGNAL_STEP_CYCLES,
+# 3 captures in 3,000 were over 0.6: 1.34 and 0.67 at 400 MS/s and 0.67 at 200, which are 2, 1 and 2
+# of the Teensy's CPU cycles, so its edges moved. Version 6 of teensy_signal keeps them in place: none
+# in 3,000 over 0.16. Captures between SIGNAL_SHIFT_SUSPECT and the limit pass but are kept, to be
+# looked at.
 SIGNAL_SHIFT_SAMPLES = 0.9
 SIGNAL_SHIFT_SUSPECT = 0.6
 SIGNAL_SHIFT_MIN_EDGES = 30  # Edges needed on each side of a step for it to be tested

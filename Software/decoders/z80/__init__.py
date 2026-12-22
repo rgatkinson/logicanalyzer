@@ -25,6 +25,28 @@ In addition to the 8-bit data bus, this decoder requires the input signals
 clock signal is not required. However, the Z80 CPU clock may be used as
 sampling clock, if applicable.
 
+The other signals are optional:
+
+/MREQ and /IORQ tell memory from I/O, and show interrupt acknowledge cycles.
+Connect them to have interrupts, or T-states, shown correctly.
+
+A0-A15, all of them, give the address of each machine cycle. Without them, an
+NMI that arrives as a PUSH or RST opcode is fetched looks like that
+instruction, and a reset of a halted CPU is not noticed.
+
+CLK, sampled several times per clock cycle, gives each machine cycle's
+T-states. "TW*" is a wait state the CPU adds itself, in I/O and interrupt
+acknowledge cycles, and "TW" one that /WAIT asked for; /WAIT itself is not
+needed. Internal operations show on no strobe, so their clocks are counted
+in the machine cycle before them.
+
+/BUSAK, if other devices take the bus, keeps their cycles from being decoded.
+Clocks with the bus granted are shown as "TX", and not counted.
+
+The opcode that a halted CPU fetches repeatedly, and the one it fetches and
+ignores as it accepts an NMI, are not disassembled. A DD or FD prefix without
+effect on the instruction after it is not shown.
+
 Notes on the Z80 opcode format and descriptions of both documented and
 "undocumented" opcodes are available here:
 
