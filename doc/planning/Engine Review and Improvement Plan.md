@@ -597,8 +597,9 @@ matter for blast captures. For the other modes, measure them with the test sourc
        images are byte-identical. picotool shows the same program, version, SDK, board and
        build type as the release image, which is 524 bytes shorter (GCC 13.2).
      - **On board 1,** each image was flashed in turn (command 4, then a copy to the BOOTSEL
-       drive), and given the same tests by two scratch PowerShell scripts outside the
-       repository: the ID request; Edge captures of 8 and 24 channels, 10 MHz, pre 512, post
+       drive), and given the same tests by two PowerShell scripts (`la-cmd.ps1` and
+       `la-capture.ps1`, in `tools/bench`): the ID request;
+       Edge captures of 8 and 24 channels, 10 MHz, pre 512, post
        1024, on a falling edge of channel 0; and a rising-edge capture cancelled after 3 s
        with one 0xFF byte, then the ID request again. Both images gave the same ID reply,
        1,536 samples, no stamps and no trailing bytes, with byte-identical sample data, and
@@ -609,8 +610,10 @@ matter for blast captures. For the other modes, measure them with the test sourc
      - **Seen on the way,** the first hardware evidence for two findings. The falling-edge
        capture fired with channel 0 low throughout and no edge at all (F11). The data began
        2.1 s after `CAPTURE_STARTED` in all four captures (I9's sleeps).
-     - **The release image** that board 1 runs is at
-       `%TEMP%\la-fw\v6.0.0\…_BOARD_PICO_2_Turbo\…_BOARD_PICO_2_Turbo.uf2`, a Temp folder.
+     - **The release image** that board 1 ran then is upstream's v6.0.0 for
+       `BOARD_PICO_2_Turbo`. A copy is in Bob's Dropbox, in
+       `S100Hombrew/Logic Analyzer/Engine Review Artifacts`, as are the other files that this
+       plan says are in "Bob's Dropbox".
 2. **Flash without touching the board.** Command 4 restarts a board into its bootloader, and
    the UF2 is then copied to its drive, as done by hand on 2026-12-18. Script that, choosing
    the board by its USB serial number.
@@ -877,7 +880,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
      (the trigger input, channel 25 in CLCapture), which Complex and Fast captures rely on. A
      scratch build adds a command with which core 1 drives GPIO0 through timed levels, so
      captures triggered on the trigger input get real edges. That build is the repository's
-     source plus `patch_i2.py`, in `%TEMP%\la-tools`, outside the repository.
+     source plus `patch_i2.py`, in `tools/bench`.
    - **Before** (the I3 firmware with that command), 4 of 18 cases passed: with the line already
      at the active level, edge and blast captures triggered at once in both polarities, also
      when the edge came 3 s later, and one held level fired all three measured bursts back to
@@ -1061,7 +1064,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       Simple, Complex and blast captures, refused; 6,103 Hz (Simple) and 6,104 Hz (blast)
       accepted. The status block's new flag is parsed (`tail_unknown`), and any flag fails a
       status check. The unit tests (42, including the tail test) pass.
-    - **On board 1,** with scratch builds made by `%TEMP%\la-tools\patch_i1.py` (with and
+    - **On board 1,** with scratch builds made by `tools/bench/patch_i1.py` (with and
       without `--before`, which reverts F8 and F9), which can fill the buffer with 0xFF and
       invert the inputs so that idle lines read 1, checked by `i1_test.py`:
       - **Before** (F8 and F9 reverted), 2 of 7: every blast (8 and 24 channels, 200 and 400
@@ -1144,7 +1147,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
     - **Checked on board 1, 2026-12-19,** through CLCapture (Release, built after the driver
       changes) and the harness, with the Teensy's binary counter on all 24 channels (1 µs
       steps, 10 MS/s), in the production build of steps 11 and 12 (`driver_test.py`,
-      `driver_test_stamps.py`, in `%TEMP%\la-tools`):
+      `driver_test_stamps.py`, in `tools/bench`):
       - **Captures, 10 of 10 as expected:** Edge rising on CH1 (8 channels) and falling on CH3
         (24 channels, the counter checked on all 24); Complex `11` on CH1-CH2; Fast `1` on CH6,
         which the driver used to refuse (F45); Edge with bursts of 2, 3 and 11 measured (3, 4
@@ -1232,7 +1235,8 @@ matter for blast captures. For the other modes, measure them with the test sourc
       found by the edge loop and the later ones by the loop between bursts; each burst begins
       with CH1 active and runs as Gray code. The stamps count the 400 MHz clock, as F40 says
       the stock driver does not assume.
-    - **Scripts,** outside the repository (`%TEMP%\la-tools`): `stage1_test.py` (levels, a
+    - **Scripts,** in `tools/bench`, as are all the others this plan names (moved there
+      2026-12-25; its `ReadMe.md` says what they need): `stage1_test.py` (levels, a
       binary counter), `stage1_modes.py` (the ten captures), `stage1_skew.py`,
       `stage1_bursts.py`.
     - **TRG is an output, not an external trigger input** (a mistake in the first wiring plan,
@@ -1384,7 +1388,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
     - **F76 (not done):** it asked for a comment rewrapped at 95 columns under Breadbox's
       policies. This repository is worked in fallback mode, where its own style rules; its
       comments, and those added in this work, run to about 120.
-    - **Checked on board 1** (`clcapture_fixes.py`, in `%TEMP%\la-tools`), 14 of 14: help and
+    - **Checked on board 1** (`clcapture_fixes.py`, in `tools/bench`), 14 of 14: help and
       version exit 0; `TriggerType:7`, a bad trigger channel, channels `1,2,1`, Edge `Value:01`,
       Complex `Channel:0`, Complex with `-b 3`, `-b 300` and an output folder that does not
       exist are each refused with their reason, the last before the board is opened; named
@@ -1473,11 +1477,11 @@ matter for blast captures. For the other modes, measure them with the test sourc
       CH2-CH8 at 0; in a 400 MS/s blast the periods are 98-102 samples (100 expected), so the
       check needs `--tolerance 2`: an edge up to 5 ns early or late, the Teensy's own jitter
       (step 16), with the mean +5.0 ppm, one sample over the 500 µs capture.
-    - **Examples for Surfer,** written by `vcd_examples.py` to `%TEMP%\la-harness\vcd-examples`:
+    - **Examples for Surfer,** written by `vcd_examples.py`, in Bob's Dropbox (`vcd-examples`):
       the 4 MHz CLK at 100 MS/s, the Gray counter on 16 channels in a 400 MS/s blast, and four
       measured bursts of the binary counter at 10 MS/s. All three load in Surfer.
 23. **Phase 2's "Done when," 2026-12-19.**
-    - **Captures per minute, before and after** (`throughput.py`, in `%TEMP%\la-tools`): board 1,
+    - **Captures per minute, before and after** (`throughput.py`, in `tools/bench`): board 1,
       inputs idle, pattern triggers that fire at once, so that the protocol's and the tools'
       overhead and the transfer are what is timed. "Before" is the stock capture command, whose
       armed loop on this firmware is still upstream's (a second's sleep between looks; the
@@ -1507,7 +1511,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       the clock's period is exactly 100 samples, so every edge in a capture falls at the same
       phase of the sample grid and each high time rounds the same way. That is I15's case for
       a walking grid, seen.
-    - **Ten minutes unattended** (`--minutes 10`, log `%TEMP%\la-harness\clk_10min.jsonl`): 279
+    - **Ten minutes unattended** (`--minutes 10`, log `clk_10min.jsonl` in Bob's Dropbox): 279
       captures, 242 within limits. Every capture that delivered its samples passed: CRC
       matching, 4,000,000.000 Hz in 195 and -10.0 ppm (one sample) in 47, periods 245-255 ns,
       duty 0.496-0.515, 28.5-29.3 °C. **The 37 failures are all the same transfer stall:** "The
@@ -1520,7 +1524,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       bytes that arrive before the stall. The serial port's own message, which hides that
       count, should also become the driver's "Timed out waiting for N of M bytes".
 24. **The transfer stall, found and fixed, 2026-12-19** (`SharedDriver/LogicAnalyzerDriver.cs`;
-    scratch tools in `%TEMP%\la-tools`: `stall_probe.py`, `pysub.py`, and the C# programs
+    tools in `tools/bench`: `stall_probe.py`, `pysub.py`, and the C# programs
     `stallnet` and `stoptest`).
     - **What is lost:** `ReadExactly` now says how far a stalled transfer got ("Timed out
       after N of M bytes, K waiting at the port"). In a five-minute monitor run, 19 of 139
@@ -1680,7 +1684,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       branch in `ValidateSettings`; and CLCapture's `--history`, which checks the same
       conditions and gives a message for each.
     - **On board 1, after Bob replugged it (2026-12-20),** with the guarded build flashed:
-      - **No hang.** `%TEMP%\la-tools\i16_test.py`: cancel, timeout, all seven refusals and
+      - **No hang.** `tools/bench/i16_test.py`: cancel, timeout, all seven refusals and
         8-byte options passed. Its data cases asked the Teensy for 50 ns Gray steps, its floor,
         which it actually makes every 66.67 ns (40 of its cycles), so they failed at both rates
         by a factor of 4/3. The `soak --signal` steps (500 ns) are right: 40 of 40 ordinary
@@ -1701,7 +1705,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       - **Found and fixed:** `StartCaptureHistory` did not clear `timestampIndex`, so a history
         capture sent the previous measured capture's burst stamps, and the driver rejected it
         ("The device sent 5 burst stamps; 0 were expected"), as blast once did (F7).
-      - **CLCapture `--history`** (`%TEMP%\la-tools\clcapture_history.py`, through the driver,
+      - **CLCapture `--history`** (`tools/bench/clcapture_history.py`, through the driver,
         200 MS/s, the CSV checked sample by sample): 9 of 9. Edge rising and falling on CH11 in
         24 channels, on CH11 with 14 channels (16-channel mode) and on CH6 with 6 (8-channel
         mode), each trigger at sample `pre`, every edge within 0.9 samples; and refusals of a
@@ -1721,9 +1725,10 @@ matter for blast captures. For the other modes, measure them with the test sourc
         `clcapture_fixes` 14/14, `clcapture_breadbox` 5/5 (once its check accepted protocol 3),
         `vcd_test` 4/4, `clock_test` 2/2, `i15_clock.py` 17/17, `stoptest` 40 Breadbox rounds
         and 8 stock, 0 failures.
-      - Board 1 runs this build (`%TEMP%\la-tools\fw-i16\build\LogicAnalyzer.uf2`, the working
-        tree's firmware, with the cap), Bob agreeing to keep it (2026-12-20);
-        `%TEMP%\la-tools\fw-prod-current.uf2` is the production image of before.
+      - Board 1 runs this build (the working tree's firmware, with the cap), Bob agreeing to
+        keep it (2026-12-20). The image itself was not kept: later builds replaced it, of which
+        those for protocols 7 and 8 are in Bob's Dropbox, with the production image of before
+        (`BREADBOX production image, 2026-12-19.uf2`).
 27. **I17 for history captures, 2026-12-20: 8- and 16-channel samples packed, 400 MS/s with
     channels 1-14** (Phase 3).
     - **The change** (`LogicAnalyzer_Capture.c`): the history capture program moves to RAM, as
@@ -1744,7 +1749,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       (`GetHistoryMaxFrequency`, used by `ValidateSettings`) and CLCapture, whose message says
       "above 200000000, channels 1-14 only". I17's other half, packing the ordinary 8- and
       16-channel captures, is not done: they run at up to half the system clock already.
-    - **On board 1** (`%TEMP%\la-tools\i17_test.py`, raw protocol, 500 ns Gray steps, 3
+    - **On board 1** (`tools/bench/i17_test.py`, raw protocol, 500 ns Gray steps, 3
       rounds): 66 of 66. At 400, 333.3, 200 and 100 MS/s, with 14 channels: Edge rising and
       falling on CH11, Complex and Fast on CH9-CH12 = 6; with 6 channels: Edge on CH6. None
       with an overrun, every trigger at `pre`, every edge within 2.07 samples (at 400 MS/s,
@@ -1753,17 +1758,17 @@ matter for blast captures. For the other modes, measure them with the test sourc
     - **CLCapture `--history`** (`clcapture_history.py`, refusals moved to 24 channels): 13 of
       13, with 400 MS/s captures of 14 and of 6 channels added.
     - **Then, since every ring capture now goes through `configureRingDMAs`**
-      (`%TEMP%\la-tools\regress_i17.sh`): the checks of steps 24 and 25 as in step 26, all
+      (`tools/bench/regress_i17.sh`): the checks of steps 24 and 25 as in step 26, all
       passing again; `soak --signal`, 100 of 100 ordinary captures; `i16_test_500.py`, 30 of
       30; and `i17_test.py` over 15 rounds, 318 of 318 (300 packed captures at 400, 333.3, 200
       and 100 MS/s, 15 of 24 channels at 200 MS/s, and the refusals), none with an overrun.
-    - **I16's check, thousands of captures** (`%TEMP%\la-tools\i17_soak.py`, after Bob's
+    - **I16's check, thousands of captures** (`tools/bench/i17_soak.py`, after Bob's
       commit of steps 24-27): 2,000 of 2,000 history captures at 400 MS/s, in turn Edge rising
       and falling on CH11, Complex and Fast on CH9-CH12 = 6 with 14 channels, and Edge on CH6
       with 6, each checked sample by sample; no overrun, every trigger at `pre`, every edge
       within 2.09 samples. 6.9 minutes.
 28. **I21, 2026-12-20: the trigger delays of ordinary captures, measured** (Phase 3).
-    - **How** (`%TEMP%\la-tools\i21_delays.py`): raw protocol, no offset applied, 24 channels,
+    - **How** (`tools/bench/i21_delays.py`): raw protocol, no offset applied, 24 channels,
       2,000 + 2,000 samples, the Gray counter (500 ns a step) started after arming, so that
       the trigger condition falls at a random phase of the sample grid. d is how many samples
       after the first sample showing the condition (CH11 rising; CH9-CH12 = 6) the device's
@@ -1810,7 +1815,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       harness knows protocol 4 and the new flags.
     - **On board 1:** `i21_delays.py ... find`, the measurement above with the flag: d = 0 in
       450 of 450 captures (all 15 rows 30 of 30), none reported not found.
-      `%TEMP%\la-tools\clcapture_find.py`, through CLCapture: Edge rising and falling, Complex
+      `tools/bench/clcapture_find.py`, through CLCapture: Edge rising and falling, Complex
       and Fast at 200, 50 and 10 MS/s, every trigger sample the condition's first (3 to 5
       captures each, twice), where `--stock`, for comparison, was a sample off in some
       (Fast at 10 MS/s in 4 of 5); a pattern on CH9-CH12 with CH1-CH8 captured is not asked
@@ -1823,7 +1828,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       400 MS/s; `i21_delays.py ... find` 450 of 450 again.
     - **Found, not caused by this:** `vcd_test.py`'s "edge 3 MS/s, 8 ch" case fails now and
       then: an edge 1-2 samples (333-667 ns) off its schedule mid-capture, overrun none.
-      `%TEMP%\la-tools\edge3m_probe.py` repeats it: on this build 8 of 20 pass with the
+      `tools/bench/edge3m_probe.py` repeats it: on this build 8 of 20 pass with the
       extensions and 10 of 20 with `--stock`; on the committed firmware (`HEAD`, built and
       flashed for the purpose, then replaced) 14 and 12 of 20. So it predates this work, and
       the stock path, where the device does not look for the trigger, fails alike. The same
@@ -1837,7 +1842,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       little off the sample grid measures 2, 3 or 4 samples; 2 and 4 round to the wrong count,
       and every later edge then looks 1-2 samples off. The 24-channel cases have no gaps, and
       at 10 MS/s a step is 5 samples, so they never failed. Synthetic captures
-      (`%TEMP%\la-tools\graycheck_jitter.py`) showed it: with edges jittered by only 0.1
+      (`tools/bench/graycheck_jitter.py`) showed it: with edges jittered by only 0.1
       sample, 20 of 20 correct captures failed.
     - **The fix:** step n of a Gray counter changes bit ctz(n), so with CH1 (bit 0) captured
       two bit-0 changes in a row are exactly two steps apart and any other two changes one;
@@ -1847,7 +1852,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
     - **On board 1:** `edge3m_probe.py`, 20 of 20 with the extensions and 20 of 20 with
       `--stock` (8 and 10 of 20 before); `vcd_test.py` 4 of 4, three runs.
 31. **I18 and the small items, 2026-12-20** (Phase 3; Bob's choice after step 30).
-    - **Where a large capture's time went** (`%TEMP%\la-tools\i18_speed.py`, raw protocol): to
+    - **Where a large capture's time went** (`tools/bench/i18_speed.py`, raw protocol): to
       the reply's first byte 88 ms (24ch 200 MS/s, 92,000 samples), 173 ms (8ch 10 MS/s,
       393,216, of which 39 ms is capturing) and 127 ms (16ch 100 MS/s, 196,608); then the
       transfer, about 735 KB/s, 490-525 ms for 359-384 KB. So `GetBuffer`'s reordering took
@@ -1860,7 +1865,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       table per raw byte, built for each capture, maps that byte's bits to the channels asked
       for; a sample is the OR of one lookup per byte, after the trigger pin's inversion is
       undone. To the first byte: 12.6, 57 and 16.8 ms. Checked with channels asked out of
-      order (`%TEMP%\la-tools\reorder_check.py`): in the Gray counter bit k changes every
+      order (`tools/bench/reorder_check.py`): in the Gray counter bit k changes every
       2^(k+1) steps, so each output bit's spacing names the channel it carries; 24-, 16- and
       8-channel modes, a falling Edge on a reordered channel (the inversion undone), three
       runs, all right.
@@ -1871,18 +1876,18 @@ matter for blast captures. For the other modes, measure them with the test sourc
       the decoded samples, so the host checks its decoding too. The driver always asks at
       protocol 5 and decodes (`BreadboxRunLength`); the harness decodes (`decode_runs`, unit
       tests 3, 64 in all; `capture_on(..., rle=True)`).
-      - On board 1 (`%TEMP%\la-tools\i18_rle.py`, raw protocol, CRC and Gray checked): idle
+      - On board 1 (`tools/bench/i18_rle.py`, raw protocol, CRC and Gray checked): idle
         inputs, 24ch 200 MS/s, 7 bytes, 32 ms where raw took 507; the Teensy's 4 MHz CLK, 8ch
         200 MS/s full buffer, 31,421 bytes, 96 ms (545); Gray counter (500 ns), 24ch, 4,516
         bytes, 36 ms (506), and 16ch 100 MS/s, 11,773 bytes, 57 ms (545); a counter changing
         every sample sent raw, as it should, 522 ms (514).
       - Whole CLCapture runs (program start to CSV): with the 4 MHz CLK
-        (`%TEMP%\la-tools\i18_clk_rate.py`), 8ch 200 MS/s 393,216 samples 194.6/min, 24ch 200
+        (`tools/bench/i18_clk_rate.py`), 8ch 200 MS/s 393,216 samples 194.6/min, 24ch 200
         MS/s 92,000 248.4/min, blast 1ch 400 MS/s 100,000 330.4/min; idle inputs
         (`throughput.py`), 24ch 92,000 316.8/min and 8ch 393,216 212.8/min, where step 22 had
         79.8 and 67.8.
     - **I3's blast threshold** (`BLAST_OVERRUN_KNOWN_MIN_CLKDIV_256`, step 17's one false
-      flag at 375 MS/s; `%TEMP%\la-tools\blast_threshold.py`, short 8-channel blasts of the
+      flag at 375 MS/s; `tools/bench/blast_threshold.py`, short 8-channel blasts of the
       4 MHz CLK): false "detected" in 7 of 2,500 at 1 + 17/256, 8 of 3,500 at 1 + 20/256, 5
       of 4,000 at 1 + 24/256, 2 of 3,000 at 1 + 28/256; none in 8,000 at 1 + 32/256 nor in
       4,000 each at 1 + 36/256 and 1 + 40/256. Every flagged capture's samples were intact
@@ -1898,7 +1903,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       periods of `MaxFrequency`, with `round(lag / P + 0.5)`, which gives the most frequent d
       of step 28 at every rate (Fast's lag must be 15-20 ns for that, Complex's 20-25).
       `MultiAnalyzerDriver` keeps `TriggerDelays` (I20, F46). Checked through CLCapture
-      `--stock` (`%TEMP%\la-tools\offset_check.py`, 15 captures a case): the pattern on the
+      `--stock` (`tools/bench/offset_check.py`, 15 captures a case): the pattern on the
       trigger sample most often at 9 of 10 settings; Fast at 200 MS/s is a coin toss (with
       step 28's, 23 against 22 of 45), which no offset can beat. The gain is Fast at 10 MS/s,
       where the old offset was right 9 of 30 times and this one 10 of 15.
@@ -1923,7 +1928,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
     - **The test signal, version 4** (`tools/teensy_signal`): signal bits 20-23 are copied onto
       Teensy pins 6-9 (GPIO7 bits 10, 17, 16 and 11), in the same GPIO7 store as CH21-24, and
       wired to board 2's inputs 1-4, one wire a pin. A copy is a store after bit 0, about 2.9
-      ns. `%TEMP%\la-tools\i20_wiring.py`: the 12 nibbles of each board, all right on both.
+      ns. `tools/bench/i20_wiring.py`: the 12 nibbles of each board, all right on both.
       Computing the copies slowed the counter's steps, so that `i18_rle.py`'s 50 ns counter
       repeated samples at 10 MS/s (step 33's regression); version 5 looks a step's bits up in
       16-entry tables, and that case passed again, as did the wiring check.
@@ -1947,7 +1952,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       - F56, F59, F65: `StopCapture` stops every device at once; `EnterBootloader` tries every
         device; `capturing` is cleared before the handlers run. A failed device's status and
         message are now passed on.
-    - **The slave's offset, measured** (`%TEMP%\la-tools\i20_offset.py`): the master takes a
+    - **The slave's offset, measured** (`tools/bench/i20_offset.py`): the master takes a
       Complex or Fast capture with the trigger found in its samples (step 29), the slave an
       Edge capture on the chain line with no offset; k lines the slave's CH1 (bit 20's copy)
       up with the master's CH21 (bit 20). Most frequent k, 20 pairs a setting: Complex 5 at
@@ -1956,7 +1961,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       100, 1 at 50, 20 and 10, 0 or 1 at 1 MS/s. `TriggerLagSamples` gives each of these
       (Complex 5, 3, 2, 1, 1; Fast 4, 2, 1, 1, 1). The old offset gave 1 at 200 MS/s, about 4
       samples wrong (computed, not run).
-    - **Checked through CLCapture** (`%TEMP%\la-tools\i20_clcapture.py`, `--chain`-style
+    - **Checked through CLCapture** (`tools/bench/i20_clcapture.py`, `--chain`-style
       comma-separated ports, Complex or Fast on CH1, channels 1, 21 and 25): CH25 against CH21
       should line up, most often exactly and always within a sample.
       - `--stock`, 15 captures a case: 11 of 12 passed; shifts within one sample everywhere,
@@ -1990,7 +1995,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
         `GetHistoryLimits`, `GetHistoryMaxFrequency` and `GetHistoryMaxPostSamples` allow for
         the reserve. CLCapture accepts `--history` on chained ports.
       - **late:** the slave saw the chain line's rise about 2 ns later than the master
-        (`%TEMP%\la-tools\i20_swap.py`, which swaps master and slave: a bias in the
+        (`tools/bench/i20_swap.py`, which swaps master and slave: a bias in the
         alignment changes sign, a skew between the Teensy's pins does not). At 200 MS/s +0.40
         and -0.40 samples; at 400 MS/s 2.00 and 0.35 about the 1.16-sample gap between bits 0
         and 20, 2.1 ns either way. The cause is not known: both boards read the same node.
@@ -2002,7 +2007,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
         the line low again. The firmware now steps back over trailing low samples (at most
         the post-trigger length and the stop margin) on an external capture before it
         requires the line high.
-      - **Checked** (`%TEMP%\la-tools\i20_history.py`, CLCapture `--history` on both boards,
+      - **Checked** (`tools/bench/i20_history.py`, CLCapture `--history` on both boards,
         Complex, Fast and Edge on CH1; 24 channels at 200, 100, 10 and 1 MS/s, CH25 against
         CH21; 8 channels at 400 MS/s, CH25 against CH1 less the gap measured on board 1
         alone; and the master's CH1 must rise on its trigger sample): before the end fix, 10
@@ -2020,12 +2025,12 @@ matter for blast captures. For the other modes, measure them with the test sourc
       So nearly all of these fixes are checked by building only, and say so. Builds: the whole
       solution in Debug (0 errors, 188 warnings) and CLCapture in Debug and Release (0 errors);
       V2 firmware for the Pico 2, Pico, Zero, Pico W and Pico W with WiFi, and the legacy
-      firmware for the Pico and the Zero, all with no warnings (scratch builds in `%TEMP%`;
-      the W builds with cyw43-driver v1.0.4 and lwIP 2.2.0 downloaded to
-      `%TEMP%\la-tools\wifi-libs`, the SDK's submodules in `D:\RaspberryPi` being empty). The
+      firmware for the Pico and the Zero, all with no warnings (scratch builds;
+      the W builds with cyw43-driver v1.0.4 and lwIP 2.2.0 downloaded for
+      them, the SDK's submodules in `D:\RaspberryPi` being empty; `build_scratch_w.sh`). The
       Pico 2 firmware with these changes runs on both boards, and the hardware runs of steps
       32 and 33 used it.
-    - **Regression on board 1 at protocol 6** (`%TEMP%\la-tools\regress_p6.sh`): `la_harness`
+    - **Regression on board 1 at protocol 6** (`tools/bench/regress_p6.sh`): `la_harness`
       status and fuzz, all passed; `driver_test` 8 of 8; `clcapture_breadbox` 5 of 5;
       `clcapture_history` 13 of 13; `vcd_test` 4 of 4; `stoptest` 10 rounds, no failures;
       `clcapture_find` 28 of 28; `i15_clock` 17 of 17; `i17_test` 24 of 24; the unit tests, 64,
@@ -2068,7 +2073,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
     rests left; and the bugs the agents noticed outside the findings, fixed. F12 and F177
     stay as they are, and reporting upstream is still open.
     - **I20 (a)'s +2, explained.** 60 more captures at Complex 200 MS/s through CLCapture
-      (`%TEMP%\la-tools\i20_outliers.py`; one discarded, which failed while I rebuilt the
+      (`tools/bench/i20_outliers.py`; one discarded, which failed while I rebuilt the
       driver under it): -1 once, 0 in 41, +1 in 17, none further off. The spread comes
       from the trigger programs. Complex's loop is three instructions at the system clock
       (`mov osr, pins`, `out y`, `jmp x!=y`), so the pattern is seen up to 7.5 ns (1.5
@@ -2082,7 +2087,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       with the flag, each stamp is sent as 8 bytes, the counter in bits 0-23 and the wraps
       in bits 24-55. The driver asks for it whenever the device has protocol 7, reads 8
       bytes a stamp, and applies no 2^32 rollover to them. Stock hosts, which do not ask,
-      get 4-byte stamps as before. `%TEMP%\la-tools\f64_stamps.py` (three measured bursts
+      get 4-byte stamps as before. `tools/bench/f64_stamps.py` (three measured bursts
       of an Edge capture, the Teensy raising CH1 at host-timed gaps): at protocol 6, gaps
       of 4 s and 14 s came back as 4.0015 s and 3.264 s, the second 2^32 ticks (10.737 s
       at 400 MHz) short, which is F64; at protocol 7, 4.0007 s and 14.0008 s, then 25.0010 s
@@ -2112,7 +2117,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
       reached); a new capture replaces an unsaved one without asking; `_captured` is never
       read; CaptureDialog leaks its driver if StartCapture throws rather than returns an
       error; an unused `using`.
-    - **Checked:** at protocol 7 on board 1 (`%TEMP%\la-tools\regress_p7.sh`), `la_harness`
+    - **Checked:** at protocol 7 on board 1 (`tools/bench/regress_p7.sh`), `la_harness`
       status and fuzz, all passed; `driver_test` 8 of 8; `driver_test_stamps` (2 and 11
       measured bursts, now 8-byte stamps) 5 of 5; `clcapture_breadbox` 5 of 5; `vcd_test` 4
       of 4; `clcapture_history` 13 of 13; `stoptest` 10 rounds, no failures; `f64_stamps.py`
@@ -2136,7 +2141,7 @@ matter for blast captures. For the other modes, measure them with the test sourc
     - **CLCapture:** its JSON has `history` (asked for, or chosen by the driver), and the
       ports' help text says when a chained capture is taken this way.
     - **Checked** on boards 1 and 2 at protocol 7, through CLCapture:
-      - `%TEMP%\la-tools\i20_auto.py`: Complex at 200 MS/s and Fast at 100 MS/s were taken
+      - `tools/bench/i20_auto.py`: Complex at 200 MS/s and Fast at 100 MS/s were taken
         as history captures, and Complex at 1 MS/s with 10,000 post-trigger samples (beyond
         the 5 ms wait) on the stock chain; all succeeded. `--stock` too, `history` false
         (the script expected the field to be missing, its own mistake).
@@ -2198,7 +2203,7 @@ platform's entry points. The three places the ruling was about, since 2026-12-21
   layer, `platform/toolchain/ArmGnuToolchain.cmake`, which pins the release and downloads it on
   first use. So the firmware moves to a newer compiler when Breadbox does. Setting `ArmGccPath`
   names another, and then Breadbox is not needed;
-- the scratch build script in `%TEMP%\la-tools`, outside the repository, does the same.
+- the build script for test firmware, `tools/bench/build_scratch.sh`, does the same.
 
 ### Phase 2: automation (I9-I13)
 
@@ -2315,7 +2320,7 @@ except that every decoder was loaded in Python 3.13. Bob, the same day: do them 
 **Checked on boards 1 and 2 with the Teensy signal,** both boards on the protocol 8 build:
 - **U1,** with edges made inside the chip by a scratch build: 40 of 40 cases. With the Teensy's,
   on the normal build: 16 of 16.
-- **Regressions** (`%TEMP%\la-tools\regress_p8.sh`): `status`, `fuzz`, the driver tests (8 and 5),
+- **Regressions** (`tools/bench/regress_p8.sh`): `status`, `fuzz`, the driver tests (8 and 5),
   CLCapture (5), VCD (4), history (13), chained history (17), and 10 rounds of stopping captures
   all pass. The scratch tests that expect an edge for each burst now ask for it.
 - **The signal soak: 389 of 390.** The failure was one stock Edge capture (8 channels, 10 MS/s)
@@ -2362,7 +2367,7 @@ except that every decoder was loaded in Python 3.13. Bob, the same day: do them 
       captures before, none would come up by chance about 1 time in 20: the timing above is the
       stronger evidence.
 - **The GUI,** run without a window (Avalonia's headless platform) by a scratch program,
-  `%TEMP%\la-gui`: the decoders load; U5, U7, U8 and U9; bursts with the option on and off;
+  `tools/bench/guitest`: the decoders load; U5, U7, U8 and U9; bursts with the option on and off;
   boards 1 and 2 chained. All pass.
 - **TerminalCapture's `capture`:** 3 measured bursts with an edge each, 8 channels at 10 MS/s: the
   3,512 samples, the edge and the gaps (42.06 and 41.90 ms) are right.
@@ -3045,7 +3050,7 @@ Numbered F1-F200, grouped by area, bugs before nits.
   `ValidateSettings` refuses fewer with BadParams, so stock firmware is never sent the wrapped
   request. CLCapture says so in words, with the number. The GUI and TerminalCapture show their
   usual message for bad parameters, which does not give the number. On board 1
-  (`%TEMP%\la-f177\f39`), Complex and Fast at 200, 100 and 10 MS/s, with the stock protocol and
+  (`tools/bench/f39`), Complex and Fast at 200, 100 and 10 MS/s, with the stock protocol and
   the extensions, pattern in the samples and not: one below the minimum refused, the minimum
   captured, 48 of 48. Not run on stock firmware.
 
@@ -4974,7 +4979,7 @@ Numbered F1-F200, grouped by area, bugs before nits.
   - **Closing the window** ends the decoding first, then Python.
   - "Decoding..." shows under the decoders meanwhile, as the annotations on screen are still
     the previous ones.
-  - **Checked** with the window run headless (`%TEMP%\la-f177\ui`), z80 and i2c with eeprom24xx
+  - **Checked** with the window run headless (`tools/bench/f177`), z80 and i2c with eeprom24xx
     on 67,920 samples: the GUI's thread stalled for 19 ms at most, 1,598 ms before; the same
     71,857 annotations as before; the capture changed, a decoder removed and the window closed
     while decoding; all 133 decoders added while another thread held Python's lock. Then Phase
