@@ -39,6 +39,7 @@ import argparse
 import datetime
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -182,8 +183,9 @@ def main(argv=None):
     if args.program is h.CLCAPTURE and not h.CLCAPTURE_EXE.exists():
         print(f"CLCapture is not built: {h.CLCAPTURE_EXE}")
         return 2
-    out_csv = os.path.join(tempfile.mkdtemp(prefix="la_clk_monitor_"), "clk.csv")
     log = open(args.log, "a") if args.log else None
+    folder = tempfile.mkdtemp(prefix="la_clk_monitor_")
+    out_csv = os.path.join(folder, "clk.csv")
     started = time.monotonic()
     made = passed = in_a_row = 0
     hz, worst = [], 0.0
@@ -212,6 +214,7 @@ def main(argv=None):
     finally:
         if log:
             log.close()
+        shutil.rmtree(folder, ignore_errors=True)
     minutes = (time.monotonic() - started) / 60
     summary = f"{passed} of {made} passed in {minutes:.1f} min"
     if hz:

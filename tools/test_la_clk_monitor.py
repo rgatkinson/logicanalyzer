@@ -117,6 +117,29 @@ class ArgumentTests(unittest.TestCase):
         self.assertIsNone(self.run_with("dslogic", "--sysclk", "399000000"))
         self.assertEqual(self.run_with("dslogic", "--port", "USB1-4").port, "USB1-4")
 
+    def test_its_folder_is_deleted(self):
+        for error in (None, KeyboardInterrupt):
+            with self.subTest(error=error):
+                folders = []
+
+                def one_capture(args, out_csv):
+                    folders.append(os.path.dirname(out_csv))
+                    with open(out_csv, "w") as f:
+                        f.write("CLK\n")
+                    if error:
+                        raise error
+                    return {"ok": False, "error": "none"}, False
+
+                with unittest.mock.patch.object(m, "one_capture", one_capture), \
+                     unittest.mock.patch.object(h.Program, "find", lambda path: h.Program([path], "dslogic")), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        m.main(["--program", "Some.exe", "--count", "2"])
+                    except KeyboardInterrupt:
+                        pass
+                self.assertEqual(len(folders), 1 if error else 2)
+                self.assertFalse(os.path.exists(folders[0]))
+
 
 if __name__ == "__main__":
     unittest.main()
