@@ -748,7 +748,7 @@ The capture interface is straight and self-explanatory, and the software preserv
 
 To build the firmware you will need a build environment for the Pico-SDK version 1.3.1 or newer. For Windows users I recommend to use the [Pico-Setup project](https://github.com/ndabas/pico-setup-windows/releases).
 
-To build the application you will need [Visual Studio 2022](https://visualstudio.microsoft.com/) with the C# language installed.
+To build the application you will need [Visual Studio 2026](https://visualstudio.microsoft.com/) with the C# language installed, or the [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) alone. Visual Studio 2022 cannot build it: the projects target .NET 11.
 
 ### Visual Studio solution
 

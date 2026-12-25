@@ -16,7 +16,8 @@
 # The capture: a blast at --rate (the board's blast rate, 400 MS/s on a Pico 2 at 400 MHz) on
 # the clock's channel, triggered by its rising edge, or with a lower --rate an Edge capture of
 # --samples after the edge. The sample period is the board's own, from the status block (the
-# Breadbox extensions); without them, the one requested.
+# Breadbox extensions); without them, the one requested. Of an Edge capture's --pre samples before
+# the edge, only those the status block says are real are measured.
 #
 # --signal SERIAL: the clock comes from the test Teensy (tools/teensy_signal), whose clock runs
 # in timed runs, so each capture starts a run of `clock <nominal> 1000` first. Breadbox's own
@@ -115,7 +116,11 @@ def one_capture(args, out_csv):
             record[key] = summary[key]
     rate = summary.get("sample_rate_hz") or args.rate
     cap = h.read_csv(out_csv, [args.channel])
-    clock = analyse_clock(cap.samples[args.channel], 1 / rate, args.nominal)
+    # A trigger that comes before all the pre-trigger samples are taken leaves the first ones filled with 0. If the
+    # clock was high when the real ones began, the step up to them would pass for a rising edge, and the period
+    # after it for a short one. Without a status block no pre-trigger sample is known to be real
+    first = (summary.get("trigger_index") or 0) - (summary.get("valid_pre_samples") or 0)
+    clock = analyse_clock(cap.samples[args.channel][first:], 1 / rate, args.nominal)
     if clock is None:
         return {**record, "ok": False, "error": "fewer than three rising edges: no clock"}, False
     record.update(clock)

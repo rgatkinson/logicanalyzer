@@ -3,8 +3,13 @@
 # Unit tests for la_clk_monitor.py's clock analysis, on synthetic captures. No hardware is needed.
 #
 #     python -m unittest discover -s tools -p "test_*.py"
+import argparse
 import contextlib
 import io
+import json
+import os
+import subprocess
+import tempfile
 import unittest
 import unittest.mock
 
@@ -47,6 +52,39 @@ class ClockAnalysisTests(unittest.TestCase):
     def test_no_clock(self):
         self.assertIsNone(m.analyse_clock([0] * 1000, PERIOD, 4_000_000))
         self.assertIsNone(m.analyse_clock([0] * 10 + [1] * 10 + [0] * 10 + [1] * 10, PERIOD, 4_000_000))
+
+
+class CaptureTests(unittest.TestCase):
+    def capture(self, levels, **status):
+        """one_capture's result for a capture of these levels, at 100 MS/s with 100 samples before the trigger."""
+        def run(cmd, **kwargs):
+            with open(cmd[8], "w") as f:
+                f.write("CLK\n" + "".join(f"{v}\n" for v in levels))
+            summary = {"success": True, "trigger_index": 100, "sample_rate_hz": 100_000_000, "crc_matches": True, **status}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(summary) + "\n", stderr="")
+
+        args = argparse.Namespace(program=h.Program(["Some.exe"], "dslogic"), port=None, serial=None, rate=100_000_000, blast_rate=400_000_000,
+                                  channel=1, pre=100, samples=10_000, timeout_ms=2000, sysclk=0, signal=None, nominal=4_000_000,
+                                  max_ppm=100, max_period_error_ns=10)
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(m.subprocess, "run", run):
+            return m.one_capture(args, os.path.join(d, "clk.csv"))
+
+    def test_filler_before_the_trigger(self):
+        # The board was armed 14 samples before the trigger edge, while the clock was high
+        levels = [0] * 86 + clock(10_014, 25, 13, phase=11)
+        self.assertEqual(h.edges(levels)[:3], [86, 100, 125])
+        record, ok = self.capture(levels, valid_pre_samples=14)
+        self.assertTrue(ok, record)
+        self.assertAlmostEqual(record["worst_period_error_ns"], 0, delta=1e-6)
+        # No status block: none of the samples before the trigger counts
+        self.assertTrue(self.capture(levels)[1])
+
+    def test_short_period_among_real_samples(self):
+        # The same levels, but every sample before the trigger is real: the clock's own fault, and still reported
+        levels = [0] * 86 + clock(10_014, 25, 13, phase=11)
+        record, ok = self.capture(levels, valid_pre_samples=100)
+        self.assertFalse(ok)
+        self.assertAlmostEqual(record["worst_period_error_ns"], 110, delta=1e-6)
 
 
 class ArgumentTests(unittest.TestCase):
