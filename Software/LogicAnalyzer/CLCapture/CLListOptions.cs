@@ -4,7 +4,7 @@ using CommandLine;
 namespace CLCapture
 {
     // The `list` verb (I13): the analysers attached by USB, so that a script can choose one by its serial number
-    [Verb(name: "list", HelpText = "List the logic analysers attached by USB: port, USB serial number and the ID the device reports.")]
+    [Verb(name: "list", HelpText = "List the logic analysers attached by USB: port, USB serial number and the ID the device reports, and with --json what each can do.")]
     public class CLListOptions
     {
         [Option('j', "json", Default = false, HelpText = "Print the list as JSON.")]

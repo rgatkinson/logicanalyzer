@@ -5,8 +5,12 @@
 #
 #     python -m unittest discover -s tools -p "test_*.py"
 import os
+import shutil
+import sys
 import tempfile
+import types
 import unittest
+import unittest.mock
 
 import la_harness as h
 
@@ -154,6 +158,61 @@ class TriggerTests(unittest.TestCase):
     def test_pattern_two_samples_late_fails(self):
         cap = capture({1: [0] * 7 + [1] * 3, 2: [0] * 7 + [1] * 3})
         self.assertFalse(h.check_trigger(cap, h.Trigger("Complex", 1, "11"), 5).passed)
+
+
+class ProgramTests(unittest.TestCase):
+    """Other capture programs (--program), played by a script that prints a list and takes no captures."""
+
+    def program(self, devices, kind="dslogic"):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        path = os.path.join(folder, "Stub.py")
+        with open(path, "w") as f:
+            f.write(f"print({devices!r})\n")
+        return h.Program([sys.executable, path], kind)
+
+    def test_address(self):
+        program = self.program("[]")
+        self.assertEqual(program.address(None, None), "auto")
+        self.assertEqual(program.address("USB1-4", None), "USB1-4")
+        with self.assertRaises(h.HarnessError):
+            program.address(None, "B2EF93285374CF84")
+
+    def test_board_serial_in_environment_is_not_for_others(self):
+        with unittest.mock.patch.dict(os.environ, LA_SERIAL="B2EF93285374CF84"):
+            self.assertEqual(self.program("[]").address(None, None), "auto")
+
+    def test_pico_is_chosen_as_before(self):
+        board = types.SimpleNamespace(device="COM99", serial_number="ABC")
+        with unittest.mock.patch.object(h, "find_boards", lambda: [board]):
+            self.assertEqual(h.CLCAPTURE.address(None, "abc"), "COM99")
+            with self.assertRaises(h.HarnessError):
+                h.CLCAPTURE.address("COM1", None)
+
+    def test_idle_after_a_stopped_capture(self):
+        program = self.program('[{"Kind": "dslogic", "Port": "USB1-4", "Version": "DSLogic U3Pro16"}]')
+        # Never the Pico's protocol
+        with unittest.mock.patch.object(h, "send_cancel", side_effect=AssertionError), \
+             unittest.mock.patch.object(h, "request_id", side_effect=AssertionError):
+            for port in ("auto", "USB1-4", "DSLogic U3Pro16"):
+                self.assertIsNone(program.check_idle(port))
+            self.assertEqual(program.check_idle("USB1-5"), "the device is gone")
+            busy = self.program('[{"Kind": "dslogic", "Port": "USB1-4", "Error": "in use"}]')
+            self.assertEqual(busy.check_idle("auto"), "in use")
+
+    def test_other_output_is_an_error(self):
+        for output in ("nonsense", "{}", ""):
+            with self.assertRaises(h.HarnessError):
+                self.program(output).devices()
+        with self.assertRaises(h.HarnessError):
+            h.Program.find("no/such/program.exe")
+
+    def test_kind(self):
+        for listed, kind in (([{"Kind": "dslogic"}], "dslogic"), ([{"Kind": "pico"}], "pico"), ([{"Port": "COM5"}], "pico")):
+            with unittest.mock.patch.object(h.Program, "devices", lambda self: listed):
+                self.assertEqual(h.Program.find(__file__).kind, kind)
+        with unittest.mock.patch.object(h.Program, "devices", lambda self: []), self.assertRaises(h.HarnessError):
+            h.Program.find(__file__)
 
 
 class OtherTests(unittest.TestCase):

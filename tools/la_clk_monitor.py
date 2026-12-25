@@ -26,6 +26,11 @@
 # 399000000 with --rate 399000000, so that the sample grid walks against a 4 MHz clock; the
 # blast rate is then the system clock itself.
 #
+# --program PATH: another capture program, as for la_harness.py, such as DSCapture for a DSLogic.
+# A DSLogic needs no --serial: --port has its address, or nothing if it is the only one. Its
+# captures are all Edge captures, which it can take at any of its rates, by default 500 MS/s: it
+# has no 400.
+#
 # A capture passes if the clock is within --max-ppm of nominal and every period within
 # --max-period-error-ns of nominal; the log says which failed. Exit status: 0 if every capture
 # was made and passed, 1 otherwise, 2 if the monitor itself could not start.
@@ -75,15 +80,15 @@ def analyse_clock(levels, period_s, nominal_hz):
 
 
 def one_capture(args, out_csv):
-    """One CLCapture run. Returns (record, passed)."""
+    """One run of CLCapture, or of args.program. Returns (record, passed)."""
     record = {"time": datetime.datetime.now().isoformat(timespec="milliseconds")}
     try:
-        port = h.choose_port(None, args.serial)
+        port = args.program.address(args.port, args.serial)
     except h.HarnessError as ex:
         return {**record, "ok": False, "error": str(ex)}, False
-    blast = args.rate >= args.blast_rate
+    blast = args.program.kind == "pico" and args.rate >= args.blast_rate
     trigger = f"TriggerType:{'Blast' if blast else 'Edge'},Channel:{args.channel},Value:1"
-    cmd = [str(h.CLCAPTURE_EXE), "capture", port, str(args.rate), f"{args.channel}:CLK", "0" if blast else str(args.pre),
+    cmd = [*args.program.command, "capture", port, str(args.rate), f"{args.channel}:CLK", "0" if blast else str(args.pre),
            str(args.samples), trigger, out_csv, "--json", "--timeout", str(args.timeout_ms)]
     if args.sysclk:
         cmd += ["--sysclk", str(args.sysclk)]
@@ -94,7 +99,7 @@ def one_capture(args, out_csv):
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout_ms / 1000 + 60)
     except subprocess.TimeoutExpired:
-        return {**record, "port": port, "ok": False, "error": "CLCapture did not finish"}, False
+        return {**record, "port": port, "ok": False, "error": f"{args.program.name} did not finish"}, False
     finally:
         if signal:
             signal.reply()
@@ -103,7 +108,7 @@ def one_capture(args, out_csv):
     summary = json.loads(lines[-1]) if lines and lines[-1].startswith("{") else None
     record["port"] = port
     if summary is None or not summary.get("success"):
-        error = summary.get("error") if summary else (lines[-1] if lines else f"CLCapture exit {result.returncode}")
+        error = summary.get("error") if summary else (lines[-1] if lines else f"{args.program.name} exit {result.returncode}")
         return {**record, "ok": False, "error": error, "status": summary}, False
     for key in ("protocol", "sample_rate_hz", "overrun", "temperature_c", "crc_matches"):
         if key in summary:
@@ -129,10 +134,12 @@ def one_capture(args, out_csv):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="Unattended clock monitor (see the header of this file).")
-    p.add_argument("--serial", required=True, help="the analyser's USB serial number")
+    p.add_argument("--serial", help="the analyser's USB serial number (needed for a Pico)")
+    p.add_argument("--program", help="the capture program, such as DSCapture.exe (see the header; default: this repository's CLCapture)")
+    p.add_argument("--port", help="a DSLogic's address, if there are several (see the header)")
     p.add_argument("--channel", type=int, default=1, help="the clock's channel, from 1 (default 1)")
     p.add_argument("--nominal", type=int, default=4_000_000, help="the clock's nominal frequency, Hz (default 4000000)")
-    p.add_argument("--rate", type=int, default=400_000_000, help="sample rate (default 400000000, a blast)")
+    p.add_argument("--rate", type=int, help="sample rate (default 400000000, a blast; for a DSLogic 500000000)")
     p.add_argument("--blast-rate", type=int, default=400_000_000, help="the board's blast rate: --rate at or above it is a blast")
     p.add_argument("--pre", type=int, default=100, help="pre-trigger samples for an Edge capture (default 100)")
     p.add_argument("--samples", type=int, default=100_000, help="samples after the trigger (default 100000)")
@@ -147,13 +154,27 @@ def main(argv=None):
     p.add_argument("--signal", metavar="SERIAL", help="the test Teensy's USB serial number (see the header)")
     p.add_argument("--sysclk", type=int, default=0, help="the board's system clock for each capture, Hz (see the header; 0: leave it)")
     args = p.parse_args(argv)
+    try:
+        args.program = h.Program.find(args.program) if args.program else h.CLCAPTURE
+    except h.HarnessError as ex:
+        print(ex)
+        return 2
+    pico = args.program.kind == "pico"
+    if pico and not args.serial:
+        p.error("--serial is needed: the board is found by it every time")
+    if pico and args.port:
+        p.error("--port is for a DSLogic; a board is found by its --serial")
+    if not pico and (args.serial or args.sysclk):
+        p.error("--serial and --sysclk are for a Pico")
+    if not args.rate:
+        args.rate = 400_000_000 if pico else 500_000_000
     if args.sysclk:
         if args.rate > args.sysclk:
             p.error("--rate cannot be above --sysclk")
         args.blast_rate = args.sysclk
     if not args.count and not args.minutes:
         p.error("give --count or --minutes")
-    if not h.CLCAPTURE_EXE.exists():
+    if args.program is h.CLCAPTURE and not h.CLCAPTURE_EXE.exists():
         print(f"CLCapture is not built: {h.CLCAPTURE_EXE}")
         return 2
     out_csv = os.path.join(tempfile.mkdtemp(prefix="la_clk_monitor_"), "clk.csv")

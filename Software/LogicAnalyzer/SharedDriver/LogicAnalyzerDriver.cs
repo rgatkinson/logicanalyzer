@@ -97,8 +97,8 @@ namespace SharedDriver
         //keeps HistoryReserve samples spare, and the post-trigger samples, with HistoryStopMargin more, must come within
         //HistoryMaxPostMicros, which the firmware's trigger interrupt waits for
         const int HistoryReserve = 4096;
-        const int HistoryStopMargin = 1024;
-        const int HistoryMaxPostMicros = 5000;
+        public const int HistoryStopMargin = 1024;
+        public const int HistoryMaxPostMicros = 5000;
         const uint CaptureFlagHistory = 0x1;
 
         //Version 4: CAPTURE_FLAG_FIND_TRIGGER (I21), the device placing an Edge, Complex or Fast trigger where its edge or

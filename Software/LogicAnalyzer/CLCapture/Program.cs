@@ -877,6 +877,10 @@ int List(CLListOptions opts)
             board.MaxFrequency = listed.MaxFrequency;
             board.BlastFrequency = listed.BlastFrequency;
             board.BufferSize = listed.BufferSize;
+
+            // For its history captures, if it has them
+            listed.EnableBreadboxExtensions();
+            board.Modes = ListedMode.Of(listed);
         }
         catch (Exception ex)
         {
@@ -923,6 +927,9 @@ class ExportedCapture
 
 class ListedBoard
 {
+    // Which kind of analyzer this is, for a client that uses others too: DSView's DSCapture, for DSLogics, has the same
+    // list with "dslogic"
+    public string Kind { get; set; } = "pico";
     public string? Port { get; set; }
     public string? SerialNumber { get; set; }
     public string? Version { get; set; }
@@ -930,5 +937,6 @@ class ListedBoard
     public int? MaxFrequency { get; set; }
     public int? BlastFrequency { get; set; }
     public int? BufferSize { get; set; }
+    public ListedMode[]? Modes { get; set; }
     public string? Error { get; set; }
 }

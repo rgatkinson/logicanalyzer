@@ -2149,6 +2149,42 @@ matter for blast captures. For the other modes, measure them with the test sourc
         where the stock chain had given -1 to +1 with an occasional +2 (step 34).
       - `i20_history.py` (asked-for history captures, the path changed with it), 3 a case:
         17 of 17. The solution builds in Debug and CLCapture in Release, 0 errors.
+36. **A client can use a DSLogic as well, 2026-12-25.** The DSView repository now has
+    `DSCapture`, a command line for DreamSourceLab's DSLogic analyzers with CLCapture's
+    arguments, CSV, VCD, JSON and exit codes (its `doc/planning/dslogic-cli.md` says why, and
+    what differs). So that a script can choose between the two, and use either:
+    - **`CLCapture list --json`** also has `Kind` (`pico`; DSCapture's is `dslogic`) and
+      `Modes`: for so many channels, the rates and the samples before and after the trigger.
+      DSCapture's list has the same form. A mode that needs more than the plain arguments says
+      so: `Trigger` (`Blast`), `Option` (`--history`, with `MaxPostMicros` and `PostMargin` for
+      its 5 ms). `CLCapture/ListedMode.cs` makes the modes from the driver's own limits, for
+      which two constants of `LogicAnalyzerDriver` became public. The older keys are as they
+      were.
+    - **`la_harness.py capture --program PATH`** and **`la_clk_monitor.py --program PATH`** run
+      that program instead of this repository's CLCapture. With a DSLogic they send none of the
+      Pico's protocol, as they do after a capture that timed out, and the monitor takes Edge
+      captures at 500 MS/s, which has no 400.
+    - **Checked:** on board 2 (protocol 8's firmware, idle or not), every mode's limits: 69 of
+      69 cases, each limit accepted and one step beyond it refused. The monitor on the Z80
+      emulator's CLK, on board 2's CH3: 4.000 MHz, as the script before the change measured.
+      Both scripts with DSCapture and its fake device, a stopped capture included. 74 unit
+      tests of the scripts, 8 of them new; the other tools' tests as before.
+    - **Not checked:** a real DSLogic. The soak through CLCapture passed only its three cases
+      on board 2 that must not trigger: the Teensy ran the emulator, so the inputs were not
+      idle.
+    - **Open: history captures on board 2 that sometimes failed** with "could not tell where
+      the samples ended (F2)": 10 of some 20 in the first run, 6 of some 20 in another, 36 of
+      60 while board 1 took Complex captures, and none in several hundred others with the same
+      settings. The CLCapture from before this step does it too. Two causes are possible, both
+      by way of the chain line, and they were not told apart:
+      - **Teensy 2130948's pin 2,** wired to board 1's TRG (step 16). That day the Teensy ran
+        Breadbox's Z80 emulator, whose A6 is on that pin. TRG is the chain line behind a diode,
+        so with pin 2 low the line may not get high enough to be seen as the trigger.
+      - **Board 1's own captures,** which raise and lower the same line. To repeat with pin 2
+        off TRG, first one board at a time and then both.
+    - **Until pin 2 is off TRG, no Complex, Fast, history or chained capture on either board**
+      while that Teensy drives the pin: the board's output and the Teensy's work against each
+      other. Edge and Blast captures do not raise the line.
 
 **Building with files from the Breadbox repository: allowed since 2026-12-21 (Bob).** This
 replaces Bob's ruling of 2026-12-19, that this repository must not. Breadbox's Teensy platform

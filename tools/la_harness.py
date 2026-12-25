@@ -35,6 +35,12 @@
 # else the only board attached. `capture` builds CLCapture (Release) first unless --no-build is
 # given, so that the CLCapture run is the one the source describes.
 #
+# Another capture program: `capture --program PATH` runs that one instead, and builds nothing. It
+# must take CLCapture's arguments: another build of CLCapture, or DSCapture, DSView's program for
+# DSLogic analyzers. For a DSLogic, --port is its address as DSCapture's `list` shows it, or left
+# out if it is the only one, and it has no serial number. The other tests are for the Pico's
+# protocol, and take boards only.
+#
 # Expectations (--expect, repeatable). Channel numbers are CLCapture's, from 1:
 #     constant:LEVEL[:CHANNELS]      the channels (default: all) hold LEVEL (0 or 1) throughout
 #     clock:CH:FREQ[:DUTY]           CH is a square wave of FREQ Hz (DUTY, default 0.5); every
@@ -67,7 +73,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CLCAPTURE_PROJECT = REPO_ROOT / "Software" / "LogicAnalyzer" / "CLCapture" / "CLCapture.csproj"
-CLCAPTURE_EXE = REPO_ROOT / "Software" / "LogicAnalyzer" / "CLCapture" / "bin" / "Release" / "net8.0" / "CLCapture.exe"
+CLCAPTURE_EXE = REPO_ROOT / "Software" / "LogicAnalyzer" / "CLCapture" / "bin" / "Release" / "net11.0" / "CLCapture.exe"
 
 # The USB IDs in Firmware/LogicAnalyzer_V2/CMakeLists.txt (USBD_VID, USBD_PID).
 USB_VID = 0x1209
@@ -596,6 +602,68 @@ def parse_channels(text):
     return sorted(channels)
 
 
+@dataclass
+class Program:
+    """A program that takes CLCapture's arguments, and which kind of analyzer it is for."""
+    command: list      # the program, as the start of a command line
+    kind: str = "pico" # as its `list --json` says; "dslogic" for DSCapture's
+
+    @property
+    def name(self):
+        return Path(self.command[-1]).stem
+
+    @staticmethod
+    def find(path):
+        """The program at this path. It is asked for its devices, to know the kind."""
+        if not Path(path).is_file():
+            raise HarnessError(f"{path} not found")
+        # In full: Windows does not start a program by a relative path with "/"
+        program = Program([str(Path(path).resolve())])
+        devices = program.devices()
+        if not devices:
+            raise HarnessError(f"{program.name} finds no analyzer")
+        # A CLCapture from before 2026-12-25 does not say
+        program.kind = devices[0].get("Kind", "pico")
+        return program
+
+    def devices(self):
+        """What its `list --json` prints."""
+        try:
+            result = subprocess.run([*self.command, "list", "--json"], capture_output=True, text=True, timeout=60)
+            devices = json.loads(result.stdout)
+        except (OSError, subprocess.TimeoutExpired, ValueError) as ex:
+            raise HarnessError(f"{self.name} does not list its analyzers as CLCapture does: {ex}")
+        if not isinstance(devices, list):
+            raise HarnessError(f"{self.name} does not list its analyzers as CLCapture does")
+        return devices
+
+    def address(self, port, serial_number):
+        """What to give it as the address."""
+        if self.kind == "pico":
+            return choose_port(port, serial_number)
+        if serial_number:
+            raise HarnessError("A DSLogic has no serial number to choose it by; give its address with --port")
+        return port or "auto"
+
+    def check_idle(self, port):
+        """After a capture that was stopped: whether the device can be used again. Returns what is wrong, or None."""
+        if self.kind == "pico":
+            # Cancel byte first, ID request second, never the other way round: if the board were still
+            # armed, the ID request's leading 0x55 would be taken as the cancel and the rest of the frame
+            # would leave the parser holding a lone 0x55, the state F26 describes, which only a power
+            # cycle clears. The 0xFF is dropped by a board that is already idle.
+            send_cancel(port)
+            return None if request_id(port) else "the board no longer answers its ID request and probably needs a power cycle"
+        # The Pico's protocol is not for others. Listing a device opens it
+        for device in self.devices():
+            if port in ("auto", device.get("Port"), device.get("Version")):
+                return device.get("Error")
+        return "the device is gone"
+
+
+CLCAPTURE = Program([str(CLCAPTURE_EXE)])
+
+
 def build_clcapture():
     result = subprocess.run(["dotnet", "build", str(CLCAPTURE_PROJECT), "-c", "Release", "-nologo", "-v", "q"],
                             capture_output=True, text=True)
@@ -603,12 +671,12 @@ def build_clcapture():
         raise HarnessError("dotnet build of CLCapture failed:\n" + result.stdout + result.stderr)
 
 
-def run_clcapture(port, args, out_csv, timeout):
-    """Runs one CLCapture capture. Returns (exit code, output). On timeout, stops it with
-    Ctrl+Break, which its Ctrl+C handler answers by cancelling the capture on the device; if the
-    process must be killed instead, the harness sends the cancel itself. Either way the board is
-    then asked for its ID, so that it is never left armed (F26)."""
-    cmd = [str(CLCAPTURE_EXE), "capture", port, str(args.rate), ",".join(f"{c}:CH{c}" for c in args.channels),
+def run_clcapture(port, args, out_csv, timeout, program=CLCAPTURE):
+    """Runs one capture with CLCapture, or another program like it. Returns (exit code, output, timed
+    out). On timeout, stops it with Ctrl+Break, which its Ctrl+C handler answers by cancelling the
+    capture on the device; if the process must be killed instead, the harness sends the cancel itself.
+    Either way the board is then asked for its ID, so that it is never left armed (F26)."""
+    cmd = [*program.command, "capture", port, str(args.rate), ",".join(f"{c}:CH{c}" for c in args.channels),
            str(args.pre), str(args.post), args.trigger.clcapture_arg(), str(out_csv)]
     if args.bursts > 1:
         cmd += ["-b", str(args.bursts)]
@@ -630,15 +698,10 @@ def run_clcapture(port, args, out_csv, timeout):
         how = "killed"
         proc.kill()
         output, _ = proc.communicate()
-    # Cancel byte first, ID request second, never the other way round: if the board were still
-    # armed, the ID request's leading 0x55 would be taken as the cancel and the rest of the frame
-    # would leave the parser holding a lone 0x55, the state F26 describes, which only a power
-    # cycle clears. The 0xFF is dropped by a board that is already idle.
-    send_cancel(port)
-    if not request_id(port):
-        raise HarnessError(f"No trigger within {timeout} s; CLCapture {how}; the board no longer answers its ID "
-                           "request and probably needs a power cycle")
-    return proc.returncode, output + f"\n[harness: no trigger within {timeout} s; CLCapture {how}; board answers]", True
+    problem = program.check_idle(port)
+    if problem:
+        raise HarnessError(f"No trigger within {timeout} s; {program.name} {how}; {problem}")
+    return proc.returncode, output + f"\n[harness: no trigger within {timeout} s; {program.name} {how}; board answers]", True
 
 
 # ---------------------------------------------------------------------------------------------
@@ -938,21 +1001,23 @@ def cmd_list(args):
 
 
 def cmd_capture(args):
-    port = choose_port(args.port, args.serial)
-    if not args.no_build:
-        build_clcapture()
-    if not CLCAPTURE_EXE.exists():
-        raise HarnessError(f"{CLCAPTURE_EXE} not found; build CLCapture (Release) or drop --no-build")
+    program = Program.find(args.program) if args.program else CLCAPTURE
+    port = program.address(args.port, args.serial)
+    if not args.program:
+        if not args.no_build:
+            build_clcapture()
+        if not CLCAPTURE_EXE.exists():
+            raise HarnessError(f"{CLCAPTURE_EXE} not found; build CLCapture (Release) or drop --no-build")
     out_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.gettempdir()) / "la-harness"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_csv = out_dir / (datetime.datetime.now().strftime("capture-%Y%m%d-%H%M%S-%f") + ".csv")
     print(f"Board on {port}; output {out_csv}")
     started = time.monotonic()
-    code, output, timed_out = run_clcapture(port, args, out_csv, args.timeout)
+    code, output, timed_out = run_clcapture(port, args, out_csv, args.timeout, program)
     elapsed = time.monotonic() - started
     if code != 0 or timed_out:
         print(output.rstrip())
-        raise HarnessError(f"CLCapture failed (exit {code})" + (", no trigger" if timed_out else ""))
+        raise HarnessError(f"{program.name} failed (exit {code})" + (", no trigger" if timed_out else ""))
     if args.verbose:
         print(output.rstrip())
     cap = read_csv(out_csv, args.channels)
@@ -1764,7 +1829,8 @@ def main(argv=None):
 
     sub.add_parser("list", help="list attached boards and their ID replies")
 
-    p = sub.add_parser("capture", help="take a capture with CLCapture and check it")
+    p = sub.add_parser("capture", help="take a capture with CLCapture, or a program like it, and check it")
+    p.add_argument("--program", help="the capture program, such as DSCapture.exe (default: this repository's CLCapture)")
     p.add_argument("--port")
     p.add_argument("--serial", help="the board's USB serial number (default: LA_SERIAL)")
     p.add_argument("--channels", type=parse_channels, required=True, help="e.g. 1-8 or 1,3,5")

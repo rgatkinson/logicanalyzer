@@ -3,9 +3,13 @@
 # Unit tests for la_clk_monitor.py's clock analysis, on synthetic captures. No hardware is needed.
 #
 #     python -m unittest discover -s tools -p "test_*.py"
+import contextlib
+import io
 import unittest
+import unittest.mock
 
 import la_clk_monitor as m
+import la_harness as h
 
 RATE = 400_000_000
 PERIOD = 1 / RATE
@@ -43,6 +47,37 @@ class ClockAnalysisTests(unittest.TestCase):
     def test_no_clock(self):
         self.assertIsNone(m.analyse_clock([0] * 1000, PERIOD, 4_000_000))
         self.assertIsNone(m.analyse_clock([0] * 10 + [1] * 10 + [0] * 10 + [1] * 10, PERIOD, 4_000_000))
+
+
+class ArgumentTests(unittest.TestCase):
+    def run_with(self, kind, *args):
+        """The arguments of the first capture, or None if they were refused. No capture is taken."""
+        seen = []
+
+        def one_capture(args, out_csv):
+            seen.append(args)
+            return {"ok": True, "hz": 4e6, "ppm": 0, "period_min_ns": 250, "period_max_ns": 250, "worst_period_error_ns": 0}, True
+
+        with unittest.mock.patch.object(m, "one_capture", one_capture), \
+             unittest.mock.patch.object(h.Program, "find", lambda path: h.Program([path], kind)), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                m.main(["--program", "Some.exe", "--count", "1", *args])
+            except SystemExit:
+                return None
+        return seen[0]
+
+    def test_rates(self):
+        self.assertEqual(self.run_with("pico", "--serial", "ABC").rate, 400_000_000)
+        self.assertEqual(self.run_with("dslogic").rate, 500_000_000)
+        self.assertEqual(self.run_with("dslogic", "--rate", "100000000").rate, 100_000_000)
+
+    def test_what_belongs_to_which(self):
+        self.assertIsNone(self.run_with("pico"))
+        self.assertIsNone(self.run_with("pico", "--serial", "ABC", "--port", "COM5"))
+        self.assertIsNone(self.run_with("dslogic", "--serial", "ABC"))
+        self.assertIsNone(self.run_with("dslogic", "--sysclk", "399000000"))
+        self.assertEqual(self.run_with("dslogic", "--port", "USB1-4").port, "USB1-4")
 
 
 if __name__ == "__main__":
