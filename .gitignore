@@ -383,3 +383,6 @@ Packages/
 Software/Packages/
 Software/Merged/
 
+
+# Machine-specific clone locations of other repositories (coding-assistant-policies sync).
+/repo-locations.local.json
