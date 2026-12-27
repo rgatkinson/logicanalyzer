@@ -370,6 +370,9 @@ Releases/
 Firmware/LogicAnalyzer/build/
 Firmware/LogicAnalyzer_V2/build/
 
+#Gateware build files
+Gateware/AnalyzerCell/bitstreams/
+
 #Python log
 PythonInitLog.txt
 
