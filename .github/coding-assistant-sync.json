@@ -6,7 +6,7 @@
     ".claude/hooks/_lib.mjs": "fc01c48d7e853a95648016e4dda1d417c21d23c89acf8480cf042b48a6cbb246",
     ".claude/hooks/guard-git.mjs": "931d757446932ed2b2922d8f50e775c21fb47642dd12939dd0da1d28c2a640f6",
     ".claude/hooks/session-start.mjs": "c2fd78a9093a233ed31ced4ff741e06cc71d3c47e3607ea76411bc0a5e12d862",
-    ".github/coding-assistant-policies.md": "27e440af184eb9525cd9233890bba2f6fc7a18c39dd5d400645f4f915e80b78c",
+    ".github/coding-assistant-policies.md": "61bad1468b110af38199c45d9edb4db53c7f1738ecef54385f018ff40bf71f6c",
     ".github/copilot-instructions.md": "615419e1a93596a72b65958e33291caccec5a4317e42780e0539ae3d2c89706a",
     "CLAUDE.md": "fdcca53a2b2fbe314acd3a0a29592d82dfa817d57a7ff97629f9cc7eb94359f6"
   },

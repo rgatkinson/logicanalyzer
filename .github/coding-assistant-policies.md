@@ -110,7 +110,9 @@ Policies shared by every AI coding assistant (Claude Code, GitHub Copilot) acros
 
 - **Report progress during long-running work.** Before starting an operation that will
   take more than a minute or so (a build, a test suite, a hardware capture, a batch of
-  experiments), say what it is and roughly how long it should take. While it runs, keep
+  experiments), say what it is and roughly how long it should take. Give the wall-clock time 
+  at which you expect it to finish as well ("about 35 minutes, until 12:05"): the user often 
+  reads a message later, and cannot otherwise tell when it was sent. While it runs, keep
   the user informed: where the tooling allows, stream its progress (for example, by
   watching its log and reporting each step as it finishes); otherwise check on it at
   intervals suited to its length and say what has finished and what remains. Never
@@ -491,6 +493,10 @@ These apply whenever you run commands in a terminal, and especially in PowerShel
   - **Never `cd` somewhere and then delete `*`.** Put the folder in the delete command:
     `rm -f "${T:?}/review/out/"*`, not `cd "$T/review/out"; rm -f *`. The `:?` stops the
     command if the variable is empty, so it can't turn into a delete from the root.
+  - **Guard every variable in every delete path with `:?`**, including loop variables, and even
+    when the variable was set earlier in the same command:
+    `for f in a b; do rm -f "${T:?}/${f:?}.txt"; done`, not `rm -f "$T/$f.txt"`. One unguarded
+    path is enough to make the whole command prompt.
   - **Better, avoid needing the delete.** Use a new, uniquely named folder for each run
     (`mktemp -d`), or delete by a specific pattern (`*.diff`) rather than `*`.
   - **Don't create scratch folders directly under a drive root** (`C:\foo`, `/c/foo`). Removing
