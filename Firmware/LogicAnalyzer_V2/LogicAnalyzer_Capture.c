@@ -704,6 +704,15 @@ void simple_capture_completed()
 #endif
         exception_restore_handler(NMI_EXCEPTION, oldNMIHandler);
         systick_hw->csr = 0;
+
+        //StopCapture calls this with interrupts off. A SysTick wrap meanwhile (there is one every 42 ms at 400 MHz) leaves
+        //its interrupt pending, and stopping the counter does not clear that. Once interrupts were on again it ran the
+        //handler restored below, the SDK's default, whose breakpoint locked up the board until it was unplugged. So clear it
+#if defined(BUILD_PICO_2)
+        scb_hw->icsr = M33_ICSR_PENDSTCLR_BITS;
+#else
+        scb_hw->icsr = M0PLUS_ICSR_PENDSTCLR_BITS;
+#endif
         exception_restore_handler(SYSTICK_EXCEPTION, oldSysTickHandler);
         burstsMeasured = false;
     }

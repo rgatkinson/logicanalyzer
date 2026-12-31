@@ -152,6 +152,11 @@ endif()
 if(BOARD_TYPE STREQUAL "BOARD_PICO_2")
     message(STATUS "Configuring for Pico 2")
     add_compile_definitions(BUILD_PICO_2)
+    # TinyUSB's workaround for erratum RP2040-E15 starts no bulk send in the last fifth of each USB
+    # frame. The SDK turns it on for both chips, but the RP2350 has the erratum fixed in hardware (its
+    # data sheet, 12.7.2). Without it samples reach the host 16% faster: 886 kB/s, not 764 (measured
+    # 2026-12-30, through a hub). The RP2040 boards above and below need it: do not turn it off there.
+    add_compile_definitions(TUD_OPT_RP2040_USB_DEVICE_UFRAME_FIX=0)
 endif()
 if(BOARD_TYPE STREQUAL "BOARD_PICO_W")
     message(STATUS "Configuring for Pico W without WiFi support")
