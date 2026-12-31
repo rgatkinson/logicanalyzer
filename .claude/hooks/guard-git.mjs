@@ -44,6 +44,8 @@
 //   - In bash, `{` and `}` separate commands only where a command starts, as bash's reserved words do, so `{}` in
 //     `find … -exec git add {} \;` is an argument.
 //
+// Changed by Claude Code, 2026-12-30 (approved): `hash-object` is allowed without -w, which writes the object.
+//
 // This hook is a SECOND layer: every assistant is already told not to change git state. It aims to catch plausible
 // honest mistakes, not to resist a determined adversary, so some exotic routes (Invoke-Expression, docker exec, a
 // script that runs git) are deliberately out of scope.
@@ -314,6 +316,8 @@ function gitVerdict(args, argsFromStdin = false) {
       return (rest[0] ?? "").toLowerCase() === "list" ? null : notReadOnly("sparse-checkout " + rest.join(" "));
     case "rerere": // status, diff, and remaining read; bare `rerere` records, and forget/clear/gc change state
       return ["status", "diff", "remaining"].includes((rest[0] ?? "").toLowerCase()) ? null : notReadOnly("rerere " + rest.join(" "));
+    case "hash-object": // prints an object id; -w, alone or grouped (-wt blob), also writes the object (added 2026-12-30)
+      return selects("-w") ? notReadOnly("hash-object -w") : null;
   }
 
   if (HISTORY.has(sub)) return history([sub, ...rest].join(" "));

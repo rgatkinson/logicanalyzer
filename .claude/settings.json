@@ -89,7 +89,9 @@
       "PowerShell(git --no-pager:*)",
       "Bash(date:*)",
       "PowerShell(Get-Date:*)",
-      "Read(~/.repo-locations.json)"
+      "Read(~/.repo-locations.json)",
+      "Bash(git hash-object:*)",
+      "PowerShell(git hash-object:*)"
     ],
     "deny": [
       "Bash(git commit:*)",
@@ -353,7 +355,11 @@
       "PowerShell(git stash clear:*)",
       "PowerShell(git stash save:*)",
       "PowerShell(git stash branch:*)",
-      "PowerShell(git stash -:*)"
+      "PowerShell(git stash -:*)",
+      "Bash(git hash-object -w:*)",
+      "Bash(git hash-object -w *)",
+      "PowerShell(git hash-object -w:*)",
+      "PowerShell(git hash-object -w *)"
     ]
   },
   "claudeMdExcludes": [
