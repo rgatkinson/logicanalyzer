@@ -98,10 +98,13 @@ bool capturing = false;
 
 //True if the capture running was started over USB
 bool captureFromUSB = false;
-//DTR as the USB host last set it, and whether the host has dropped it since the capture started,
-//as a host does when it closes the port or dies (see tud_cdc_line_state_cb)
+//DTR as the USB host last set it, and whether the host has dropped it since the last byte of the capture's
+//request was read, as a host does when it closes the port or dies (see tud_cdc_line_state_cb, processUSBInput)
 volatile bool usbDtr = false;
 volatile bool usbHostLeft = false;
+//True once a USB host has opened the port, until the next read of its input: part of a frame in messageBuffer is then
+//from the host before it
+volatile bool usbHostArrived = false;
 
 //The system clock the build runs at, and the lowest CMD_BREADBOX_SET_CLOCK may set (I15). The
 //highest is the nominal: the core voltage and the flash timing are set for it, and no faster
@@ -221,6 +224,14 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
     {
         usbHostLeft = true;
         clockRevertPending = true;
+    }
+    else if(dtr && !usbDtr)
+    {
+        //A host has opened the port. What is waiting to be read is from the one before it: input is read only while DTR is
+        //set, so a request that came as that host closed the port is still there. It would now start a capture that nobody
+        //waits for, and this host's first command would be taken as its cancel. A host sets DTR before it sends anything
+        tud_cdc_n_read_flush(itf);
+        usbHostArrived = true;
     }
 
     usbDtr = dtr;
@@ -895,7 +906,6 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
                             captureDeadline = make_timeout_time_ms(requestTimeoutMs);
                             armStart = get_absolute_time();
                             armedLedState = -1;
-                            usbHostLeft = false;
                             sendResponse("CAPTURE_STARTED\n", fromWiFi);
                             capturing = true;
                         }
@@ -1072,6 +1082,21 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 /// @return True if anything is received, false if not
 bool processUSBInput(bool skipProcessing)
 {
+    //Cleared before each byte of a command, not when a capture starts: a host that closes the port once its request has
+    //been read, but before the capture runs, has left too, and the armed loop must see it
+    if(!skipProcessing)
+    {
+        usbHostLeft = false;
+
+        //Drop what the last host left of a frame. If only its final 0x55 was missing, the 0x55 that begins this host's
+        //first frame would complete it
+        if(usbHostArrived)
+        {
+            usbHostArrived = false;
+            bufferPos = 0;
+        }
+    }
+
     //Try to get char
     uint data = getchar_timeout_us(0);
 
