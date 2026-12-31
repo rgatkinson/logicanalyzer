@@ -7,17 +7,20 @@
 //   CH1-CH16   Teensy pins 19, 18, 14, 15, 40, 41, 17, 16, 22, 23, 20, 21, 38, 39, 26, 27
 //              (GPIO6 bits 16-31): signal bits 0-15
 //   CH17-CH20  Teensy pins 1, 0, 24, 25 (GPIO6 bits 2, 3, 12, 13): signal bits 16-19
-//   CH21-CH24  Teensy pins 10, 11, 12, 13 (GPIO7 bits 0, 2, 1, 3): signal bits 20-23
+//   CH21-CH24  Teensy pins 10, 11, 12, 8 (GPIO7 bits 0, 2, 1, 16): signal bits 20-23. (CH24 was on pin 13 until
+//              2026-12-30, when the wires became those of Breadbox's doc/planning/Verification and Validation.md)
 //   GND        Teensy GND
 //
 // and, for chained analysers (plan, I20), a second board's CH1-CH4:
 //
-//   Teensy pins 6, 7, 8, 9 (GPIO7 bits 10, 17, 16, 11): signal bits 20-23 again
+//   Teensy pins 6, 7, 8, 9 (GPIO7 bits 10, 17, 16, 11): signal bits 20, 21, 23, 22 again. CH3 is on pin 8, as board
+//   1's CH24 is. Board 2's CH5 to CH11 and CH16 to CH18 are on pins 32, 2, 3, 4, 33, 5, 29, 28, 31 and 30, which are
+//   held low (pin 2 by its pull-down)
 //
 // The copies are changed by the same store as CH21-CH24, so they change on the same cycle as them.
 //
 // Pin 2 (GPIO9 bit 4) is an extra output, for driving an analyser input other than the 24 above.
-// It is an input (high impedance) from start-up and after idle, and drives only after an ext or
+// It is an input (pulled down) from start-up and after idle, and drives only after an ext or
 // pulses command. Never drive it while it is wired to the analyser's TRG pin: TRG is an output,
 // the analyser's Complex/Fast trigger signal through a diode from GPIO0, and a Teensy output
 // holding it low would fight GPIO0 when a Complex or Fast capture raises it.
@@ -66,9 +69,9 @@
 
 #include <Arduino.h>
 
-static const char* VERSION = "6";      // 2: the clock command; 3: the phase command; 4: bits 20-23 copied to pins 6-9;
+static const char* VERSION = "7";      // 2: the clock command; 3: the phase command; 4: bits 20-23 copied to pins 6-9;
                                         // 5: the bits of a step looked up, not computed (4's steps were too slow);
-                                        // 6: steps on the exact cycle (waitUntil)
+                                        // 6: steps on the exact cycle (waitUntil); 7: bit 23 on pin 8, not 13
 static const uint32_t MAX_RUN_MS = 5000;
 static const uint32_t MIN_STEP_NS = 50;
 // The shortest step, and the shortest half period of a clock, with time in it for waitUntil<true>
@@ -79,17 +82,20 @@ static const uint32_t SIGNAL_BITS_MASK = 0xFFFFFFu;
 
 // Signal bit -> GPIO6 bit, for bits 16-19 (bits 0-15 are GPIO6 bits 16-31)
 static const uint32_t GPIO6_HIGH_BITS[4] = { 2, 3, 12, 13 };
-// Signal bit -> GPIO7 bit, for bits 20-23 (Teensy pins 10, 11, 12, 13)
-static const uint32_t GPIO7_BITS[4] = { 0, 2, 1, 3 };
-// Signal bit -> GPIO7 bit of its copy, for bits 20-23 (Teensy pins 6, 7, 8, 9; a second board's CH1-CH4)
-static const uint32_t GPIO7_COPY_BITS[4] = { 10, 17, 16, 11 };
+// Signal bit -> GPIO7 bit, for bits 20-23 (Teensy pins 10, 11, 12, 8)
+static const uint32_t GPIO7_BITS[4] = { 0, 2, 1, 16 };
+// Signal bit -> GPIO7 bit of its copy, for bits 20-23 (Teensy pins 6, 7, 9, and 8 itself; a second board's CH1, CH2, CH4
+// and CH3)
+static const uint32_t GPIO7_COPY_BITS[4] = { 10, 17, 11, 16 };
 static const uint8_t SIGNAL_PINS[24] = { 19, 18, 14, 15, 40, 41, 17, 16, 22, 23, 20, 21, 38, 39, 26, 27, 1, 0, 24, 25,
-                                         10, 11, 12, 13 };
-static const uint8_t COPY_PINS[4] = { 6, 7, 8, 9 };
+                                         10, 11, 12, 8 };
+static const uint8_t COPY_PINS[3] = { 6, 7, 9 };
+// The other pins wired to the second board: held low, for its inputs not to float
+static const uint8_t LOW_PINS[9] = { 32, 3, 4, 33, 5, 29, 28, 31, 30 };
 static const uint8_t EXT_PIN = 2;
 
 static const uint32_t GPIO6_MASK = 0xFFFF0000u | (1u << 2) | (1u << 3) | (1u << 12) | (1u << 13);
-static const uint32_t GPIO7_MASK = 0xFu | (1u << 10) | (1u << 17) | (1u << 16) | (1u << 11);
+static const uint32_t GPIO7_MASK = 0x7u | (1u << 10) | (1u << 17) | (1u << 16) | (1u << 11);
 
 // The GPIO6 bits of signal bits 16-19, and the GPIO7 bits of signal bits 20-23 and their copies, for each
 // value of those four bits: filled by buildBitTables in setup. Looked up rather than computed, because
@@ -382,7 +388,7 @@ static void handle(char* line)
     else if(!strcmp(cmd, "idle"))
     {
         setSignal(0);
-        pinMode(EXT_PIN, INPUT);
+        pinMode(EXT_PIN, INPUT_PULLDOWN);
         Serial.println("OK idle");
     }
     else if(!strcmp(cmd, "level") && a1)
@@ -502,8 +508,14 @@ void setup()
         digitalWriteFast(pin, LOW);
     }
 
+    for(uint8_t pin : LOW_PINS)
+    {
+        pinMode(pin, OUTPUT);
+        digitalWriteFast(pin, LOW);
+    }
+
     // An input until a command drives it (see the header: it may be wired to an output)
-    pinMode(EXT_PIN, INPUT);
+    pinMode(EXT_PIN, INPUT_PULLDOWN);
 
     Serial.begin(115200);
 }

@@ -2205,6 +2205,15 @@ matter for blast captures. For the other modes, measure them with the test sourc
       today, neither the firmware nor CLCapture. No capture was seen to be triggered by the other
       board: 20 cases of 40 waited for an edge that never comes, 8 of them beside a busy board,
       and all timed out. (Four more cases, board 2 beside a busy board 1, were not run.)
+    - **New wires, 2026-12-30, and `teensy_signal` version 7:** Bob wired the boards as Breadbox's
+      `doc/planning/Verification and Validation.md`, "Wiring", has it. Board 1's CH24 is on Teensy
+      pin 8 now, as board 2's CH3 is, and no longer on pin 13. So signal bit 23 went to pin 8, and
+      its copy with it: board 2's CH1 to CH4 have bits 20, 21, 23 and 22 (`i20_wiring.py`). The
+      pins of board 2's other wires are held low. `stage4_test.py` 57 of 57, `i20_wiring.py` 12
+      of 12, one case of `i20_history.py`, and 60 captures of the signal soak passed.
+    - **The skew of step 16 was the grounds'.** With board 2's own ground added, and one of board
+      1's that had come loose put back, CH1 to CH20 lie within 0.99 ns, CH15 to CH20 among them,
+      which step 16 had 1.7 to 2.1 ns late and put down to the Teensy's pins.
 
 **Building with files from the Breadbox repository: allowed since 2026-12-21 (Bob).** This
 replaces Bob's ruling of 2026-12-19, that this repository must not. Breadbox's Teensy platform
