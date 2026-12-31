@@ -2190,6 +2190,21 @@ matter for blast captures. For the other modes, measure them with the test sourc
     - **Until pin 2 is off TRG, no Complex, Fast, history or chained capture on either board**
       while that Teensy drives the pin: the board's output and the Teensy's work against each
       other. Edge and Blast captures do not raise the line.
+    - **Told apart, 2026-12-30: both were causes.** Pin 2 has been off TRG since 2026-12-29, and
+      the Teensy ran the emulator (`histfail.py`, with the data of that day in the Breadbox
+      repository, `doc/planning/The Pins Measured from Outside Data/2026-12-30 Pico Analyzers`):
+      - **Each board alone: 960 of 960 history captures right,** 480 on each, in eight settings.
+        So the failures of one board by itself were the wire's.
+      - **While the other board took Complex captures of its own: 13 of 480 failed on board 2,
+        and 9 of 480 on board 1,** all with F2.
+    - **Two chained boards must not take captures of their own at the same time,** unless they are
+      Edge or Blast ones without history. Every Complex, Fast and history capture but a chained
+      slave's makes GPIO0 an output (`LogicAnalyzer_Capture.c`), and the chain header joins the
+      two boards' GPIO0. Two outputs then work against each other. One capture chained over both
+      boards is right: there the slave leaves its GPIO0 an input. Nothing refuses the other way
+      today, neither the firmware nor CLCapture. No capture was seen to be triggered by the other
+      board: 20 cases of 40 waited for an edge that never comes, 8 of them beside a busy board,
+      and all timed out. (Four more cases, board 2 beside a busy board 1, were not run.)
 
 **Building with files from the Breadbox repository: allowed since 2026-12-21 (Bob).** This
 replaces Bob's ruling of 2026-12-19, that this repository must not. Breadbox's Teensy platform

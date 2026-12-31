@@ -13,9 +13,11 @@ The comment at the top of each script says what it checks and how to run it.
 - **Most need the hardware:** an analyser board, and the test Teensy running
   [`teensy_signal`](../teensy_signal/teensy_signal.cpp), wired as its header says. Those named
   `i20_*` need two chained boards.
-- **Check that `teensy_signal` is what the Teensy runs.** Its pin 2 is wired to board 1's TRG
-  output. Under any firmware that drives that pin, take no Complex, Fast, history or chained
-  captures on either board (plan, step 36).
+- **Check that `teensy_signal` is what the Teensy runs.** (Its pin 2 was wired to board 1's TRG
+  output until 2026-12-29. If it ever is again: under any firmware that drives that pin, take no
+  Complex, Fast, history or chained captures on either board.)
+- **While two boards are chained, only one of them may take a Complex, Fast or history capture of
+  its own at a time** (plan, step 36, "Two chained boards").
 - **Some name this bench's own boards,** by serial number or COM port: the `regress_*.sh`
   scripts, `tc.py`, `evcheck.py`, `step_probe.py` and the `ts_cap*.py` scripts. The Teensy's
   serial number is in `stage1_test.py`, for the many scripts that import it, and in a few others.
