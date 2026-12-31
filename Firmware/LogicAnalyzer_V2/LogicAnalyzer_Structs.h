@@ -55,7 +55,8 @@
     //CAPTURE_FLAG_FIND_TRIGGER and STATUS_FLAG_TRIGGER_NOT_FOUND (I21). Version 5: CAPTURE_FLAG_RLE (I18).
     //Version 6: a history capture's Edge trigger on the trigger input (index 24, rising), for a chained board,
     //and the status block's triggerInputOffset (I20). Version 7: CAPTURE_FLAG_WIDE_STAMPS (F64). Version 8:
-    //CAPTURE_FLAG_BURST_EDGES (U1), and CHIP, CHIP_REVISION and ROM_VERSION in the info reply (U11)
+    //CAPTURE_FLAG_BURST_EDGES (U1), and CHIP, CHIP_REVISION and ROM_VERSION in the info reply (U11); since firmware 7.0
+    //FIRMWARE and BUILD there too. A host must ignore keys it does not know
     #define BREADBOX_PROTOCOL_VERSION 8
 
     //May follow the CAPTURE_REQUEST of CMD_BREADBOX_CAPTURE, little-endian as laid out here. A later

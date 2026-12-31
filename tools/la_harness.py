@@ -994,6 +994,8 @@ def cmd_list(args):
     for b in boards:
         try:
             reply = request_id(b.device)
+            build = (breadbox_info(b.device) or {}).get("BUILD") if reply and "_BREADBOX_" in reply[0] else None
+            reply += [f"BUILD:{build}"] if build else []
         except Exception as ex:  # a port held by another program, for one
             reply = [f"<{ex}>"]
         print(f"{b.serial_number}  {b.device}  " + (" ".join(reply) if reply else "<no reply>"))

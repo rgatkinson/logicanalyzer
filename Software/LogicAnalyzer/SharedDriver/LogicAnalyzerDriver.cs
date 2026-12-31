@@ -64,6 +64,10 @@ namespace SharedDriver
         #region Variables
         //General data
         bool capturing = false;
+        // Whether the capture's reply has been read to the end of its status block: the device is idle then
+        volatile bool replyRead = false;
+        // The system clock SetSystemClock last set, 0 for the nominal: the device drops it when the port closes
+        uint systemClockSet = 0;
         bool isNetwork;
         string? version;
         int channelCount;
@@ -187,6 +191,8 @@ namespace SharedDriver
                         case "SYSCLK_MIN": info.SystemClockMinHz = uint.Parse(value); break;
                         case "SYSCLK_MAX": info.SystemClockMaxHz = uint.Parse(value); break;
                         case "SERIAL": info.Serial = value; break;
+                        case "FIRMWARE": info.Firmware = value; break;
+                        case "BUILD": info.Build = value; break;
                         case "TEMP": info.TemperatureC = double.Parse(value, System.Globalization.CultureInfo.InvariantCulture); break;
                         case "CHIP": info.Chip = value; break;
                         case "CHIP_REVISION": info.ChipRevision = int.Parse(value); break;
@@ -233,6 +239,7 @@ namespace SharedDriver
                     return false;
 
                 breadbox.SystemClockHz = uint.Parse(reply.Substring(6));
+                systemClockSet = hz;
                 return ReadRates();
             }
             catch
@@ -622,6 +629,7 @@ namespace SharedDriver
                 if (result == "CAPTURE_STARTED")
                 {
                     capturing = true;
+                    replyRead = false;
                     int generation = Interlocked.Increment(ref captureGeneration);
                     bool runs = withStatus && (flags & CaptureFlagRunLength) != 0;
                     bool wideStamps = withStatus && (flags & CaptureFlagWideStamps) != 0;
@@ -675,6 +683,7 @@ namespace SharedDriver
                 {
                     ReadExactly(stream, port, 1, deadline);
                     status = ReadStatus(stream, port, deadline);
+                    replyRead = true;
                     status.CrcMatches = BreadboxCrc32.Compute(ReadOnlySpan<byte>.Empty) == status.Crc32;
 
                     throw new InvalidDataException(status.TimedOut ? $"The capture timed out ({CaptureTimeoutMs} ms) before it finished" :
@@ -749,6 +758,7 @@ namespace SharedDriver
                 if (WithStatus)
                 {
                     status = ReadStatus(stream, port, deadline);
+                    replyRead = true;
                     status.CrcMatches = BreadboxCrc32.Compute(sampleBytes.AsSpan(0, sampleBytes.Length - 1)) == status.Crc32;
 
                     if (!status.CrcMatches)
@@ -864,12 +874,13 @@ namespace SharedDriver
                 if (Generation != Volatile.Read(ref captureGeneration))
                     return;
 
+                // Before reporting, as below: who hears of it may start the next capture at once, and must not be told Busy
+                capturing = false;
+
                 if (CaptureCompletedHandler != null)
                     CaptureCompletedHandler(new CaptureEventArgs { Success = true, Session = Session, Status = status });
                 else if (CaptureCompleted != null)
                     CaptureCompleted(this, new CaptureEventArgs { Success = true, Session = Session, Status = status });
-
-                capturing = false;
             }
             catch (Exception ex)
             {
@@ -1289,6 +1300,12 @@ namespace SharedDriver
                 try
                 {
                     readTask?.Wait(ReplyTimeoutMs);
+
+                    // It had ended by itself, by its timeout say, and the reply is read: there is nothing to cancel, and no
+                    // answer would come to wait for
+                    if (replyRead)
+                        return true;
+
                     sp.Write(new byte[] { 0xFF }, 0, 1);
                     sp.BaseStream.Flush();
 
@@ -1323,6 +1340,10 @@ namespace SharedDriver
                     Thread.Sleep(1);
                     sp.Open();
                     baseStream = SerialReadAhead.Over(sp);
+
+                    // The device went back to its nominal clock as the port closed; the next capture is to have the one set
+                    if (systemClockSet != 0 && !SetSystemClock(systemClockSet))
+                        throw new IOException("The device did not take its system clock again");
                 }
 
                 return true;

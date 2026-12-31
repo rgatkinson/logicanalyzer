@@ -2267,6 +2267,30 @@ matter for blast captures. For the other modes, measure them with the test sourc
       Channels 2-24 had no signal. The RP2040 builds were only compiled, and the WiFi ones not
       even that: the SDK's `cyw43-driver` and lwIP are not on this machine.
 
+38. **Many captures on one connection, the clock of chained boards, and versions, 2026-12-31**
+    (Bob's request, after Breadbox's `tools/random_programs/pico_analyzers.py`, which speaks the
+    protocol itself for want of the first two).
+    - **CLCapture `--on-request`** stays connected and takes a capture for each line it reads;
+      `--repeat <n>` takes n, one after the other. Each is answered with its JSON summary, a
+      line. With `-` for the output file the summary has each channel's changes, and there is no
+      file; otherwise the name has `{n}`.
+    - **`--sysclk` works with chained boards:** all are set, or, if one refuses, none.
+    - **Driver fixes that this needed:** a capture could be refused as Busy straight after one
+      that had succeeded; stopping a capture whose reply was already read waited 5 s and
+      reopened the port, which put the clock back; a chained device that failed as another
+      succeeded could hold it up for 10 s.
+    - **Measured on boards 1 and 2,** 42 channels, 92,400 samples at 199.5 MS/s, a random moment
+      between captures: 14 ms a capture with idle inputs, 47 ms with a counter that changes every
+      100 ns (28 channels). 1,500 captures and 400 of a known signal, none failed. The boards
+      line up at 399 MHz as at 400: board 2 0.46 samples late in the mean, as step 32 has it, and
+      each up to a sample off (`tools/bench/pair_on_request.py`).
+    - **Versions:** firmware 7.0, `FIRMWARE_MAJOR` and `FIRMWARE_MINOR` in the firmware's
+      `CMakeLists.txt`, where the rule for raising them is. `FirmwareBuild.cmake` notes the
+      sources each build is from, a commit, with `+` and a hash if they had changes not committed.
+      The info reply has both, as FIRMWARE and BUILD; `list`, CLCapture's output and JSON, and
+      `la_flash.py` show them, and CLCapture warns if chained boards have different builds. The
+      driver takes our firmware from 6.0 to 7.x. Programs built before this refuse 7.0.
+
 **Building with files from the Breadbox repository: allowed since 2026-12-21 (Bob).** This
 replaces Bob's ruling of 2026-12-19, that this repository must not. Breadbox's Teensy platform
 stays in that repository, and others may build on it from there: its `platform/`, whose guide is
@@ -2505,6 +2529,9 @@ Z80 or of Breadbox, and instructions cut short by /RESET.
    - **Decided, 2026-12-19:** `BREADBOX`, between the board name and the version:
      `LOGIC_ANALYZER_PICO_2_BREADBOX_V6_0`. The version stays V6_0 while the protocol is 6.0's
      (Decision 2). Our own version number and build will come in a negotiated ID line (I10).
+   - **Changed, 2026-12-31 (Bob):** compatibility with upstream's software no longer matters, so
+     the firmware has version numbers of its own, from 7.0 (step 38). Decision 2 is changed by
+     this as well: a new protocol need not be hidden from upstream's software any more.
    - **Done the same day:** `FIRMWARE_NAME` in `Firmware/LogicAnalyzer_V2/CMakeLists.txt`, used
      in the ID reply in `LogicAnalyzer.c`. Board 1 runs it: `la_flash.py --expect-id
      PICO_2_BREADBOX_V6_0` passed, and CLCapture, through the stock driver, connected and

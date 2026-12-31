@@ -6,6 +6,7 @@
 # Usage: random_board.py <serial> <seconds> [first seed] [--stop]     or  random_board.py <serial> --only <seed>
 import collections
 import random
+import re
 import struct
 import sys
 import time
@@ -119,9 +120,9 @@ class Board:
         """The ID reply, and nothing before or after it."""
         self.cmd(b"\0")
         got = [self.line() for _ in range(5)]
-        want = [b"LOGIC_ANALYZER_PICO_2_BREADBOX_V6_0", b"FREQ:%d" % (200_000_000 * self.clk // 400_000_000),
+        want = [rb"LOGIC_ANALYZER_PICO_2_BREADBOX_V\d+_\d+", b"FREQ:%d" % (200_000_000 * self.clk // 400_000_000),
                 b"BLASTFREQ:%d" % self.clk, b"BUFFER:%d" % BUF, b"CHANNELS:24"]
-        if got != want:
+        if got[1:] != want[1:] or not re.fullmatch(want[0], got[0]):
             raise Bad(f"ID reply {got}")
         if self.sp.in_waiting:
             raise Bad(f"{self.sp.in_waiting} bytes after the ID reply")

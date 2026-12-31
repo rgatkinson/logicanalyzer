@@ -175,6 +175,25 @@ namespace SharedDriver
         // The master's extensions, once EnableBreadboxExtensions has found them on every device
         public BreadboxInfo? Breadbox { get { return extensions ? connectedDevices[0].Breadbox : null; } }
 
+        // Every device's firmware build, the master's first; null for one that does not say (before firmware 7.0)
+        public string?[] Builds { get { return connectedDevices.Select(d => d.Breadbox?.Build).ToArray(); } }
+
+        // Sets every device's system clock, as LogicAnalyzerDriver.SetSystemClock does one's (I15). If one of them refuses it,
+        // all go back to the nominal, as they must not sample at different rates, and it returns false
+        public bool SetSystemClock(uint hz)
+        {
+            if (!extensions || capturing)
+                return false;
+
+            if (connectedDevices.All(d => d.SetSystemClock(hz)))
+                return true;
+
+            foreach (var dev in connectedDevices)
+                dev.SetSystemClock(0);
+
+            return false;
+        }
+
         // Every device's capture timeout (LogicAnalyzerDriver.CaptureTimeoutMs)
         public uint CaptureTimeoutMs
         {
@@ -420,25 +439,34 @@ namespace SharedDriver
 
         private void Dev_CaptureCompleted(object? sender, CaptureEventArgs e)
         {
+            if (!e.Success)
+            {
+                lock (locker)
+                {
+                    if (!capturing)
+                        return;
+
+                    // From here on the other devices' ends are ignored
+                    capturing = false;
+                    tempCapture = null;
+                }
+
+                // Not under the lock: a device that has just succeeded waits for it on the thread that its stop waits for
+                Parallel.ForEach(connectedDevices, dev => dev.StopCapture());
+
+                // With the device's status and reason, when it has them
+                if (currentCaptureHandler != null)
+                    currentCaptureHandler(new CaptureEventArgs { Success = false, Session = sourceSession, Status = e.Status, ErrorMessage = e.ErrorMessage });
+                else if (CaptureCompleted != null)
+                    CaptureCompleted(this, new CaptureEventArgs { Success = false, Session = sourceSession, Status = e.Status, ErrorMessage = e.ErrorMessage });
+
+                return;
+            }
+
             lock (locker)
             {
                 if (!capturing)
                     return;
-
-                if(!e.Success)
-                {
-                    StopCapture();
-
-                    tempCapture = null;
-
-                    // With the device's status and reason, when it has them
-                    if (currentCaptureHandler != null)
-                        currentCaptureHandler(new CaptureEventArgs { Success = false, Session = sourceSession, Status = e.Status, ErrorMessage = e.ErrorMessage });
-                    else if (CaptureCompleted != null)
-                        CaptureCompleted(this, new CaptureEventArgs { Success = false, Session = sourceSession, Status = e.Status, ErrorMessage = e.ErrorMessage });
-
-                    return;
-                }
 
                 int idx = (int)((sender as LogicAnalyzerDriver).Tag);
 
@@ -507,7 +535,7 @@ namespace SharedDriver
                             {
                                 var destChan = sourceSession.CaptureChannels.First(c => c.ChannelNumber == chan.ChannelNumber + buc * maxChanPerDev);
 
-                                destChan.Samples = starts[buc] == 0 && chan.Samples?.Length == total ? chan.Samples : chan.Samples?.Skip(starts[buc]).Take(total).ToArray();
+                                destChan.Samples = starts[buc] == 0 && chan.Samples?.Length == total ? chan.Samples : chan.Samples?.AsSpan(starts[buc], total).ToArray();
                             }
                         }
                     }

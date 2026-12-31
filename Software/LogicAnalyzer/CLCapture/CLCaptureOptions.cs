@@ -32,7 +32,7 @@ namespace CLCapture
         // with a bad format" (F73)
         [Value(6, Required = true, HelpText = "Trigger definition in the form of \"TriggerType:(Edge, Blast, Fast or Complex),Channel:(base trigger channel),Value:(string containing 1's and 0's indicating each trigger channel's state; for Edge and Blast, 1 for a rising edge or 0 for a falling one)\".")]
         public string? Trigger { get; set; }
-        [Value(7, Required = true, HelpText = "Name of the output file: .csv, .lac, or .vcd (a Value Change Dump on the device's real time scale).")]
+        [Value(7, Required = true, HelpText = "Name of the output file: .csv, .lac, or .vcd (a Value Change Dump on the device's real time scale); or - for none, and the channels' changes in the JSON summary (--json is then implied). With --on-request and --repeat it is -, or has {n} where each capture's number goes.")]
         public string? OutputFile { get; set; }
         [Option('b', "Bursts", Default = 0, HelpText = "Number of bursts to capture (0 or 1 to disable burst mode).")]
         public int BurstCount { get; set; }
@@ -48,8 +48,12 @@ namespace CLCapture
         public bool Json { get; set; }
         [Option("stock", Default = false, HelpText = "Use the stock protocol only, even if the device has the Breadbox extensions.")]
         public bool Stock { get; set; }
-        [Option("sysclk", Default = 0u, HelpText = "Run the device's system clock at this many Hz for the capture (Breadbox extensions, protocol 3), e.g. 399000000, so that a 4 MHz clock's period is 99.75 samples at the blast rate; the rates then follow it (blast: the clock itself). The device returns to its nominal clock when the port closes. 0: leave it.")]
+        [Option("sysclk", Default = 0u, HelpText = "Run the device's system clock at this many Hz for the capture (Breadbox extensions, protocol 3), e.g. 399000000, so that a 4 MHz clock's period is 99.75 samples at the blast rate; the rates then follow it (blast: the clock itself). With chained devices, every one's. The device returns to its nominal clock when the port closes. 0: leave it.")]
         public uint SystemClockHz { get; set; }
+        [Option("on-request", Default = false, HelpText = "Stay connected, and take a capture for each line read from the standard input (empty, or the word capture), until the input ends. Each one's answer is its JSON summary, a line, whether it succeeded or not. Needs --timeout, so that a trigger that never comes cannot hold it up.")]
+        public bool OnRequest { get; set; }
+        [Option("repeat", Default = 0, HelpText = "Stay connected, and take this many captures, one after the other, each with its JSON summary, a line. 0: one, as usual.")]
+        public int Repeat { get; set; }
         [Option("history", Default = false, HelpText = "A history capture (Breadbox extensions, protocol 3): the Edge, Complex or Fast trigger, at any rate up to the device's max. frequency, or up to the blast rate with channels 1-14 only, with pre-trigger samples, the device finding the trigger in the data. Channels 1-6 fit 8-channel samples and 1-14 16-channel ones; the post-trigger samples must take at most 5 ms. With chained ports, every device needs protocol 6: the slaves record too, and are lined up with the master on the chain line.")]
         public bool History { get; set; }
     }

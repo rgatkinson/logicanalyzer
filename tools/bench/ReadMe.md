@@ -61,6 +61,9 @@ They found most of what the plan's step 37 fixed. They need one board that is no
 | `burst_times.py` | The times of measured bursts in a `.vcd` |
 | `busy_core.py` | CLCapture on a CPU core that busy programs share: it must lose nothing |
 
+`pair_on_request.py` is for two chained boards and the Teensy with `teensy_signal`: captures on
+request, at 399 MHz, with the boards' changes lined up.
+
 A failure names its seed: `random_board.py <serial> --only <seed>` repeats that case.
 
 ## Known not to work as they are

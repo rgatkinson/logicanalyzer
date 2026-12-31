@@ -4,7 +4,7 @@
 # touching the board: doc/planning/Engine Review and Improvement Plan.md, Phase 0, step 2.
 #
 #     python tools/la_flash.py Firmware/LogicAnalyzer_V2/build/vs/Release/LogicAnalyzer.uf2
-#     python tools/la_flash.py IMAGE.uf2 --serial A3ACBADF123717BE --expect-id V6_0
+#     python tools/la_flash.py IMAGE.uf2 --serial A3ACBADF123717BE --expect-id V7_0
 #
 # The board: --port, or --serial, or LA_SERIAL in the environment, or else the only board
 # attached. A board already in its bootloader (BOOTSEL) is found by --serial or LA_SERIAL.
@@ -192,6 +192,8 @@ def flash(image, port, serial_number, expect_id, timeout):
     if not reply:
         raise FlashError(f"the board came back on {port} but does not answer its ID request")
     print(f"Board {serial_number} on {port}: {' '.join(reply)}")
+    build = (h.breadbox_info(port) or {}).get("BUILD") if "_BREADBOX_" in reply[0] else None
+    print(f"Its firmware's build: {build or 'it does not say (before 7.0)'}")
     if expect_id and expect_id not in reply[0]:
         raise FlashError(f"the ID reply {reply[0]!r} does not contain {expect_id!r}")
     return 0
@@ -202,7 +204,7 @@ def main(argv=None):
     p.add_argument("image")
     p.add_argument("--port")
     p.add_argument("--serial", help="the board's USB serial number (default: LA_SERIAL)")
-    p.add_argument("--expect-id", help="text the ID reply's first line must contain afterwards, e.g. V6_0")
+    p.add_argument("--expect-id", help="text the ID reply's first line must contain afterwards, e.g. V7_0")
     p.add_argument("--timeout", type=float, default=20.0, help="seconds to wait for each step")
     args = p.parse_args(argv)
     serial_number = args.serial or (None if args.port else os.environ.get("LA_SERIAL"))

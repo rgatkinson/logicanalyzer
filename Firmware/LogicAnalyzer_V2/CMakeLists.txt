@@ -134,13 +134,26 @@ pico_generate_pio_header(${PROJECT_NAME}
 )
 
 pico_set_program_name(LogicAnalyzer "LogicAnalyzer")
-pico_set_program_version(LogicAnalyzer "6.0")
-add_compile_definitions(FIRMWARE_VERSION="V6_0")
+# This firmware's own version (Decision 6 in doc/planning/Engine Review and Improvement Plan.md):
+#   - the minor number goes up with a commit that changes what the firmware does;
+#   - the major number goes up when a program made for the version before would no longer work with it.
+#     Then raise OUR_MAJOR_VERSION in Software/LogicAnalyzer/SharedDriver/VersionValidator.cs too.
+# FIRMWARE_BUILD, which FirmwareBuild.cmake makes, tells two builds of one version apart
+set(FIRMWARE_MAJOR 7)
+set(FIRMWARE_MINOR 0)
+pico_set_program_version(LogicAnalyzer "${FIRMWARE_MAJOR}.${FIRMWARE_MINOR}")
+add_compile_definitions(FIRMWARE_VERSION="V${FIRMWARE_MAJOR}_${FIRMWARE_MINOR}" FIRMWARE_VERSION_NUMBER="${FIRMWARE_MAJOR}.${FIRMWARE_MINOR}")
 # This firmware's own name, in the ID reply between the board name and the version:
-# LOGIC_ANALYZER_PICO_2_BREADBOX_V6_0. The stock software reads only the version at the end (which
-# stays V6_0 while the protocol is 6.0's) and looks for "WIFI" anywhere, so the name must never
-# contain "WIFI". See doc/planning/Engine Review and Improvement Plan.md, Decision 6.
+# LOGIC_ANALYZER_PICO_2_BREADBOX_V7_0. The programs look for "WIFI" anywhere in it to tell a board
+# with WiFi, so the name must never contain that.
 add_compile_definitions(FIRMWARE_NAME="BREADBOX")
+
+add_custom_target(FirmwareBuild
+    COMMAND ${CMAKE_COMMAND} -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/FirmwareBuild/FirmwareBuild.h -P ${CMAKE_CURRENT_LIST_DIR}/FirmwareBuild.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/FirmwareBuild/FirmwareBuild.h
+    COMMENT "Noting which sources this build is from")
+add_dependencies(LogicAnalyzer FirmwareBuild)
+target_include_directories(LogicAnalyzer PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/FirmwareBuild)
 
 pico_enable_stdio_uart(LogicAnalyzer 0)
 pico_enable_stdio_usb(LogicAnalyzer 1)

@@ -65,6 +65,7 @@ class IdTests(unittest.TestCase):
         # The BOARD_NAMEs of LogicAnalyzer_Board_Settings.h, with and without our firmware's name.
         self.assertEqual(f.chip_of_id("LOGIC_ANALYZER_PICO_2_V6_0"), "RP2350")
         self.assertEqual(f.chip_of_id("LOGIC_ANALYZER_PICO_2_BREADBOX_V6_0"), "RP2350")
+        self.assertEqual(f.chip_of_id("LOGIC_ANALYZER_PICO_2_BREADBOX_V7_0"), "RP2350")
         self.assertEqual(f.chip_of_id("LOGIC_ANALYZER_PICO_V6_0"), "RP2040")
         self.assertEqual(f.chip_of_id("LOGIC_ANALYZER_PICO_BREADBOX_V6_0"), "RP2040")
         self.assertEqual(f.chip_of_id("LOGIC_ANALYZER_W_V6_0"), "RP2040")

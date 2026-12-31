@@ -17,6 +17,11 @@ namespace SharedDriver
         public uint SystemClockMaxHz { get; set; }
 
         public string? Serial { get; set; }
+
+        // The firmware's own version, and which sources it was built from: a commit, with + and a hash if they had changes not
+        // committed (FirmwareBuild.cmake). Null before firmware 7.0, which does not say
+        public string? Firmware { get; set; }
+        public string? Build { get; set; }
         public double? TemperatureC { get; set; }
 
         // The chip (protocol 8, U11): RP2350 or RP2040, its SYSINFO revision, and its boot ROM's version; null and 0 when the

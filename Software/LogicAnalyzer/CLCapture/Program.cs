@@ -66,36 +66,63 @@ async Task<int> Capture(CLCaptureOptions opts)
         return -1;
     }
 
+    bool toFile = opts.OutputFile != "-";
+    bool many = opts.OnRequest || opts.Repeat != 0;
     string ext = Path.GetExtension(opts.OutputFile).ToLower();
 
-    if (ext != ".csv" && ext != ".lac" && ext != ".vcd")
+    if (toFile && ext != ".csv" && ext != ".lac" && ext != ".vcd")
     {
         Console.WriteLine("Unsupported output file type. Must be .csv, .lac or .vcd.");
         return -1;
     }
 
-    // Before capturing, not after: a path that cannot be written used to crash the tool once the data had been taken (F66)
-    try
-    {
-        string fullPath = Path.GetFullPath(opts.OutputFile);
-        string? folder = Path.GetDirectoryName(fullPath);
+    // The changes are given in the summary only
+    if (!toFile)
+        opts.Json = true;
 
-        if (folder != null && !Directory.Exists(folder))
-        {
-            Console.WriteLine($"The output file's folder does not exist: {folder}");
-            return -1;
-        }
-
-        if (Directory.Exists(fullPath))
-        {
-            Console.WriteLine($"The output file is a folder: {fullPath}");
-            return -1;
-        }
-    }
-    catch (Exception ex)
+    if (opts.Repeat < 0 || (opts.OnRequest && opts.Repeat != 0))
     {
-        Console.WriteLine($"Invalid output file name: {ex.Message}");
+        Console.WriteLine("--repeat takes the number of captures, and not together with --on-request.");
         return -1;
+    }
+
+    if (opts.OnRequest && opts.TimeoutMs == 0)
+    {
+        Console.WriteLine("--on-request needs --timeout, so that a trigger that never comes cannot hold it up.");
+        return -1;
+    }
+
+    if (many && toFile && !Path.GetFileName(opts.OutputFile).Contains("{n}"))
+    {
+        Console.WriteLine("With --on-request and --repeat the output file's name needs {n}, where each capture's number goes; or give - for no file.");
+        return -1;
+    }
+
+    // Before capturing, not after: a path that cannot be written used to crash the tool once the data had been taken (F66)
+    if (toFile)
+    {
+        try
+        {
+            string fullPath = Path.GetFullPath(opts.OutputFile);
+            string? folder = Path.GetDirectoryName(fullPath);
+
+            if (folder != null && !Directory.Exists(folder))
+            {
+                Console.WriteLine($"The output file's folder does not exist: {folder}");
+                return -1;
+            }
+
+            if (Directory.Exists(fullPath))
+            {
+                Console.WriteLine($"The output file is a folder: {fullPath}");
+                return -1;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Invalid output file name: {ex.Message}");
+            return -1;
+        }
     }
 
     CLChannel[]? channels;
@@ -253,8 +280,7 @@ async Task<int> Capture(CLCaptureOptions opts)
     }
 
     // MultiAnalyzerDriver's conditions (I20): the master's trigger starts every device, through its trigger output, which
-    // only a Complex or Fast trigger drives, or in a history capture an Edge trigger too; no bursts; and each device keeps
-    // its own system clock
+    // only a Complex or Fast trigger drives, or in a history capture an Edge trigger too; and no bursts
     if (chained)
     {
         string? problem = null;
@@ -265,8 +291,6 @@ async Task<int> Capture(CLCaptureOptions opts)
             problem = "A chained history capture takes an Edge, Complex or Fast trigger on the master's channels.";
         else if (opts.BurstCount > 1)
             problem = "A chained capture cannot be taken in bursts.";
-        else if (opts.SystemClockHz > 0)
-            problem = "A chained capture cannot set the system clock.";
 
         if (problem != null)
         {
@@ -344,7 +368,11 @@ async Task<int> Capture(CLCaptureOptions opts)
 
     if (breadboxInfo != null)
         Console.WriteLine($"Breadbox extensions: protocol {breadboxInfo.Protocol}, system clock {breadboxInfo.SystemClockHz} Hz, serial {breadboxInfo.Serial}" +
-                          (breadboxInfo.Chip != null ? $", {breadboxInfo.Chip} stepping {breadboxInfo.Stepping}" : ""));
+                          (breadboxInfo.Chip != null ? $", {breadboxInfo.Chip} stepping {breadboxInfo.Stepping}" : "") +
+                          $", firmware {breadboxInfo.Firmware ?? "before 7.0"}{(breadboxInfo.Build != null ? $" build {breadboxInfo.Build}" : "")}");
+
+    if (breadboxInfo != null && multi != null && multi.Builds.Distinct().Count() > 1)
+        Console.WriteLine($"Warning: the devices have different firmware builds: {string.Join(", ", multi.Builds.Select(b => b ?? "before 7.0"))}.");
 
     if (opts.TimeoutMs > 0)
     {
@@ -379,14 +407,14 @@ async Task<int> Capture(CLCaptureOptions opts)
             return -1;
         }
 
-        if (!single!.SetSystemClock(opts.SystemClockHz))
+        if (!(multi != null ? multi.SetSystemClock(opts.SystemClockHz) : single!.SetSystemClock(opts.SystemClockHz)))
         {
             driver.Dispose();
-            Console.WriteLine($"The device did not set its system clock to {opts.SystemClockHz} Hz: it takes {breadboxInfo.SystemClockMinHz}-{breadboxInfo.SystemClockMaxHz} Hz, in whole kHz its PLL makes exactly.");
+            Console.WriteLine($"{(multi != null ? "One of the devices" : "The device")} did not set its system clock to {opts.SystemClockHz} Hz: it takes {breadboxInfo.SystemClockMinHz}-{breadboxInfo.SystemClockMaxHz} Hz, in whole kHz its PLL makes exactly.");
             return -1;
         }
 
-        Console.WriteLine($"System clock set to {breadboxInfo.SystemClockHz} Hz: blast rate {driver.BlastFrequency}, highest other rate {driver.MaxFrequency}");
+        Console.WriteLine($"System clock set to {breadboxInfo.SystemClockHz} Hz{(multi != null ? " on every device" : $": blast rate {driver.BlastFrequency}")}, highest other rate {driver.MaxFrequency}");
     }
 
     int[] channelNumbers = session.CaptureChannels.Select(c => c.ChannelNumber).ToArray();
@@ -501,6 +529,9 @@ async Task<int> Capture(CLCaptureOptions opts)
         }
     }
 
+    if (many)
+        return await CaptureMany(opts, session, deviceVersion, breadboxInfo, multi);
+
     // Asynchronous continuations: the rest of this method must not run on the driver's read thread, before that thread
     // has cleared its `capturing` (F75)
     captureCompletedTask = new TaskCompletionSource<CaptureEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -562,14 +593,15 @@ async Task<int> Capture(CLCaptureOptions opts)
 
     if (fill > 0)
         Console.WriteLine($"Warning: the first {fill} sample{(fill == 1 ? " was" : "s were")} never taken, as the trigger came too early. " +
-                          (Path.GetExtension(opts.OutputFile).ToLower() == ".vcd" ? "The file shows x (unknown) there." : "The file has filler there, which looks like a steady signal."));
+                          (!toFile ? "The changes begin after them." : ext == ".vcd" ? "The file shows x (unknown) there." : "The file has filler there, which looks like a steady signal."));
 
-    Console.WriteLine("Capture complete, writing output file(s)...");
+    Console.WriteLine(toFile ? "Capture complete, writing output file(s)..." : "Capture complete.");
 
     // Checked before capturing, but the disk can still refuse: report it rather than crash (F66)
     try
     {
-        await WriteOutput(session, opts.OutputFile, status, deviceVersion);
+        if (toFile)
+            await WriteOutput(session, opts.OutputFile, status, deviceVersion);
     }
     catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
     {
@@ -589,6 +621,102 @@ async Task<int> Capture(CLCaptureOptions opts)
     return 0;
 }
 
+// Captures on one connection, for --on-request and --repeat: the same one each time. Each is answered with its JSON summary, a
+// line and nothing else, whether it succeeded or not, and the next can follow. Ends with an error only if no more can be taken
+async Task<int> CaptureMany(CLCaptureOptions opts, CaptureSession session, string deviceVersion, BreadboxInfo? breadboxInfo, MultiAnalyzerDriver? multi)
+{
+    int number = 0;
+    bool lost = false;
+
+    while (!lost && (opts.OnRequest || number < opts.Repeat))
+    {
+        if (opts.OnRequest)
+        {
+            string? request = await Console.In.ReadLineAsync();
+
+            if (request == null)
+                break;
+
+            if (request.Trim() != "" && request.Trim() != "capture")
+            {
+                Console.WriteLine(JsonConvert.SerializeObject(new { success = false, error = $"Unknown request: {request.Trim()}. An empty line or the word capture takes one." }));
+                continue;
+            }
+        }
+
+        number++;
+        string? outputFile = opts.OutputFile == "-" ? null : opts.OutputFile!.Replace("{n}", number.ToString());
+        string? writeError = null;
+        CaptureEventArgs result;
+
+        // The last capture's, which chained devices would copy
+        foreach (var channel in session.CaptureChannels)
+            channel.Samples = null;
+
+        session.Bursts = null;
+        captureCompletedTask = new TaskCompletionSource<CaptureEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = driver!.StartCapture(session, CaptureFinished);
+
+        if (started == CaptureError.None)
+            result = await captureCompletedTask.Task;
+        else
+        {
+            // The settings were checked, and the last capture has ended: so the connection is gone, or the device will not capture
+            result = new CaptureEventArgs { Success = false, Session = session, ErrorMessage = $"The capture could not be started ({started})" };
+            lost = true;
+        }
+
+        if (result.Success && outputFile != null)
+        {
+            try
+            {
+                await WriteOutput(session, outputFile, result.Status, deviceVersion);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                writeError = $"Could not write the output: {ex.Message}";
+            }
+        }
+
+        Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, multi?.CaptureIsHistory ?? session.History, result, writeError, number, outputFile));
+    }
+
+    driver?.Dispose();
+    driver = null;
+    return lost ? -1 : 0;
+}
+
+// Each channel's changes, for the summary: its level at the first sample taken, and the samples from which it has another, each
+// time the opposite. Samples never taken (FillSamples) are left out. By channel number, as asked for
+Dictionary<string, object> Changes(CaptureSession session, int firstSample)
+{
+    var changes = new Dictionary<string, object>();
+
+    foreach (var channel in session.CaptureChannels)
+    {
+        ReadOnlySpan<byte> samples = channel.Samples;
+        var at = new List<int>();
+        byte first = firstSample < samples.Length ? samples[firstSample] : (byte)0;
+        byte level = first;
+
+        for (int position = firstSample; position < samples.Length;)
+        {
+            int same = samples.Slice(position).IndexOfAnyExcept(level);
+
+            if (same < 0)
+                break;
+
+            position += same;
+            level = samples[position];
+            at.Add(position);
+        }
+
+        changes[(channel.ChannelNumber + 1).ToString()] = new { first = (int)first, at };
+    }
+
+    return changes;
+}
+
 // How many of the output's first samples were never taken, because the trigger came before all the pre-trigger samples asked
 // for were there: they are fill. 0 without a status block, as nothing then tells
 int FillSamples(CaptureSession session, CaptureStatus? status)
@@ -599,9 +727,10 @@ int FillSamples(CaptureSession session, CaptureStatus? status)
 // The one-line JSON summary of a capture (--json, I13): what was asked for, what was captured and, with the Breadbox
 // extensions, what the device's status block says. Always the last line of the output
 string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string deviceVersion, BreadboxInfo? info, bool history, CaptureEventArgs result,
-                      string? writeError)
+                      string? writeError, int? number = null, string? outputFile = null)
 {
     var status = result.Status;
+    bool toFile = opts.OutputFile != "-";
 
     var summary = new Dictionary<string, object?>
     {
@@ -613,7 +742,9 @@ string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string devi
         ["serial"] = info?.Serial,
         ["chip"] = info?.Chip,
         ["stepping"] = info?.Stepping,
-        ["output"] = result.Success ? Path.GetFullPath(opts.OutputFile!) : null,
+        // Which sources the firmware is built from; the master's, chained. Null before firmware 7.0
+        ["build"] = info?.Build,
+        ["output"] = result.Success && toFile ? Path.GetFullPath(outputFile ?? opts.OutputFile!) : null,
         ["channels"] = session.CaptureChannels.Select(c => c.ChannelNumber + 1).ToArray(),
         ["requested_rate_hz"] = session.Frequency,
         ["pre_samples"] = session.PreTriggerSamples,
@@ -646,6 +777,17 @@ string CaptureSummary(CLCaptureOptions opts, CaptureSession session, string devi
 
     if (result.Success && session.Bursts != null && session.Bursts.Length > 0)
         summary["bursts"] = session.Bursts.Select(b => new { start = b.BurstSampleStart, end = b.BurstSampleEnd, gap_samples = b.BurstSampleGap, gap_ns = b.BurstTimeGap }).ToArray();
+
+    // Of --on-request and --repeat, from 1
+    if (number != null)
+        summary["capture"] = number;
+
+    if (result.Success && !toFile)
+    {
+        int firstSample = FillSamples(session, status);
+        summary["first_sample"] = firstSample;
+        summary["changes"] = Changes(session, firstSample);
+    }
 
     return JsonConvert.SerializeObject(summary, Formatting.None);
 }
@@ -921,6 +1063,7 @@ int List(CLListOptions opts)
 
             // For its history captures, if it has them
             listed.EnableBreadboxExtensions();
+            board.Build = listed.Breadbox?.Build;
             board.Modes = ListedMode.Of(listed);
         }
         catch (Exception ex)
@@ -937,7 +1080,7 @@ int List(CLListOptions opts)
         Console.WriteLine("No logic analysers found.");
     else
         foreach (var board in boards)
-            Console.WriteLine($"{board.Port,-14} {board.SerialNumber,-18} {board.Version ?? "(" + board.Error + ")"}");
+            Console.WriteLine($"{board.Port,-14} {board.SerialNumber,-18} {board.Version ?? "(" + board.Error + ")"}{(board.Build != null ? " build " + board.Build : "")}");
 
     return 0;
 }
@@ -974,6 +1117,8 @@ class ListedBoard
     public string? Port { get; set; }
     public string? SerialNumber { get; set; }
     public string? Version { get; set; }
+    // Which sources its firmware is built from; not there before firmware 7.0
+    public string? Build { get; set; }
     public int? Channels { get; set; }
     public int? MaxFrequency { get; set; }
     public int? BlastFrequency { get; set; }

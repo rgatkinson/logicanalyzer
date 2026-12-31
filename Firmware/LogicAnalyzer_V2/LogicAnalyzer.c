@@ -11,6 +11,7 @@
 #include "pico/multicore.h"
 #include "LogicAnalyzer.pio.h"
 #include "LogicAnalyzer_Structs.h"
+#include "FirmwareBuild.h"
 #include "LogicAnalyzer_Capture.h"
 #include "hardware/structs/syscfg.h"
 #include "hardware/structs/systick.h"
@@ -859,6 +860,8 @@ void processData(uint8_t* data, uint length, bool fromWiFi)
 
                             sprintf(msg, "PROTOCOL:%d\n", BREADBOX_PROTOCOL_VERSION);
                             sendResponse(msg, fromWiFi);
+                            //The firmware's own version, and which sources it was built from
+                            sendResponse("FIRMWARE:" FIRMWARE_VERSION_NUMBER "\nBUILD:" FIRMWARE_BUILD "\n", fromWiFi);
                             sprintf(msg, "SYSCLK:%lu\n", (unsigned long)clock_get_hz(clk_sys));
                             sendResponse(msg, fromWiFi);
                             sprintf(msg, "SYSCLK_MIN:%lu\n", (unsigned long)MIN_SYS_CLOCK_KHZ * 1000);
