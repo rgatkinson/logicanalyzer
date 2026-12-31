@@ -46,6 +46,23 @@ Build with `dotnet build tools/bench/<folder> -c Release`.
 commands to the copy, and `build_scratch.sh` builds it. `ts_patch.py` and `ts_meas.py` do the
 same for `teensy_signal`, with `ts_build.sh`. None of it is for release.
 
+## Random tests
+
+They found most of what the plan's step 37 fixed. They need one board that is not chained, with
+**TRG wired to CH1 on its input connector and VREF at 3.3 V**, and no Teensy: the firmware that
+`patch_stress.py` makes puts a square wave on TRG, and restarts itself after a hang. Only
+`next_host.py` runs on any firmware, wired or not.
+
+| Script | What it does |
+|---|---|
+| `random_board.py` | Random requests, valid or not, cancels, disconnects and clock changes. It works out what the board must do, and checks every sample |
+| `random_clcapture.py` | Random CLCapture command lines, and the files they write |
+| `next_host.py` | One program leaves at a bad moment, and the next must get its own answer |
+| `burst_times.py` | The times of measured bursts in a `.vcd` |
+| `busy_core.py` | CLCapture on a CPU core that busy programs share: it must lose nothing |
+
+A failure names its seed: `random_board.py <serial> --only <seed>` repeats that case.
+
 ## Known not to work as they are
 
 - `patch_i1.py` expects the firmware as it was on 2026-12-19, and stops on today's.

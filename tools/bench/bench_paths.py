@@ -15,7 +15,8 @@ sys.path.insert(1, TOOLS)
 
 import la_harness  # noqa: E402
 
-CLCAPTURE = str(la_harness.CLCAPTURE_EXE)
+# This repository's Release build, unless LA_CLCAPTURE names another
+CLCAPTURE = os.environ.get("LA_CLCAPTURE", str(la_harness.CLCAPTURE_EXE))
 
 
 def out():
@@ -35,3 +36,15 @@ def signal_copy():
     folder = os.path.join(out(), "teensy_signal")
     shutil.copytree(os.path.join(TOOLS, "teensy_signal"), folder, dirs_exist_ok=True)
     return os.path.join(folder, "teensy_signal.cpp")
+
+
+def lock_board(serial_number):
+    """Keeps a second tester off the board: ends the program if one has it, and otherwise returns a file that must stay open for as long
+    as this one does. Two at once open and close the port under each other, and both report faults that are not there."""
+    import msvcrt
+    file = open(os.path.join(out(), f"{serial_number}.lock"), "w")
+    try:
+        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        sys.exit(f"Another tester has the board {serial_number}")
+    return file

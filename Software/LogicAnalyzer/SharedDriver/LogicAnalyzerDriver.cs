@@ -29,6 +29,8 @@ namespace SharedDriver
         // straight after, at USB full speed about 1 MB/s and less over WiFi, so it is given DataTimeoutMarginMs plus its
         // length at MinBytesPerSecond
         const int ReplyTimeoutMs = 10000;
+        // What every firmware's ID reply begins with (BOARD_NAME follows)
+        const string DeviceNamePrefix = "LOGIC_ANALYZER_";
         const int MinBytesPerSecond = 50_000;
         const int DataTimeoutMarginMs = 5000;
         const int ReplyPollIntervalMs = 10;
@@ -391,14 +393,14 @@ namespace SharedDriver
             sp.WriteBufferSize = 1024 * 1024;
 
             sp.Open();
-            baseStream = sp.BaseStream;
+            baseStream = SerialReadAhead.Over(sp);
 
             OutputPacket pack = new OutputPacket();
             pack.AddByte(0);
 
             baseStream.Write(pack.Serialize());
 
-            version = ReadLine(ReplyTimeoutMs);
+            version = ReadVersionLine();
 
             var devVersion = VersionValidator.GetVersion(version);
 
@@ -775,8 +777,12 @@ namespace SharedDriver
                         timestamps[buc] = tt;
                     }
 
-                    //Next we calculate the ns per sample and the ns per burst
-                    double nsPerSample = 1000000000.0 / Session.Frequency;
+                    //Next we calculate the ns per sample and the ns per burst: from the period the samples were really taken at,
+                    //when the status block gives it. The device's divider goes in steps, so that can differ from the one asked
+                    //for: 133 MS/s is really 133.333, and with it a burst of 90,000 samples was taken to last 1.7 us too long,
+                    //which every gap after it was then short by
+                    double nsPerSample = status != null && status.SamplePeriod256 != 0 && status.SystemClockHz != 0 ?
+                                         status.SamplePeriod256 * 1e9 / (256.0 * status.SystemClockHz) : 1000000000.0 / Session.Frequency;
                     double ticksPerSample = nsPerSample / nsPerTick;
                     double nsPerBurst = nsPerSample * Session.PostTriggerSamples;
 
@@ -814,7 +820,7 @@ namespace SharedDriver
                     {
                         //In case of rollback, we need to adjust the timestamps: by 2^32, the counter's modulus, not 2^32 - 1 (F65)
                         ulong top = timestamps[buc] < timestamps[buc - 1] ? timestamps[buc] + stampModulus : timestamps[buc];
-                        delays[buc - 2] = (UInt64)(((top - timestamps[buc - 1]) - ticksPerBurst) * nsPerTick);
+                        delays[buc - 2] = (UInt64)Math.Round(((top - timestamps[buc - 1]) - ticksPerBurst) * nsPerTick);
                         Debug.WriteLine(delays[buc - 2]);
                     }
 
@@ -1022,6 +1028,37 @@ namespace SharedDriver
             return Encoding.ASCII.GetString(line.ToArray());
         }
 
+        // The first line of the ID reply, which begins with DeviceNamePrefix. If a program before this one quit while the
+        // device was sending it a capture, the rest of that capture can come first (the firmware stops that since 2026-12-30;
+        // upstream's does not). It is binary, so it can hold line ends, and its last bytes are on the version's own line. If
+        // no such line comes, the first one that did is returned, to be reported as what the device said
+        private string ReadVersionLine()
+        {
+            long deadline = Environment.TickCount64 + ReplyTimeoutMs;
+            string? first = null;
+
+            while (true)
+            {
+                string line;
+
+                try
+                {
+                    line = ReadLine((int)Math.Max(1, deadline - Environment.TickCount64));
+                }
+                catch (TimeoutException) when (first != null)
+                {
+                    return first;
+                }
+
+                int start = line.LastIndexOf(DeviceNamePrefix, StringComparison.Ordinal);
+
+                if (start >= 0)
+                    return line.Substring(start);
+
+                first ??= line;
+            }
+        }
+
         // The time left before a deadline, as a stream's ReadTimeout; long.MaxValue is no deadline
         private static int RemainingMs(long deadline, string waitingFor)
         {
@@ -1042,8 +1079,12 @@ namespace SharedDriver
                 return;
 
             //int idx = channel.ChannelNumber;
-            UInt32 mask = (UInt32)1 << ChannelIndex;
-            channel.Samples = samples.Select(s => (s & mask) != 0 ? (byte)1 : (byte)0).ToArray();
+            byte[] levels = new byte[samples.Length];
+
+            for (int sample = 0; sample < levels.Length; sample++)
+                levels[sample] = (byte)((samples[sample] >> ChannelIndex) & 1);
+
+            channel.Samples = levels;
         }
 
         private CaptureRequest ComposeRequest(CaptureSession session, int requestedSamples, CaptureMode mode)
@@ -1149,6 +1190,8 @@ namespace SharedDriver
                             session.TriggerChannel + session.TriggerBitCount <= 16) &&
                     session.LoopCount == 0 &&
                     session.PreTriggerSamples >= historyLimits.MinPreSamples &&
+                    // On its own too: a huge count makes the total wrap to a negative one, within any limit
+                    session.PreTriggerSamples <= historyLimits.MaxPreSamples &&
                     session.PostTriggerSamples >= historyLimits.MinPostSamples &&
                     requestedSamples <= historyLimits.MaxTotalSamples &&
                     session.PostTriggerSamples <= GetHistoryMaxPostSamples(session.Frequency) &&
@@ -1171,6 +1214,8 @@ namespace SharedDriver
                     session.Frequency < MinFrequency ||
                     session.Frequency > MaxFrequency ||
                         session.LoopCount > 254 ||
+                    // As the firmware checks: measured bursts take LoopCount + 2 stamps, whose count is sent as one byte (F5)
+                    (session.MeasureBursts && session.LoopCount > 253) ||
                     (session.BurstEdges && session.LoopCount != 0 && !SupportsBurstEdges)
                     )
                     return false;
@@ -1277,7 +1322,7 @@ namespace SharedDriver
                     sp.Close();
                     Thread.Sleep(1);
                     sp.Open();
-                    baseStream = sp.BaseStream;
+                    baseStream = SerialReadAhead.Over(sp);
                 }
 
                 return true;

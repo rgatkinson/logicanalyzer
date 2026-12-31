@@ -155,6 +155,17 @@ static inline uint32_t rawSample(uint32_t index)
         return ((uint32_t*)captureBuffer)[index];
 }
 
+//Makes a raw sample of the ring what it was before the capture
+static inline void clearRawSample(uint32_t index)
+{
+    if(lastCaptureMode == MODE_8_CHANNEL)
+        captureBuffer[index] = 0;
+    else if(lastCaptureMode == MODE_16_CHANNEL)
+        ((uint16_t*)captureBuffer)[index] = 0;
+    else
+        ((uint32_t*)captureBuffer)[index] = 0;
+}
+
 //Does a raw sample show the trigger's condition?
 static inline bool triggerConditionSeen(uint32_t sample)
 {
@@ -227,6 +238,13 @@ static uint32_t placeFoundTrigger(uint32_t tail, uint32_t maxSize)
         return tail;
 
     lastTriggerNotFound = false;
+
+    //The samples now after the window. If the ring has not wrapped and the window is all of it, or nearly, they are also the
+    //window's first, where no sample was taken: make them fill, as memset left the rest
+    if(!ringWrapped)
+        for(uint32_t i = 0; i < back; i++)
+            clearRawSample((tail + maxSize - i) % maxSize);
+
     return (tail + maxSize - back) % maxSize;
 }
 
@@ -403,9 +421,16 @@ uint32_t find_capture_tail()
         transferCount = CAPTURE_BUFFER_SIZE / 4;
     #endif
 
-    //Add a delay in case the transfer is still in progress (just a safety measure, should not happen)
-    //This is a massive delay in comparison to the needs of the DMA channel, but hey, 5ms is not going to be noticed anywhere :D
-    busy_wait_ms(5);
+    //The last samples may still be on their way: wait until the DMA has taken them from the FIFO, then for its last write, and
+    //for the hand-over if that was the buffer's last. Both take well under a microsecond. A cancelled capture's DMA is
+    //stopped (StopCapture), so its FIFO may never empty, hence the limit. This was a wait of 5 ms, which every capture
+    //paid, and a cancelled one with interrupts off
+    uint32_t began = time_us_32();
+
+    while(!pio_sm_is_rx_fifo_empty(capturePIO, sm_Capture) && time_us_32() - began < 100)
+        tight_loop_contents();
+
+    busy_wait_us_32(2);
 
     //Which DMA channel is busy (in the middle of a transfer), and how far it has got; CAPTURE_TAIL_UNKNOWN if
     //neither is, which GetBuffer then refuses (F2)
@@ -2150,19 +2175,144 @@ void GetCaptureStatus(CAPTURE_STATUS* status)
 //reordered sample is the OR of reorderTable[b][byte b of the raw sample] over its bytes (I18)
 static uint32_t reorderTable[4][256];
 
+//The reordering when its bits move by few different distances, as those of channels asked for in their own order do: each
+//group of bits is moved by one rotation and a mask, for all the samples in a 32-bit word at once
+#define REORDER_MAX_GROUPS 3
+
+typedef struct _REORDER_GROUPS
+{
+    uint32_t count;
+    uint32_t invert;                        //Raw bits to invert first
+    uint32_t rotate[REORDER_MAX_GROUPS];    //Bits to the right, 0-31
+    uint32_t mask[REORDER_MAX_GROUPS];      //The bits it gives, once moved
+} REORDER_GROUPS;
+
+static inline uint32_t reorderWord(const REORDER_GROUPS* groups, uint32_t v)
+{
+    uint32_t moved = 0;
+    v ^= groups->invert;
+
+    for(uint32_t g = 0; g < groups->count; g++)
+        moved |= ((v >> groups->rotate[g]) | (v << ((32 - groups->rotate[g]) & 31))) & groups->mask[g];
+
+    return moved;
+}
+
+//Reorders the whole samples in length bytes from data, in place, a word at a time where they are aligned
+static void reorderRun(const REORDER_GROUPS* groups, uint8_t* data, uint32_t length, uint32_t bytesPerSample)
+{
+    uint8_t* end = data + length;
+
+    //The masks are repeated for each sample in a word, so the lowest sample of a moved word is the sample moved
+    while(data < end && ((uintptr_t)data & 3))
+    {
+        if(bytesPerSample == 1)
+            *data = (uint8_t)reorderWord(groups, *data);
+        else
+            *(uint16_t*)data = (uint16_t)reorderWord(groups, *(uint16_t*)data);
+
+        data += bytesPerSample;
+    }
+
+    uint32_t* word = (uint32_t*)data;
+    uint32_t* lastWord = word + (uint32_t)(end - data) / 4;
+
+    if(groups->count == 1)
+    {
+        //The commonest: channels from the first on, in their order
+        uint32_t invert = groups->invert, rotate = groups->rotate[0], back = (32 - rotate) & 31, mask = groups->mask[0];
+
+        for(; word < lastWord; word++)
+        {
+            uint32_t v = *word ^ invert;
+            *word = ((v >> rotate) | (v << back)) & mask;
+        }
+    }
+    else if(groups->count == 2)
+    {
+        //All 24 channels in their order: GPIO23 to 25 are not theirs, so the last three move further
+        uint32_t invert = groups->invert, rotate0 = groups->rotate[0], back0 = (32 - rotate0) & 31, mask0 = groups->mask[0];
+        uint32_t rotate1 = groups->rotate[1], back1 = (32 - rotate1) & 31, mask1 = groups->mask[1];
+
+        for(; word < lastWord; word++)
+        {
+            uint32_t v = *word ^ invert;
+            *word = (((v >> rotate0) | (v << back0)) & mask0) | (((v >> rotate1) | (v << back1)) & mask1);
+        }
+    }
+    else
+        for(; word < lastWord; word++)
+            *word = reorderWord(groups, *word);
+
+    for(data = (uint8_t*)word; data < end; data += bytesPerSample)
+    {
+        if(bytesPerSample == 1)
+            *data = (uint8_t)reorderWord(groups, *data);
+        else
+            *(uint16_t*)data = (uint16_t)reorderWord(groups, *(uint16_t*)data);
+    }
+}
+
 //Reorders count raw samples, from index start in a ring of maxSize, into channel order in place: the request's channel
-//i to bit i, and the trigger pin's inversion undone. Looking each byte up in tables built for the capture takes a few
-//cycles a sample, where moving each channel's bit in turn took about a microsecond a sample for 24 channels (I18)
+//i to bit i, and the trigger pin's inversion undone. Bits that move by few different distances are moved a word at a time
+//(REORDER_GROUPS); for others each byte is looked up in tables built for the capture, a few cycles a sample, where moving
+//each channel's bit in turn took about a microsecond a sample for 24 channels (I18)
 static void reorderSamples(uint32_t start, uint32_t count, uint32_t maxSize, uint8_t inputBase)
 {
     uint32_t bytesPerSample = lastCaptureMode == MODE_8_CHANNEL ? 1 : (lastCaptureMode == MODE_16_CHANNEL ? 2 : 4);
 
     //If the trigger pin's input was inverted (a rising-edge blast or a falling-edge simple capture), invert its samples
-    //back (not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples)
+    //back (not for the external trigger, which is below INPUT_PIN_BASE and so is not in the samples, nor for a pin beyond
+    //the sample's width: its bit would be the next sample's, where a word of them is moved at once)
     uint32_t invertMask = 0;
 
-    if(lastTriggerPinInverted && lastTriggerPin >= inputBase)
+    if(lastTriggerPinInverted && lastTriggerPin >= inputBase && (uint32_t)(lastTriggerPin - inputBase) < bytesPerSample * 8)
         invertMask = 1u << (lastTriggerPin - inputBase);
+
+    //One for each sample in a word
+    uint32_t repeat = bytesPerSample == 1 ? 0x01010101u : (bytesPerSample == 2 ? 0x00010001u : 1u);
+    REORDER_GROUPS groups = { .count = 0, .invert = invertMask * repeat };
+    bool grouped = true;
+
+    for(uint8_t pin = 0; pin < lastCapturePinCount && grouped; pin++)
+    {
+        uint32_t raw = (uint32_t)(lastCapturePins[pin] - inputBase);
+
+        if(raw >= bytesPerSample * 8)
+            continue;
+
+        uint32_t rotate = (raw - pin) & 31;
+        uint32_t g = 0;
+
+        while(g < groups.count && groups.rotate[g] != rotate)
+            g++;
+
+        if(g == groups.count)
+        {
+            grouped = g < REORDER_MAX_GROUPS;
+
+            if(!grouped)
+                break;
+
+            groups.rotate[g] = rotate;
+            groups.mask[g] = 0;
+            groups.count++;
+        }
+
+        groups.mask[g] |= (1u << pin) * repeat;
+    }
+
+    if(grouped)
+    {
+        //Every bit already where it belongs, and none to clear?
+        if(groups.count == 1 && groups.rotate[0] == 0 && groups.mask[0] == 0xFFFFFFFFu && groups.invert == 0)
+            return;
+
+        uint32_t beforeEnd = count < maxSize - start ? count : maxSize - start;
+        reorderRun(&groups, captureBuffer + start * bytesPerSample, beforeEnd * bytesPerSample, bytesPerSample);
+        reorderRun(&groups, captureBuffer, (count - beforeEnd) * bytesPerSample, bytesPerSample);
+        return;
+    }
 
     //Raw bit r is the pin inputBase + r. A channel whose pin is beyond the sample's width reads 0, as before
     memset(reorderTable, 0, bytesPerSample * sizeof(reorderTable[0]));

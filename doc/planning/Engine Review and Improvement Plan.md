@@ -2214,6 +2214,58 @@ matter for blast captures. For the other modes, measure them with the test sourc
     - **The skew of step 16 was the grounds'.** With board 2's own ground added, and one of board
       1's that had come loose put back, CH1 to CH20 lie within 0.99 ns, CH15 to CH20 among them,
       which step 16 had 1.7 to 2.1 ns late and put down to the Teensy's pins.
+37. **Random stress tests, and speed, 2026-12-30 and 31** (Bob's request), on a third board:
+    serial BA9B329873626461, not chained, TRG wired to its CH1. The tests are in `tools/bench`
+    ("Random tests" in its ReadMe.md). They compare each reply with what the request must give,
+    and each edge with a wave from the board's own clock.
+    - **The capture engine itself had no fault:** no sample lost, and every edge in its place. The
+      last long run, 90 minutes, had 28,135 random cases and 1.4 million edges. Its 8 failures
+      were the tester's, which did not wait for a stock capture's data; it does now.
+    - **Firmware bugs fixed,** all older than this step:
+      - cancelling a measured burst capture locked up the board, in some 13% of cases once it
+        had been armed for 42 ms: a SysTick interrupt was left pending without its handler;
+      - a host that left around its request could leave the board armed for the next one;
+      - a host that left while its data was sent left the rest of it to the next one, up to the
+        whole capture;
+      - a capture of the whole buffer with its trigger found in the samples
+        (`CAPTURE_FLAG_FIND_TRIGGER`) had some of its last samples at its start, as fill.
+    - **Driver and CLCapture bugs fixed:**
+      - **data was lost on a busy PC.** Windows' USB serial driver drops 64-byte packets while
+        no read waits for them. On a CPU core shared with two busy programs every full raw
+        capture failed. `SerialReadAhead` now keeps 256 reads waiting, a whole reply's worth:
+        12 of 12 were right. This is the loss that step 24 met at the end of replies;
+      - the gaps between measured bursts were worked out from the rate asked for, not the real
+        one: up to 5 us wrong over four bursts of 90,000 samples at 133 MS/s, now 10 ns;
+      - 255 measured bursts, a history capture's huge pre-trigger count and an empty channel
+        list were reported as the device's fault, or with no reason.
+    - **Speed.** On the Pico 2, TinyUSB's workaround for erratum RP2040-E15 is off, as the RP2350
+      does not have the erratum: 850 to 870 KB/s, not 736. Larger CDC buffers and refilling one packet
+      buffer while the other is sent gained next to nothing: the host takes some 14 packets a
+      millisecond. This replaces step 31's guess that more would need another USB layer.
+    - **The rest of a capture's time,** for a full buffer of 8 channels that compresses well, from
+      the request to the end of the reply: 60 ms before, 8 ms after. The wait of 5 ms that ended
+      each capture is now 2 us. The reordering and the search for runs work on 32-bit words
+      (`tools/test_sample_processing.py` compares them with plain versions), and the DMA's
+      sniffer computes the CRC. CLCapture's whole run with a full `.csv`: 206 ms before, some
+      145 after.
+    - **Soaks of the normal build:** `la_harness.py`'s Breadbox soak, without channel 1, passed
+      42,546 of 42,550. The 4 failures were each one 64-byte packet short. The harness keeps no
+      reads waiting, so this is most likely the same loss in Windows' driver: a program with 256
+      reads waiting, run by turns with the last 22,550, lost nothing in 7,241 full raw captures
+      (2.9 GB). At the harness's rate it might have met two or so losses, so that alone does not
+      prove it.
+    - **Not fixed, for Bob to decide:**
+      - `la_harness.py` can still lose a packet that way, and then reports a failed capture;
+      - a history capture whose pattern is already there when it is armed puts its trigger 32
+        samples before the trigger input rose, the end of its search. The status block's
+        `triggerInputOffset` tells;
+      - `armedMicros` wraps after 71 minutes;
+      - samples of 24 channels are sent as 4 bytes. Sending only the bits asked for would save a
+        quarter there, and up to seven eighths for one channel that changes too often for runs.
+        That is a new encoding, so a protocol change.
+    - **Not checked:** the GUI and TerminalCapture, which use the same driver, were only built.
+      Channels 2-24 had no signal. The RP2040 builds were only compiled, and the WiFi ones not
+      even that: the SDK's `cyw43-driver` and lwIP are not on this machine.
 
 **Building with files from the Breadbox repository: allowed since 2026-12-21 (Bob).** This
 replaces Bob's ruling of 2026-12-19, that this repository must not. Breadbox's Teensy platform

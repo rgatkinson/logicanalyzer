@@ -15,6 +15,8 @@
 #include "hardware/structs/syscfg.h"
 #include "hardware/structs/systick.h"
 #include "tusb.h"
+#include "hardware/structs/usb.h"
+#include "hardware/structs/usb_dpram.h"
 #include "pico/unique_id.h"
 #include "pico/bootrom.h"
 #include "hardware/adc.h"
@@ -210,6 +212,50 @@ void sendResponse(const char* response, bool toWiFi)
         printf(response);
 }
 
+/// @brief Empties the packet that the USB controller holds for a host which has left. It would keep it until the next host
+/// reads, which would take its 64 bytes for the start of the answer to its own first command. The packet stays, with no data:
+/// its number (DATA0 or DATA1) must still be used up, or TinyUSB's next packet would be dropped as one sent before.
+/// Only on the RP2350: the RP2040's abort does not work on its first steppings (erratum RP2040-E2)
+static void emptyWaitingPacket()
+{
+    #if defined (BUILD_PICO_2)
+
+        //The endpoint of the CDC data to the host in the SDK's descriptors (stdio_usb_descriptors.c, USBD_CDC_EP_IN: 0x82)
+        const uint endpoint = 2;
+        const uint32_t abortBit = 1u << (2 * endpoint);
+        io_rw_32* control = &usb_dpram->ep_buf_ctrl[endpoint].in;
+        uint32_t interrupts = save_and_disable_interrupts();
+
+        if(*control & USB_BUF_CTRL_AVAIL)
+        {
+            //While it is aborted the controller answers the host's reads with NAK, and leaves the packet alone
+            uint32_t began = time_us_32();
+            hw_set_bits(&usb_hw->abort, abortBit);
+
+            while(!(usb_hw->abort_done & abortBit) && time_us_32() - began < 1000)
+                tight_loop_contents();
+
+            uint32_t packet = *control;
+
+            //It may have been sent just before
+            if((usb_hw->abort_done & abortBit) && (packet & USB_BUF_CTRL_AVAIL))
+            {
+                //The available bit last, and later, as the controller runs at another clock (data sheet, 12.7.3.7.1)
+                packet &= ~(USB_BUF_CTRL_LEN_MASK | USB_BUF_CTRL_AVAIL);
+                *control = packet;
+                busy_wait_at_least_cycles(12);
+                *control = packet | USB_BUF_CTRL_AVAIL;
+            }
+
+            usb_hw->abort_done = abortBit;
+            hw_clear_bits(&usb_hw->abort, abortBit);
+        }
+
+        restore_interrupts(interrupts);
+
+    #endif
+}
+
 /// @brief TinyUSB callback for the host's SET_CONTROL_LINE_STATE requests. A host sets DTR when
 /// it opens the port and clears it when it closes the port, including when the program that had
 /// it open dies. A drop from set to clear is recorded, so that an armed capture whose host has
@@ -224,6 +270,11 @@ void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
     {
         usbHostLeft = true;
         clockRevertPending = true;
+
+        //What is waiting to be sent was for it. Now, not when the next host sets DTR: that one starts to read a little before
+        //it does
+        tud_cdc_n_write_clear(itf);
+        emptyWaitingPacket();
     }
     else if(dtr && !usbDtr)
     {
@@ -279,6 +330,8 @@ static uint32_t scaledRate(uint32_t nominalRate)
 /// it runs on this core (F34, I7). Interrupts are on again between passes, so the USB interrupt and
 /// the task still run while a long transfer waits for the host. No capture is running when this is
 /// called, so no capture interrupt is held up.
+/// It sends only a capture's data, and stops once the host that asked for the capture has left (usbHostLeft):
+/// another may have opened the port since, and would take the rest for the answer to its own first command.
 /// @param data Buffer of data to transfer
 /// @param len Length of the buffer
 void cdc_transfer(unsigned char* data, int len)
@@ -291,6 +344,12 @@ void cdc_transfer(unsigned char* data, int len)
     {
         bool connected = true;
         uint32_t interrupts = save_and_disable_interrupts();
+
+        if(usbHostLeft)
+        {
+            restore_interrupts(interrupts);
+            break;
+        }
 
         int avail = (int) tud_cdc_write_available();
 
@@ -351,6 +410,58 @@ static uint32_t crc32Update(uint32_t crc, const uint8_t* data, uint32_t len)
         crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
 
     return ~crc;
+}
+
+/// @brief The CRC-32 of a capture's samples as they were sent, as crc32Update gives it, computed by the DMA's sniffer: a word
+/// takes it a cycle or two, where crc32Update takes 9 a byte, 9 ms for a full buffer
+/// @param buffer The capture buffer
+/// @param first Byte index of the first sample
+/// @param length Bytes of samples, from first, wrapping at the end of the buffer
+static uint32_t crc32Samples(const uint8_t* buffer, uint32_t first, uint32_t length)
+{
+    uint32_t beforeEnd = length < CAPTURE_BUFFER_SIZE - first ? length : CAPTURE_BUFFER_SIZE - first;
+    int channel = dma_claim_unused_channel(false);
+
+    if(channel < 0)
+        return crc32Update(crc32Update(0, buffer + first, beforeEnd), buffer, length - beforeEnd);
+
+    static uint32_t sink;
+    dma_sniffer_enable(channel, DMA_SNIFF_CTRL_CALC_VALUE_CRC32R, true);
+    dma_sniffer_set_output_reverse_enabled(true);
+    dma_sniffer_set_output_invert_enabled(true);
+    dma_sniffer_set_data_accumulator(0xFFFFFFFFu);
+
+    for(int part = 0; part < 2; part++)
+    {
+        const uint8_t* data = part == 0 ? buffer + first : buffer;
+        uint32_t left = part == 0 ? beforeEnd : length - beforeEnd;
+
+        while(left)
+        {
+            //Words where the data is aligned to them; bytes before and after
+            uint32_t misaligned = (uintptr_t)data & 3;
+            bool words = !misaligned && left >= 4;
+            uint32_t bytes = words ? left & ~3u : (misaligned && 4 - misaligned < left ? 4 - misaligned : left);
+
+            dma_channel_config config = dma_channel_get_default_config(channel);
+            channel_config_set_transfer_data_size(&config, words ? DMA_SIZE_32 : DMA_SIZE_8);
+            channel_config_set_read_increment(&config, true);
+            channel_config_set_write_increment(&config, false);
+            channel_config_set_sniff_enable(&config, true);
+            //No completion flag: it would stay set, and the next capture to claim the channel would take its handler at once
+            channel_config_set_irq_quiet(&config, true);
+            dma_channel_configure(channel, &config, &sink, data, words ? bytes / 4 : bytes, true);
+            dma_channel_wait_for_finish_blocking(channel);
+
+            data += bytes;
+            left -= bytes;
+        }
+    }
+
+    uint32_t crc = dma_sniffer_get_data_accumulator();
+    dma_sniffer_disable();
+    dma_channel_unclaim(channel);
+    return crc;
 }
 
 /// @brief Reads the die temperature (I19)
@@ -450,15 +561,7 @@ static void sendStatusBlock(uint8_t* buffer, uint32_t first, uint32_t length, ui
     }
 
     //Over the same bytes, in the same order, as the samples were sent: decoded, if they were sent as runs (I18)
-    if(length == 0)
-        block.crc32 = crc32Update(0, NULL, 0);
-    else if(first + length > CAPTURE_BUFFER_SIZE)
-    {
-        block.crc32 = crc32Update(0, buffer + first, CAPTURE_BUFFER_SIZE - first);
-        block.crc32 = crc32Update(block.crc32, buffer, (first + length) - CAPTURE_BUFFER_SIZE);
-    }
-    else
-        block.crc32 = crc32Update(0, buffer + first, length);
+    block.crc32 = length == 0 ? crc32Update(0, NULL, 0) : crc32Samples(buffer, first, length);
 
     cdc_transfer((unsigned char*)&block, sizeof(block));
 }
@@ -488,19 +591,51 @@ static inline uint32_t varintLength(uint32_t value)
     return bytes;
 }
 
-/// @brief The length of the run of equal samples starting at byte index pos, at most `left` samples
+/// @brief The length of the run of equal samples starting at byte index pos, at most `left` samples. Where the samples are
+/// aligned to words it compares a word at a time
 static inline uint32_t runLength(const uint8_t* buffer, uint32_t pos, uint32_t left, uint32_t bytesPerSample)
 {
     uint32_t value = ringSample(buffer, pos, bytesPerSample);
+    uint32_t same = bytesPerSample == 1 ? value * 0x01010101u : (bytesPerSample == 2 ? value * 0x00010001u : value);
+    uint32_t perWord = 4 / bytesPerSample;
     uint32_t run = 1;
 
-    for(pos += bytesPerSample; run < left; run++, pos += bytesPerSample)
+    pos += bytesPerSample;
+
+    while(run < left)
     {
         if(pos >= CAPTURE_BUFFER_SIZE)
             pos = 0;
 
+        if(!(pos & 3) && left - run >= perWord)
+        {
+            const uint32_t* word = (const uint32_t*)(buffer + pos);
+            uint32_t most = (left - run) / perWord;
+
+            if(most > (CAPTURE_BUFFER_SIZE - pos) / 4)
+                most = (CAPTURE_BUFFER_SIZE - pos) / 4;
+
+            uint32_t words = 0;
+
+            while(words + 4 <= most && ((word[words] ^ same) | (word[words + 1] ^ same) | (word[words + 2] ^ same) | (word[words + 3] ^ same)) == 0)
+                words += 4;
+
+            while(words < most && word[words] == same)
+                words++;
+
+            if(words)
+            {
+                run += words * perWord;
+                pos += words * 4;
+                continue;
+            }
+        }
+
         if(ringSample(buffer, pos, bytesPerSample) != value)
             break;
+
+        run++;
+        pos += bytesPerSample;
     }
 
     return run;
@@ -1307,8 +1442,14 @@ int main()
             CaptureKeepAlive();
             #endif
 
+            //Has the USB host that asked for the capture left as it finished? Then its data is for nobody
+            if(!IsCapturing() && captureFromUSB && usbHostLeft)
+            {
+                capturing = false;
+                LED_ON();
+            }
             //Is the PIO units still working?
-            if(!IsCapturing())
+            else if(!IsCapturing())
             {
                 //Retrieve the capture buffer and get info about it.
                 uint32_t length, first;
