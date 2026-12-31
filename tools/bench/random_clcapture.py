@@ -106,11 +106,11 @@ def read_file(path, n):
             if now <= last and last > 0:
                 raise Bad(f"VCD time {now} after {last}")
             last = now
-        elif line and line[0] in "01":
-            seq = out[line[1:]]
-            if seq and seq[-1][1] == int(line[0]):
+        elif line and line[0] in "01x":
+            seq, level = out[line[1:]], None if line[0] == "x" else int(line[0])
+            if seq and seq[-1][1] == level:
                 raise Bad(f"VCD repeats a level at {now}")
-            seq.append((now, int(line[0])))
+            seq.append((now, level))
     return "changes", [out[i] for i, _ in ids], last
 
 
@@ -165,19 +165,30 @@ def one(rng):
     if "crc_matches" in info and not info["crc_matches"]:
         raise Bad("CRC")
     clock = info.get("system_clock_hz")
+    if clock and (info["device_trigger_index"] > info["valid_pre_samples"]) != ("never taken" in text):
+        raise Bad(f"{info['device_trigger_index']} samples before the trigger, {info['valid_pre_samples']} of them real, and the warning is {'there' if 'never taken' in text else 'missing'}")
     step = info["sample_period_256"] / 256 if clock else None  # Clocks
     if got[0] == "samples":
         if any(len(s) != total for s in got[1]):
             raise Bad(f"{[len(s) for s in got[1]][:3]} samples in the file, {total} due")
         idle = [c for c, s in zip(order, got[1]) if c != 1 and any(s)]
     else:
-        idle = [c for c, s in zip(order, got[1]) if c != 1 and s != [(0, 0)]]
+        # Samples never taken are x on every channel, up to exactly the first one taken; and CLCapture says how many
+        taken = info["pre_samples"]
+        fill = max(0, info["device_trigger_index"] - info["valid_pre_samples"]) if clock else 0
+        start = round(min(fill, taken) * info["sample_period_256"] * 1e12 / (256 * clock)) if fill else 0
+        if any([t for t, v in s if v is None] != ([0] if fill else []) or (fill and s[1][0] != start) for s in got[1]):
+            raise Bad(f"{fill} samples never taken, to {start} ps, but the VCD has {[s[:2] for s in got[1]][:3]}")
+        stats["VCDs with x" if fill else "VCDs without x"] += 1
+        got = (got[0], [s[1:] if fill else s for s in got[1]], got[2])
+        idle = [c for c, s in zip(order, got[1]) if c != 1 and s != [(start, 0)]]
     if idle:
         raise Bad(f"idle channels {idle} not low")
     if 1 in order and period and step and bursts > 1 and "--burst-edges" in a["opts"] and "-m" in a["opts"] and got[0] == "changes" and period / step >= 8:
         # Measured bursts, each at an edge: on the one time scale of the file every edge is on the wave. A burst that starts high after one that
         # ended low is drawn from its first sample, some state machine cycles after the edge
-        up = [t * clock / 1e12 for t, v in got[1][order.index(1)] if v and t > 0]
+        seq = got[1][order.index(1)]
+        up = [t * clock / 1e12 for t, v in seq[1:] if v]
         if len(up) > 1:
             off = [(x - up[0] + period / 2) % period - period / 2 for x in up]
             stats["burst edges checked"] += len(up)

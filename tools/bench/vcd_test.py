@@ -38,7 +38,8 @@ def parse_vcd(path):
                 changes.append((t, current))
             t, current = int(line[1:]), {}
         else:
-            current[line[1:]] = int(line[0])
+            # x: samples never taken, before an early trigger. None, so that they pass for no level
+            current[line[1:]] = None if line[0] == "x" else int(line[0])
     if current:
         changes.append((t, current))
     return timescale, names, changes, comment, t
@@ -65,7 +66,7 @@ def rebuild(changes, ids, period_ps, total):
         values.extend([word] * (s - len(values)))
         for i, ident in enumerate(ids):
             if ident in ch:
-                word = (word & ~(1 << i)) | (ch[ident] << i)
+                word = (word & ~(1 << i)) | ((ch[ident] or 0) << i)  # Samples never taken as 0: the caller leaves them out
     values.extend([word] * (total - len(values)))
     return values, off_grid
 

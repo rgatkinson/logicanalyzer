@@ -17,7 +17,8 @@ for rate, post, bursts, P in ((10_000_000, 2000, 4, 100_000), (10_000_000, 60_00
         r = subprocess.run([exe, "capture", port, str(rate), "1", "100", str(post), "TriggerType:Edge,Channel:1,Value:1", vcd, "-b", str(bursts), "-m", "--burst-edges", "--json", "-t", "8000"], capture_output=True, text=True)
         assert r.returncode == 0, r.stdout
         text = open(vcd).read()
-        t = [int(a) for a, v in re.findall(r"#(\d+)\n([01])!", text) if v == "1" and int(a) > 0]
+        levels = re.findall(r"#(\d+)\n(?:\$dumpvars\n)?([01x])!", text)
+        t = [int(a) for (a, v), (_, before) in zip(levels[1:], levels) if v == "1" and before == "0"]  # Not from x, samples never taken
         per = P / 400e6 * 1e12
         step = 1e12 / rate
         k0 = t[0]

@@ -557,6 +557,13 @@ async Task<int> Capture(CLCaptureOptions opts)
         return -1;
     }
 
+    // Otherwise nothing but the count above says so, and in the file they look like samples of a quiet signal
+    int fill = FillSamples(session, status);
+
+    if (fill > 0)
+        Console.WriteLine($"Warning: the first {fill} sample{(fill == 1 ? " was" : "s were")} never taken, as the trigger came too early. " +
+                          (Path.GetExtension(opts.OutputFile).ToLower() == ".vcd" ? "The file shows x (unknown) there." : "The file has filler there, which looks like a steady signal."));
+
     Console.WriteLine("Capture complete, writing output file(s)...");
 
     // Checked before capturing, but the disk can still refuse: report it rather than crash (F66)
@@ -580,6 +587,13 @@ async Task<int> Capture(CLCaptureOptions opts)
         Console.WriteLine(CaptureSummary(opts, session, deviceVersion, breadboxInfo, multi?.CaptureIsHistory ?? session.History, result, null));
 
     return 0;
+}
+
+// How many of the output's first samples were never taken, because the trigger came before all the pre-trigger samples asked
+// for were there: they are fill. 0 without a status block, as nothing then tells
+int FillSamples(CaptureSession session, CaptureStatus? status)
+{
+    return status == null ? 0 : (int)Math.Clamp((long)status.TriggerIndex - status.ValidPreSamples, 0, session.PreTriggerSamples);
 }
 
 // The one-line JSON summary of a capture (--json, I13): what was asked for, what was captured and, with the Breadbox
@@ -657,7 +671,8 @@ async Task WriteOutput(CaptureSession session, string outputFile, CaptureStatus?
 // A Value Change Dump (I13), as Surfer and GTKWave read it: each channel's changes on a time scale in picoseconds, from 0
 // at the first sample. The sample period is the device's actual one when the status block gives it (the divider can make
 // it differ from the period requested), otherwise the period requested. Measured bursts are placed on one timeline, each
-// after the gap measured before it; bursts not measured are joined end to end, as their gaps are not known
+// after the gap measured before it; bursts not measured are joined end to end, as their gaps are not known. Samples never
+// taken (FillSamples) are x, unknown, on every channel
 async Task WriteVCD(CaptureSession session, string outputFile, CaptureStatus? status, string deviceVersion)
 {
     double periodPs = status != null && status.SamplePeriod256 != 0 && status.SystemClockHz != 0 ?
@@ -669,6 +684,7 @@ async Task WriteVCD(CaptureSession session, string outputFile, CaptureStatus? st
 
     var channels = session.CaptureChannels;
     int total = session.TotalSamples;
+    int fill = FillSamples(session, status);
 
     // One printable character per channel, as VCD identifiers ('!' to '~': 94, more than the 24 channels)
     string Id(int index) => ((char)('!' + index)).ToString();
@@ -681,7 +697,8 @@ async Task WriteVCD(CaptureSession session, string outputFile, CaptureStatus? st
     sw.WriteLine($"$version CLCapture $end");
     sw.WriteLine($"$comment device {deviceVersion}; {(status != null ? $"{status.SampleRateHz:0.###} samples/s (the device's actual rate)" : $"{session.Frequency} samples/s (requested)")}; " +
                  $"sample period {periodPs:0.###} ps; trigger at sample {session.PreTriggerSamples}, time {session.PreTriggerSamples * periodPs:0} ps" +
-                 $"{(session.LoopCount > 0 ? (gapStarts.Length > 0 ? $"; {session.LoopCount + 1} bursts, placed by their measured gaps" : $"; {session.LoopCount + 1} bursts, gaps not measured: joined end to end") : "")} $end");
+                 $"{(session.LoopCount > 0 ? (gapStarts.Length > 0 ? $"; {session.LoopCount + 1} bursts, placed by their measured gaps" : $"; {session.LoopCount + 1} bursts, gaps not measured: joined end to end") : "")}" +
+                 $"{(fill > 0 ? $"; the first {fill} samples were never taken, and are x" : "")} $end");
     sw.WriteLine("$timescale 1 ps $end");
     sw.WriteLine("$scope module logic_analyzer $end");
 
@@ -696,7 +713,11 @@ async Task WriteVCD(CaptureSession session, string outputFile, CaptureStatus? st
     int nextGap = 0;
     var line = new StringBuilder();
 
-    for (int s = 0; s < total; s++)
+    if (fill > 0)
+        await sw.WriteAsync($"#0\n$dumpvars\n{string.Concat(Enumerable.Range(0, channels.Length).Select(c => $"x{Id(c)}\n"))}$end\n");
+
+    // The first sample taken gives every channel's level
+    for (int s = fill; s < total; s++)
     {
         while (nextGap < gapStarts.Length && gapStarts[nextGap].start <= s)
             offsetPs += gapStarts[nextGap++].gapPs;
@@ -707,7 +728,7 @@ async Task WriteVCD(CaptureSession session, string outputFile, CaptureStatus? st
         {
             byte v = channels[c].Samples?[s] ?? 0;
 
-            if (s == 0 || v != last[c])
+            if (s == fill || v != last[c])
             {
                 line.Append(v == 1 ? '1' : '0').Append(Id(c)).Append('\n');
                 last[c] = v;
